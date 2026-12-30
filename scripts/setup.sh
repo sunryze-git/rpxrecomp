@@ -8,6 +8,9 @@
 # Options:
 #   --pull               Pull fresh system files from a live console via cafe-debug first
 #   --console <address>  Console address for --pull (passed to cafe-debug)
+#   --otp <file>         Download the newest system titles and firmware from Nintendo's update server into the
+#                        dumps first, decrypted with the keys in this dump of your console's OTP memory
+#   --region <name>      Console region for --otp: jpn, usa or eur (default: that of the dump's Menu)
 #   --dumps <dir>        Dumps directory containing storage_mlc01/ and system/
 #   --fw <file>          Decrypted fw.img body for IOSU (default: build/dumps/fw/fw-body.bin)
 #   --out <dir>          Output tree (default: build/recomp)
@@ -43,6 +46,8 @@ fi
 
 pull=0
 cli=("${CAFE_DEBUG:-cafe-debug}")
+otp=
+region_option=()
 dumps=
 # As the XDG specification has it, a relative path does not count.
 data=${XDG_DATA_HOME-}
@@ -70,6 +75,8 @@ while (($#)); do
     case $1 in
         --pull) pull=1; shift ;;
         --console) cli+=(--console "$2"); shift 2 ;;
+        --otp) otp=${2:?--otp needs a file}; shift 2 ;;
+        --region) region_option=(--region "${2:?--region needs a name}"); shift 2 ;;
         --dumps) dumps=$2; shift 2 ;;
         --fw) fw_body=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
@@ -82,10 +89,10 @@ while (($#)); do
         --keep-build) keep_flag=(--keep-build); shift ;;
         --no-build) build=0; shift ;;
         -h|--help)
-            sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
-        *) echo "usage: setup.sh [--pull [--console <addr>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
+        *) echo "usage: setup.sh [--pull [--console <addr>]] [--otp <file> [--region <name>]] [--dumps <dir>] [--fw <file>] [--out <dir>] [--nand <dir>] [--title <name>] [--skip <name>] [--only <name>] [--part <name>] [--jobs <n>] [--keep-build] [--no-build]" >&2; exit 2 ;;
     esac
 done
 
@@ -137,12 +144,18 @@ fi
 export JOBS=$jobs
 
 if [[ -z $dumps ]]; then
-    if ((pull)) || [[ -d $local_dumps/console/storage_mlc01 || -f $nand/nand.json ]]; then
+    if ((pull)) || [[ -n $otp || -d $local_dumps/console/storage_mlc01 || -f $nand/nand.json ]]; then
         dumps=$local_dumps/console
     else
         die "no local dumps found in $local_dumps/console (pass --dumps <dir>, or --pull to read from a live console)"
     fi
 fi
+
+((!only)) || [[ -f $nand/nand.json ]] || die "--only needs an initialized NAND"
+
+checksums() {
+    (cd "$dumps" && find . -type f -not -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
+}
 
 if ((pull)); then
     # console path:local path below $dumps.
@@ -162,10 +175,10 @@ if ((pull)); then
         echo "== pull ${item%%:*}"
         "${cli[@]}" sd pull "${item%%:*}" "$dumps/${item#*:}"
     done
-    (cd "$dumps" && find . -type f -not -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
+    checksums
 fi
 
-[[ -d $dumps/storage_mlc01/sys/title || -f $nand/nand.json ]] || die "$dumps/storage_mlc01/sys/title not found"
+[[ -n $otp || -d $dumps/storage_mlc01/sys/title || -f $nand/nand.json ]] || die "$dumps/storage_mlc01/sys/title not found"
 
 if ((packaged)); then
     rpxrecomp=$repo/bin/rpxrecomp
@@ -179,8 +192,18 @@ else
     rpxrecomp=$target_dir/release/rpxrecomp
 fi
 
+if [[ -n $otp ]]; then
+    phase "download"
+    echo "== download system titles to $dumps"
+    status=0
+    "$rpxrecomp" nus system --otp "$otp" --to "$dumps" --fw "$fw_body" "${region_option[@]}" || status=$?
+    # A failed download can have replaced some titles.
+    [[ ! -f $dumps/SHA256SUMS ]] || checksums
+    ((!status)) || exit "$status"
+fi
+
 if ((only)); then
-    [[ -f $nand/nand.json ]] || die "--only needs an initialized NAND"
+    :
 elif [[ -f $nand/nand.json ]]; then
     phase "nand"
     echo "== nand: checking $nand"

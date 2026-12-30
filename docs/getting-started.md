@@ -33,6 +33,8 @@ Make a folder on your PC and copy these folders from the console into it, with e
 | `system/rights` | `/vol/system_slc/rights` | `storage_slc/rights` | The tickets of your games. No game can be added without them |
 | `system/proc/prefs` | `/vol/system/proc/prefs` | `storage_slc/proc/prefs` | Language, country and other preferences. Without it they start at their defaults |
 
+The first four can also be [downloaded](#download-with-your-consoles-keys). The last three come only from your console.
+
 The folder you choose in Cafe is the one that holds `storage_mlc01` and `system`. If something is missing,
 Cafe names it.
 
@@ -57,12 +59,43 @@ The dump holds data that belongs to your console and your accounts. Do not share
 use it like that. Cafe needs its **decrypted body**: the decrypted contents without the 0x200-byte header at
 the start.
 
-You have to bring that file yourself. Neither Cafe nor the methods on this page decrypt it, the project
-provides no key, and these docs do not cover the step.
+[`rpxrecomp nus system`](#download-with-your-consoles-keys) makes that file with the keys of your console. Cafe
+itself does not decrypt it, and the project provides no key.
 
 Cafe checks the file you choose and says if it is still encrypted, still has its header or is something else.
 It was tested only with the firmware of system version 5.5.6. With another one it warns you, and games may not
 start.
+
+## Download with your console's keys
+
+Nintendo's update server still has the newest system titles, encrypted. With the keys of your console,
+`rpxrecomp nus` downloads and decrypts them, and the firmware body with them. It is a terminal command. Cafe has
+no button for it yet.
+
+You need `otp.bin`, a 1024-byte copy of the console's OTP memory. The `nanddumper` step of the
+[Wii U Hacks Guide](https://wiiu.hacks.guide/aroma/nand-backup.html) writes one to the SD card.
+
+```sh
+rpxrecomp nus system --otp otp.bin --to my-dump --region usa
+```
+
+- **Result:** `my-dump` gets the first four folders of the [table above](#system-files), and `my-dump/fw-body.bin`.
+  Choose both in Cafe.
+- **Still needed from your console:** `system/config`, `system/rights` and `system/proc/prefs`.
+- **An existing dump:** name it with `--to`. Titles that are complete and current stay. Others are replaced whole,
+  including any that homebrew changed, so keep a copy if you need those. The region is then that of its Wii U Menu.
+- **Region:** `jpn`, `usa` or `eur`. Choose that of your console.
+
+`rpxrecomp nus title <title-id> --otp otp.bin --to updates` downloads one title, such as the newest update of a game
+(`0005000e` and the last eight digits of the game's ID). Add the folder like a dumped one. It needs
+[its ticket](#games) in the console storage too. Games and DLC that were sold cannot be downloaded. Dump those.
+
+> [!WARNING]
+> `otp.bin` holds the secrets of your console. Do not share it. `rpxrecomp` only reads it, prints none of it and
+> sends it nowhere.
+
+> [!NOTE]
+> This was tested with the keys of one American console. The Japanese and European system titles were not tried.
 
 ## Games
 

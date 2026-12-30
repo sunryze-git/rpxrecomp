@@ -36,8 +36,8 @@ manage saves and mods, and launch a bundle in Cafe.
 Before building, note what you must supply from your own Wii U console:
 
 - a dump of your console's system files (`storage_mlc01` and `system`, tested only on USA 5.5.6)
-- the **decrypted `fw.img` body** from that console (Cafe does not decrypt `fw.img`, this project provides no keys,
-  and the setup guide does not yet walk through decrypting it)
+- the **decrypted `fw.img` body** from that console. The [`rpxrecomp nus`](docs/getting-started.md#download-with-your-consoles-keys)
+  command makes it with the keys of your console. This project provides no keys
 - a decrypted dump of a game you own, whose ticket is in the system dump's `system/rights`
 
 System requirements:

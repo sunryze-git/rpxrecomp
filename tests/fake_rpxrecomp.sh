@@ -5,6 +5,7 @@
 #   FAKE_LOG      gets the arguments of each call
 #   FAKE_RUNTIME  the runtime folder whose headers make the build ID
 #   FAKE_BREAK    how builds whose arguments contain FAKE_MATCH go wrong while they end well
+#   FAKE_DOWNLOAD_FAILS  makes downloads fail
 #   FAKE_FROM, FAKE_TO  write below FAKE_TO what is asked for below FAKE_FROM
 set -e
 program_of() {
@@ -15,6 +16,10 @@ if [ "$1" = program ]; then
     exit
 fi
 echo "$@" >>"$FAKE_LOG"
+if [ "$1" = nus ]; then
+    [ -z "$FAKE_DOWNLOAD_FAILS" ]
+    exit
+fi
 if [ "$1" = nand ]; then
     [ "$FAKE_BREAK" != nand ] || exit 0
     [ "$2" != upgrade ] || [ -d "$4/storage_mlc01/sys/title" ] || exit 0

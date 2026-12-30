@@ -130,6 +130,26 @@ with tempfile.TemporaryDirectory() as scratch:
     other.with_name("men.txt").rename(other)
     shutil.rmtree(home_menu.parents[1])
 
+    # Downloads go to the dump before the NAND is made or anything is built, and a failed one ends the setup.
+    otp = scratch / "otp.bin"
+    otp.write_text("not an OTP dump")
+    status, output, calls = setup("--otp", otp, "--region", "eur", "--only", "set")
+    download = f"nus system --otp {otp} --to {dump} --fw {firmware} --region eur"
+    assert calls.splitlines()[0] == download and f"10047200 -o {out}/bundles/set" in calls, output
+    assert "nus system" not in setup("--only", "set")[2]
+    status, output, calls = setup("--otp", otp, "--only", "set", FAKE_DOWNLOAD_FAILS="1")
+    assert status and calls.splitlines() == [download.removesuffix(" --region eur")], output
+    # Without a NAND, --only is refused before the dump changes.
+    status, output, calls = setup("--otp", otp, "--only", "set", nand=scratch / "no-nand")
+    assert status and "--only needs an initialized NAND" in output and not calls, output
+    # The checksums of a pulled dump follow what was downloaded, also when some of it failed.
+    sums = dump / "SHA256SUMS"
+    for fails in ("", "1"):
+        sums.write_text("old")
+        setup("--otp", otp, "--only", "set", FAKE_DOWNLOAD_FAILS=fails)
+        subprocess.run(["sha256sum", "--check", "--quiet", "SHA256SUMS"], cwd=dump, check=True)
+    sums.unlink()
+
     # A tool that ends well without a usable build is no success, whichever part it is and however it is
     # asked for. Neither does the setup go on to the next part.
     everything = ("--skip", "nothing")

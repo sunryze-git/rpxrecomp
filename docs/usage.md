@@ -293,6 +293,7 @@ setting.
 | Use | Command or setting |
 |---|---|
 | Pull fresh dumps from a live console, with [cafe-debug](#pull-from-console). It never runs unless you ask for it | `scripts/setup.sh --pull` |
+| Download the newest system titles and the firmware body with [your console's keys](getting-started.md#download-with-your-consoles-keys) first. A new dump also needs `--region` | `scripts/setup.sh --otp <otp.bin>` |
 | Name the console, if it needs an address | `--console <address>` |
 | Build only some titles, or keep the sources and object files for incremental rebuilds | `SETUP_ARGS="--title menu --keep-build"` with `make system`, or call `scripts/setup.sh` directly |
 | Build exactly the named parts, repeating the option as needed | `--part <name>` for `iosu`, `root` or a system app. Use it on its own, without `--title`, `--only` or `--skip` |
@@ -486,6 +487,33 @@ output. Errors go to standard error and return a nonzero status.
 For installation alone, `rpxrecomp nand install <folder> [<nand>] --json` returns a version 1
 report with `id`, `name` and `action` (`installed`, `replaced` or `unchanged`). The optional `game`
 field names the game to compile. IDs are lowercase hexadecimal strings with 16 digits.
+
+### Downloads from Nintendo's server
+
+`rpxrecomp nus` downloads titles from Nintendo's update server and decrypts them with an OTP dump
+([guide](getting-started.md#download-with-your-consoles-keys)).
+
+| Command after `nus` | Operation |
+|---|---|
+| `system --otp <file> --to <dump>` | Bring the system titles in a dump to the newest version and write the firmware body |
+| `title <title-id> --otp <file> --to <dir>` | Download one title to `<dir>/<high>/<low>` |
+
+| Option | Meaning |
+|---|---|
+| `--region jpn\|usa\|eur` | Region of the system titles. Defaults to that of the only Wii U Menu in the dump |
+| `--fw <file>` | Where the firmware body goes. Defaults to `fw-body.bin` in the dump. Another file there is never replaced |
+| `--server <url>` | Another server with the same files, such as a local mirror. Only `http://` |
+
+- **Trust:** the server has no TLS. The metadata has to carry Nintendo's signature, and every byte that is written
+  has to match the hashes in it. A title is put in place only when it is complete,
+  and never replaces a newer version.
+- **Repeat runs:** a title of the newest version is skipped if all its files have the right size. Their contents are
+  not compared.
+- **Console storage:** `rpxrecomp nand upgrade --from <dump>` adds missing files but does not replace a title by a newer
+  version. Reset the storage on the Storage page for that.
+- **Failures:** if the first title, the OS title, fails, `system` stops, since wrong keys or no network would fail
+  every other one too. After that it goes on with the other titles, names those that failed and returns a
+  nonzero status.
 
 ## Using `rpxrecomp` by hand
 
