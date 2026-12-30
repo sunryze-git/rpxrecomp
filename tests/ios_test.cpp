@@ -298,6 +298,12 @@ void test_ioctlv() {
     CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 2, 1, kVectors}) == 3);
     // An array that does not fit the address space.
     CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 0x20000000, 0x20000000, kVectors}) == ios::kInvalidArgument);
+    // More vectors than a list holds without allocating, in order.
+    for (int i = 0; i < 12; i++) put_vector(kVectors, i, 0x10003000 + i * 0x100, i + 1);
+    CHECK(call("IOS_Ioctlv", {(uint32_t)handle, 1, 10, 2, kVectors}) == 3);
+    const ios::Ioctlv &many = g_recorder->ioctlv_request;
+    CHECK(many.in.size() == 10 && many.out.size() == 2 && many.out[1].len == 12);
+    for (int i = 0; i < 10; i++) CHECK(many.in[i].addr == 0x10003000 + i * 0x100u && many.in[i].len == i + 1u);
     g_recorder->result = 0;
     CHECK(call("IOS_Close", {(uint32_t)handle}) == 0);
 }

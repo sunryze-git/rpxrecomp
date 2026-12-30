@@ -8,11 +8,10 @@
 //
 // RECOMP_IOS_LOG logs each call with its arguments and result.
 #pragma once
+#include "inline_vector.h"
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <utility>
-#include <vector>
 
 struct Process;
 
@@ -46,61 +45,7 @@ struct Ioctl {
     Buffer in, out;
 };
 
-// Small-buffer vector for ioctlv buffers: inline up to 8 entries with heap overflow.
-class BufferList {
-    static constexpr size_t kInline = 8;
-    size_t count_ = 0;
-    Buffer inline_[kInline]{};
-    std::vector<Buffer> overflow_;
-
-public:
-    BufferList() = default;
-    BufferList(std::initializer_list<Buffer> init) {
-        for (const Buffer &b : init) push_back(b);
-    }
-    BufferList(const BufferList &) = default;
-    BufferList &operator=(const BufferList &) = default;
-    BufferList(BufferList &&other) noexcept : count_(other.count_), overflow_(std::move(other.overflow_)) {
-        if (overflow_.empty())
-            for (size_t i = 0; i < count_; i++) inline_[i] = other.inline_[i];
-        other.count_ = 0;
-    }
-    BufferList &operator=(BufferList &&other) noexcept {
-        if (this != &other) {
-            count_ = other.count_;
-            overflow_ = std::move(other.overflow_);
-            if (overflow_.empty())
-                for (size_t i = 0; i < count_; i++) inline_[i] = other.inline_[i];
-            other.count_ = 0;
-        }
-        return *this;
-    }
-    void push_back(const Buffer &b) {
-        if (!overflow_.empty()) {
-            overflow_.push_back(b);
-            count_ = overflow_.size();
-        } else if (count_ < kInline) {
-            inline_[count_++] = b;
-        } else {
-            overflow_.reserve(kInline * 2);
-            overflow_.assign(inline_, inline_ + count_);
-            overflow_.push_back(b);
-            count_ = overflow_.size();
-        }
-    }
-    size_t size() const { return count_; }
-    bool empty() const { return count_ == 0; }
-    const Buffer *data() const { return overflow_.empty() ? inline_ : overflow_.data(); }
-    Buffer *data() { return overflow_.empty() ? inline_ : overflow_.data(); }
-    const Buffer &operator[](size_t i) const { return data()[i]; }
-    Buffer &operator[](size_t i) { return data()[i]; }
-    const Buffer &back() const { return data()[count_ - 1]; }
-    Buffer &back() { return data()[count_ - 1]; }
-    const Buffer *begin() const { return data(); }
-    const Buffer *end() const { return data() + count_; }
-    Buffer *begin() { return data(); }
-    Buffer *end() { return data() + count_; }
-};
+using BufferList = InlineVector<Buffer, 8>;
 
 // The guest's vector array holds the input vectors followed by the output vectors.
 struct Ioctlv {

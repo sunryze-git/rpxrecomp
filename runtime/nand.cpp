@@ -1,4 +1,5 @@
 #include "nand.h"
+#include "inline_vector.h"
 #include "platform.h"
 #include <cerrno>
 #include <cstdlib>
@@ -49,28 +50,7 @@ std::string parse_add_on_mount(std::string_view volume) {
     return lower(volume.substr(5));
 }
 
-struct PartList {
-    static constexpr size_t kInline = 24;
-    size_t count = 0;
-    std::string_view inline_parts[kInline];
-    std::vector<std::string_view> overflow;
-
-    void push(std::string_view part) {
-        if (!overflow.empty()) {
-            overflow.push_back(part);
-            count = overflow.size();
-        } else if (count < kInline) {
-            inline_parts[count++] = part;
-        } else {
-            overflow.reserve(kInline * 2);
-            overflow.assign(inline_parts, inline_parts + count);
-            overflow.push_back(part);
-            count = overflow.size();
-        }
-    }
-    const std::string_view *data() const { return overflow.empty() ? inline_parts : overflow.data(); }
-    std::string_view operator[](size_t i) const { return data()[i]; }
-};
+using PartList = InlineVector<std::string_view, 24>;
 
 // Whether a part names something in the directory it is appended to on this host.
 bool stays_inside(std::string_view part) {
@@ -87,7 +67,7 @@ bool split_path_views(std::string_view path, PartList &parts) {
         if (end == std::string_view::npos) end = path.size();
         std::string_view part = path.substr(start, end - start);
         if (!stays_inside(part)) return false;
-        if (!part.empty() && part != ".") parts.push(part);
+        if (!part.empty() && part != ".") parts.push_back(part);
         start = end + 1;
     }
     return true;
@@ -97,7 +77,7 @@ bool split_path_views(std::string_view path, PartList &parts) {
 bool split_path(const std::string &path, std::vector<std::string> &parts) {
     PartList views;
     if (!split_path_views(path, views)) return false;
-    parts.assign(views.data(), views.data() + views.count);
+    parts.assign(views.begin(), views.end());
     return true;
 }
 
@@ -125,7 +105,7 @@ void sync_parent(const std::string &path) { platform::sync_directory(parent(path
 
 // Matches /vol/storage_mlc01/usr/title/0005000c/<low>/link[/...].
 bool match_add_on_link(const PartList &parts, std::string &low, size_t &first) {
-    if (parts.count < 7) return false;
+    if (parts.size() < 7) return false;
     if (!same_name(parts[0], "vol") || !same_name(parts[1], "storage_mlc01") || !same_name(parts[2], "usr") ||
         !same_name(parts[3], "title") || !same_name(parts[4], "0005000c") || !is_hex8(parts[5]) ||
         !same_name(parts[6], "link"))
@@ -516,11 +496,11 @@ NandStatus Nand::make_add_on_link(const std::string &guest) {
     if (!split_path_views(guest, parts)) return NandStatus::InvalidPath;
     std::string low;
     size_t first = 0;
-    if (!match_add_on_link(parts, low, first) || first >= parts.count) return NandStatus::NotFound;
+    if (!match_add_on_link(parts, low, first) || first >= parts.size()) return NandStatus::NotFound;
 
     std::string target = root_ + "/mlc/usr/title/0005000c/" + low + "/content";
     std::string link = aoc_link_root() + "/" + low;
-    for (size_t i = first; i < parts.count; i++) {
+    for (size_t i = first; i < parts.size(); i++) {
         std::string found = find_name(target, parts[i]);
         target.push_back('/');
         target.append(found);
@@ -599,16 +579,16 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
         if (!split_path_views(view.cwd, parts)) return {NandStatus::InvalidPath, {}};
     }
     if (!split_path_views(guest, parts)) return {NandStatus::InvalidPath, {}};
-    if (parts.count < 2 || !same_name(parts[0], "vol")) return {NandStatus::NotFound, {}};
+    if (parts.size() < 2 || !same_name(parts[0], "vol")) return {NandStatus::NotFound, {}};
 
     // /vol/save/<user> is the view's save directory on the MLC.
     std::vector<std::string> save_storage;
     if (same_name(parts[1], "save")) {
-        if (parts.count < 3 || !is_save_user(parts[2])) return {NandStatus::NotFound, {}};
+        if (parts.size() < 3 || !is_save_user(parts[2])) return {NandStatus::NotFound, {}};
         save_storage = save_directory(view.title_id);
         PartList mapped;
-        for (const std::string &s : save_storage) mapped.push(s);
-        for (size_t i = 2; i < parts.count; i++) mapped.push(parts[i]);
+        for (const std::string &s : save_storage) mapped.push_back(s);
+        for (size_t i = 2; i < parts.size(); i++) mapped.push_back(parts[i]);
         parts = std::move(mapped);
     }
 
@@ -637,22 +617,22 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
     } else if (std::string bound = bound_directory(view.title_id, mount); !bound.empty()) {
         host = std::move(bound);
     } else if (view.iosu) {
-        host = system_directory(parts.data(), parts.count, first);
+        host = system_directory(parts.data(), parts.size(), first);
     }
     const bool content_mount = same_name(mount, "content") && !root_.empty();
     if (host.empty() && !content_mount) return {NandStatus::NotFound, {}};
 
     // Follows the parts below `host`, matching names ignoring case.
     auto descend = [&](std::string host) {
-        if (first >= parts.count) return host;
+        if (first >= parts.size()) return host;
         // Fast path: stat the full path directly; if it exists, every component matched exact case.
         size_t extra = 0;
-        for (size_t i = first; i < parts.count; i++) extra += 1 + parts[i].size();
+        for (size_t i = first; i < parts.size(); i++) extra += 1 + parts[i].size();
         std::string candidate;
         candidate.reserve(host.size() + extra);
         candidate.assign(host);
         size_t last_slash = 0;
-        for (size_t i = first; i < parts.count; i++) {
+        for (size_t i = first; i < parts.size(); i++) {
             last_slash = candidate.size();
             candidate.push_back('/');
             candidate.append(parts[i]);
@@ -660,16 +640,16 @@ NandPath Nand::resolve(const NandView &view, const std::string &guest, NandInten
         struct stat info;
         if (stat(candidate.c_str(), &info) == 0) {
             host = std::move(candidate);
-        } else if (parts.count - first >= 2 &&
+        } else if (parts.size() - first >= 2 &&
                    (candidate[last_slash] = '\0', stat(candidate.c_str(), &info) == 0 && S_ISDIR(info.st_mode))) {
             // Parent exists with exact case; resolve only the final component.
             candidate.resize(last_slash);
-            std::string leaf = find_name(candidate, parts[parts.count - 1]);
+            std::string leaf = find_name(candidate, parts[parts.size() - 1]);
             candidate.push_back('/');
             candidate.append(leaf);
             host = std::move(candidate);
         } else {
-            for (size_t i = first; i < parts.count; i++) {
+            for (size_t i = first; i < parts.size(); i++) {
                 std::string next;
                 next.reserve(host.size() + 1 + parts[i].size());
                 next.assign(host);
