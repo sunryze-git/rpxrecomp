@@ -170,10 +170,14 @@ struct NandFile {
     // The host path, for the stat of the handle.
     std::string host;
     bool ephemeral = false;
+    // A close is under way, and nothing else may begin to use the file.
+    bool closing = false;
 
-    // Both return 0, or the errno of the first step that failed.
+    // All return 0, or the errno of the first step that failed.
     [[nodiscard]] int sync();
     [[nodiscard]] int close();
+    // The rest of a close, after a sync.
+    [[nodiscard]] int close_synced();
 };
 
 // Writes what the host still caches of a file to storage. Returns 0 or the errno.

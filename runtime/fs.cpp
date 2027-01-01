@@ -120,7 +120,7 @@ uint32_t add_directory(DIR *directory, const std::string &host) {
 NandFile *find_file(uint32_t handle) {
     auto &files = fs_client().files;
     auto found = files.find(handle);
-    return found == files.end() ? nullptr : &found->second;
+    return found == files.end() || found->second.closing ? nullptr : &found->second;
 }
 
 std::shared_ptr<FileGate> pin_file(uint32_t handle, FILE *&fp) {
@@ -366,27 +366,32 @@ HLE(FSOpenFile) {
 }
 
 HLE(FSCloseFile) {
-    uint32_t handle = ARG(2);
-    auto &files = fs_client().files;
-    auto found = files.find(handle);
-    if (found == files.end()) RETURN(kNotFound);
-    NandFile nf = std::move(found->second);
-    files.erase(found);
-    auto &gates = *g_file_gates;
-    std::shared_ptr<FileGate> gate;
-    if (auto git = gates.find(handle); git != gates.end()) {
-        gate = std::move(git->second);
-        gates.erase(git);
-    }
-    if (gate) {
-        gate->waiters++;
-        while (gate->in_flight > 0) sched_wait(gate.get());
-        gate->waiters--;
-    }
+    const uint32_t handle = ARG(2);
+    NandFile *file = find_file(handle);
+    if (!file) RETURN(kNotFound);
+    // The process keeps the file until it is synced: an exit meanwhile leaves this function at once, and the file
+    // is then synced and closed with the others.
+    file->closing = true;
+    FileGate &gate = *g_file_gates->at(handle);
+    gate.waiters++;
+    while (gate.in_flight > 0) sched_wait(&gate);
+    gate.waiters--;
     sched_leave();
-    const int error = nf.close();
+    int32_t result;
+    {
+        // The sync at the host program's exit waits for this one, so its failure is logged by then.
+        std::lock_guard io(gate.io_lock);
+        result = fs_sync_result(file->sync());
+    }
     sched_enter();
-    RETURN(fs_sync_result(error));
+    NandFile synced = std::move(*file);
+    fs_client().files.erase(handle);
+    g_file_gates->erase(handle);
+    sched_leave();
+    const int error = synced.close_synced();
+    if (!result) result = fs_sync_result(error);
+    sched_enter();
+    RETURN(result);
 }
 
 HLE(FSReadFile) {

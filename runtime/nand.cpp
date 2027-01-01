@@ -873,12 +873,16 @@ int NandFile::sync() {
 }
 
 int NandFile::close() {
-    if (!file) return 0;
-    int error = sync();
-    // fclose ends the file even when it fails. An interrupted one comes after a sync that worked, and a file
-    // that was only read has nothing to save.
-    if (fclose(std::exchange(file, nullptr)) != 0 && writable && !error && errno != EINTR) error = errno;
-    return error;
+    const int error = sync();
+    const int closed = close_synced();
+    return error ? error : closed;
+}
+
+int NandFile::close_synced() {
+    // fclose ends the file even when it fails. An interrupted one has nothing left to save after the sync, and
+    // neither has a file that was only read.
+    if (!file || fclose(std::exchange(file, nullptr)) == 0 || !writable || errno == EINTR) return 0;
+    return errno;
 }
 
 void FileSync::add(const NandFile &file, std::shared_ptr<std::mutex> io) {

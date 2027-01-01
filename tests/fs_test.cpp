@@ -19,6 +19,7 @@
 #include <future>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
@@ -44,6 +45,12 @@ std::vector<std::string> g_synced;
 bool g_synced_under_lock = false;
 // Set while another guest thread is in a write.
 std::atomic<bool> g_writing = false, g_synced_during_write = false;
+// While the first is set, a sync stops in the host and sets the second.
+std::atomic<bool> g_hold_sync = false, g_sync_held = false;
+// How often a thread began to wait.
+std::atomic<int> g_waits = 0;
+// Ends a guest thread whose process exited. The runtime leaves its frames with a longjmp.
+struct Exited {};
 // The errno with which the host's next calls fail, by file name, and the files it closed.
 std::map<std::string, int> g_flush_errors, g_sync_errors, g_close_errors;
 std::vector<std::string> g_closed;
@@ -132,9 +139,21 @@ uint64_t os_ticks() { return 0; }
 #include "../runtime/hle_mcp.cpp"
 #include "../runtime/hle_misc.cpp"
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
-void sched_enter() { g_lock.lock(); }
+static void stop_if_exiting() {
+    if (!tls_process || !tls_process->exiting) return;
+    g_lock.unlock();
+    throw Exited{};
+}
+void sched_enter() {
+    g_lock.lock();
+    stop_if_exiting();
+}
 void sched_leave() { g_lock.unlock(); }
-void sched_wait(const void *) { g_wake.wait(g_lock); }
+void sched_wait(const void *) {
+    g_waits++;
+    g_wake.wait(g_lock);
+    stop_if_exiting();
+}
 void sched_notify(const void *) { g_wake.notify_all(); }
 void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t) {
     std::thread([body, process = tls_process] {
@@ -148,6 +167,11 @@ extern "C" int fsync(int fd) {
     if (g_writing) g_synced_during_write = true;
     const std::string name = descriptor_name(fd);
     g_synced.push_back(name);
+    if (g_hold_sync) {
+        g_sync_held = true;
+        g_sync_held.notify_all();
+        g_hold_sync.wait(true);
+    }
     return fails(g_sync_errors, name) ? -1 : 0;
 }
 extern "C" int fflush(FILE *file) {
@@ -220,6 +244,25 @@ int32_t call(const char *name, std::initializer_list<uint32_t> args, uint32_t st
     for (uint32_t arg : args) c.r[reg++] = arg;
     g_functions.at(name)(&c);
     return (int32_t)c.r[3];
+}
+
+// Runs a call on another thread of a process. Nothing comes back if the process exits meanwhile.
+template<typename Body>
+std::future<std::optional<int32_t>> start(Process *process, Body body) {
+    return std::async(std::launch::async, [=]() -> std::optional<int32_t> {
+        ProcessScope scope(process);
+        try {
+            return body();
+        } catch (const Exited &) {
+            return std::nullopt;
+        }
+    });
+}
+
+// Waits until a read has taken what the pipe holds.
+void wait_until_read(int pipe_end) {
+    int left = 1;
+    while (ioctl(pipe_end, FIONREAD, &left) == 0 && left) std::this_thread::yield();
 }
 
 uint32_t text(uint32_t addr, const char *value) {
@@ -540,17 +583,10 @@ void test_failed_fsa_close() {
     const std::string name = descriptor_name(ends[0]);
     g_sync_errors = {{name, EIO}};
     g_closed.clear();
-    auto run = [process = tls_process](auto body) {
-        return std::async(std::launch::async, [=] {
-            ProcessScope scope(process);
-            return body();
-        });
-    };
-    auto read = run([=] { return call("FSAReadFile", {owner, kBuffer, 1, 2, handle, 0}); });
+    auto read = start(tls_process, [=] { return call("FSAReadFile", {owner, kBuffer, 1, 2, handle, 0}); });
     CHECK(write(ends[1], "a", 1) == 1);
-    int left = 1;
-    while (ioctl(ends[1], FIONREAD, &left) == 0 && left) std::this_thread::yield(); // The read is under way.
-    auto close_file = run([=] { return call("FSACloseFile", {owner, handle}); });
+    wait_until_read(ends[1]);
+    auto close_file = start(tls_process, [=] { return call("FSACloseFile", {owner, handle}); });
     CHECK(close_file.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
     CHECK(g_closed.empty());
     sched_enter();
@@ -647,6 +683,93 @@ void test_sync_at_exit() {
     delete saving.process;
 }
 
+void exit_process(Process *process) {
+    sched_enter();
+    process->exiting = true;
+    sched_leave();
+    sched_notify(nullptr);
+}
+void end_host_program() {
+    sched_enter();
+    sync_files_at_exit();
+    sched_leave();
+}
+
+// The process exits while FSCloseFile waits for another thread's read. The file is still its own, so it is synced
+// with the others and closed with them.
+void test_exit_before_close() {
+    Process *process = new Process;
+    process->mem = g_memory;
+    g_processes = {process};
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    const std::string name = descriptor_name(ends[0]);
+    const uint32_t handle = *start(process, [] { return open((kSaves + "closing.dat").c_str(), "w"); }).get();
+    {
+        ProcessScope scope(process);
+        fclose(std::exchange(fs_client().files.at(handle).file, fdopen(ends[0], "r")));
+    }
+    g_synced.clear();
+    g_closed.clear();
+    auto read = start(process, [=] { return call("FSReadFile", {1, 2, kBuffer, 1, 2, handle}); });
+    CHECK(write(ends[1], "a", 1) == 1);
+    wait_until_read(ends[1]);
+    g_waits = 0;
+    auto close_file = start(process, [=] { return call("FSCloseFile", {1, 2, handle}); });
+    while (!g_waits) std::this_thread::yield();
+    // To everyone else the handle has ended.
+    CHECK(start(process, [=] { return call("FSReadFile", {1, 2, kBuffer, 1, 1, handle}); }).get() == -6);
+    CHECK(start(process, [=] { return call("FSSetPosFile", {1, 2, handle, 0}); }).get() == -6);
+    CHECK(start(process, [=] { return call("FSCloseFile", {1, 2, handle}); }).get() == -6);
+    exit_process(process);
+    CHECK(!close_file.get());
+    CHECK(write(ends[1], "b", 1) == 1);
+    CHECK(!read.get());
+    CHECK(g_synced.empty() && g_closed.empty());
+
+    g_sync_errors = {{name, EIO}};
+    unsaved_lines(EIO);
+    end_host_program();
+    CHECK((g_synced == std::vector<std::string>{name}));
+    CHECK(unsaved_lines(EIO) == 1);
+    g_processes.clear();
+    delete process;
+    CHECK((g_closed == std::vector<std::string>{name}));
+    g_sync_errors.clear();
+    close(ends[1]);
+}
+
+// The host program ends while FSCloseFile syncs the file. It waits for that sync, whose failure only the log can
+// still tell.
+void test_exit_during_close() {
+    Process *process = new Process;
+    process->mem = g_memory;
+    g_processes = {process};
+    const uint32_t handle = *start(process, [] { return open((kSaves + "closing.dat").c_str(), "w"); }).get();
+    g_synced.clear();
+    g_closed.clear();
+    g_synced_under_lock = false;
+    unsaved_lines(ENOSPC);
+    g_sync_errors = {{"closing.dat", ENOSPC}};
+    g_sync_held = false;
+    g_hold_sync = true;
+    auto close_file = start(process, [=] { return call("FSCloseFile", {1, 2, handle}); });
+    g_sync_held.wait(false);
+    CHECK(!g_synced_under_lock);
+    exit_process(process);
+    auto end = std::async(std::launch::async, end_host_program);
+    CHECK(end.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+    g_hold_sync = false;
+    g_hold_sync.notify_all();
+    end.get();
+    CHECK(unsaved_lines(ENOSPC) == 1);
+    CHECK(!close_file.get());
+    CHECK((g_synced == std::vector<std::string>(2, "closing.dat")));
+    g_processes.clear();
+    delete process;
+    CHECK((g_closed == std::vector<std::string>{"closing.dat"}));
+}
+
 // A flush waits for a write that another thread has begun.
 void test_flush_during_write() {
     constexpr uint32_t kSize = 0x30000; // More than a pipe holds.
@@ -658,18 +781,12 @@ void test_flush_during_write() {
     NandFile &entry = fs_client().files.at(handle);
     fclose(std::exchange(entry.file, file));
     entry.writable = true;
-    auto run = [process = tls_process](auto body) {
-        return std::async(std::launch::async, [=] {
-            ProcessScope scope(process);
-            return body();
-        });
-    };
     g_writing = true;
-    auto write = run([=] { return call("FSWriteFile", {1, 2, kBuffer, 1, kSize, handle}); });
+    auto write = start(tls_process, [=] { return call("FSWriteFile", {1, 2, kBuffer, 1, kSize, handle}); });
     std::vector<char> data(kSize);
     ssize_t got = read(ends[0], data.data(), 1); // The write is under way.
     CHECK(got == 1);
-    auto flush = run([] { return call("SAVEFlushQuota", {1, 2, 0, 0}); });
+    auto flush = start(tls_process, [] { return call("SAVEFlushQuota", {1, 2, 0, 0}); });
     CHECK(flush.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
     CHECK(!g_synced_during_write);
     g_writing = false;
@@ -796,6 +913,8 @@ int main() {
     test_failed_fsa_close();
     test_failed_process_end();
     test_sync_at_exit();
+    test_exit_before_close();
+    test_exit_during_close();
     test_flush_during_write();
     test_fs_status_imports();
     test_sys_config_bounds();
