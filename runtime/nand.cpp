@@ -303,8 +303,9 @@ bool Nand::acquire_storage(std::string &error) {
         error = std::string("cannot create .lock: ") + strerror(errno);
         return false;
     }
-    if (!platform::try_lock_file(lock_fd_)) {
-        error = "in use by another process";
+    if (const auto failed = platform::lock_file(lock_fd_)) {
+        error = failed == std::errc::operation_would_block ? "in use by another process"
+                                                           : "cannot lock .lock: " + failed.message();
         release_storage();
         return false;
     }

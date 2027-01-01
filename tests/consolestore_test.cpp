@@ -8,6 +8,19 @@
 #include <QFile>
 #include <QTemporaryDir>
 #include <cassert>
+#include <cerrno>
+#include <cstring>
+#include <sys/file.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+// Stands in for the C library's, to fail as a file system without locks does.
+static bool g_no_locks;
+extern "C" int flock(int fd, int operation) noexcept {
+    if (!g_no_locks) return int(syscall(SYS_flock, fd, operation));
+    errno = ENOLCK;
+    return -1;
+}
 
 namespace {
 QByteArray read(const QString &path) {
@@ -122,10 +135,14 @@ int main(int argc, char **argv) {
     // A running title holds the NAND's lock.
     {
         QFile lock(nand + "/.lock");
-        assert(lock.open(QIODevice::ReadWrite) && platform::try_lock_file(lock.handle()));
+        assert(lock.open(QIODevice::ReadWrite) && !platform::lock_file(lock.handle()));
         assert(!store.set("language", 5) && store.problem().contains("running game"));
         assert(read(prefs + "/cafe.xml") == cafe);
     }
+    g_no_locks = true;
+    assert(!store.set("language", 5) && store.problem().endsWith(strerror(ENOLCK)));
+    g_no_locks = false;
+    assert(read(prefs + "/cafe.xml") == cafe);
     assert(store.set("language", 5));
     cafe = replaced(cafe, ">2</language>", ">5</language>");
     assert(read(prefs + "/cafe.xml") == cafe);

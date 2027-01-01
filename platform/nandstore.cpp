@@ -277,7 +277,7 @@ bool lock_exclusive(QFile &file) {
     return LockFileEx(HANDLE(_get_osfhandle(file.handle())), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1,
                       0, &at);
 #else
-    return platform::try_lock_file(file.handle());
+    return !platform::lock_file(file.handle());
 #endif
 }
 

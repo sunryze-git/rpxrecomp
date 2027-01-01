@@ -148,7 +148,10 @@ bool replace_file(const char *from, const char *to) { return ::rename(from, to) 
 
 bool remove_path(const char *path) { return ::remove(path) == 0; }
 
-bool try_lock_file(int fd) { return flock(fd, LOCK_EX | LOCK_NB) == 0; }
+std::error_code lock_file(int fd) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return {};
+    return {errno, std::generic_category()};
+}
 
 void sync_directory(const std::string &path) {
     int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);

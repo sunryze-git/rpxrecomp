@@ -178,8 +178,11 @@ bool ConsoleStore::set(const QString &key, int value) {
 
     // A running title holds this lock and reads the files whenever it likes.
     QFile lock(root + "/.lock");
-    if (!lock.open(QIODevice::ReadWrite) || !platform::try_lock_file(lock.handle()))
-        return refuse("Stop the running game to change console settings");
+    if (!lock.open(QIODevice::ReadWrite)) return refuse("The console storage cannot be locked: " + lock.errorString());
+    if (const auto failed = platform::lock_file(lock.handle()))
+        return refuse(failed == std::errc::operation_would_block
+                          ? "Stop the running game to change console settings"
+                          : "The console storage cannot be locked: " + QString::fromStdString(failed.message()));
 
     QFile file(path);
     if (file.exists()) {

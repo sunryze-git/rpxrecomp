@@ -95,8 +95,10 @@ void PreparedShaders::open_for_writing() {
     std::unique_ptr<FILE, Close> file(fopen(name.c_str(), "ab"));
     if (file) file.reset(fopen(name.c_str(), "r+b"));
     if (!file) throw std::runtime_error("cannot write " + name);
-    if (!platform::try_lock_file(fileno(file.get())))
-        throw std::runtime_error("the title's shaders are already being prepared");
+    if (const auto failed = platform::lock_file(fileno(file.get())))
+        throw std::runtime_error(failed == std::errc::operation_would_block
+                                     ? "the title's shaders are already being prepared"
+                                     : "cannot lock " + name + ": " + failed.message());
     // A failed write shows in add, and the index never refers to data that is still in a buffer.
     setvbuf(file.get(), nullptr, _IONBF, 0);
     bool empty;

@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
+#include <system_error>
 #include <vector>
 
 namespace platform {
@@ -126,8 +127,9 @@ int stat_entry(DIR *dir, const std::string &dir_path, const char *name, struct s
 bool replace_file(const char *from, const char *to);
 // Removes a file or an empty directory, setting errno on failure as POSIX remove does.
 bool remove_path(const char *path);
-// Takes an exclusive lock on an open file without waiting.
-bool try_lock_file(int fd);
+// Takes an exclusive lock on an open file without waiting. The error is operation_would_block only when
+// something else holds the lock.
+std::error_code lock_file(int fd);
 // Writes a directory's entries to storage.
 void sync_directory(const std::string &path);
 

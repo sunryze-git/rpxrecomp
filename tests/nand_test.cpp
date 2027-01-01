@@ -11,12 +11,22 @@
 #include <fstream>
 #include <set>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <thread>
 #include <tuple>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+
+// Stands in for the C library's, to fail as a file system without locks does.
+static bool g_no_locks;
+extern "C" int flock(int fd, int operation) noexcept {
+    if (!g_no_locks) return int(syscall(SYS_flock, fd, operation));
+    errno = ENOLCK;
+    return -1;
+}
 
 static void touch(const fs::path &path, const std::string &text = "x") { spit(path, text); }
 
@@ -92,6 +102,10 @@ static void test_open(const fs::path &base) {
     CHECK(!Nand::open(root.string(), error));
     CHECK(error == "in use by another process");
     first->release_storage();
+    g_no_locks = true;
+    CHECK(!Nand::open(root.string(), error));
+    CHECK(error == std::string("cannot lock .lock: ") + strerror(ENOLCK));
+    g_no_locks = false;
     auto other = Nand::open(root.string(), error);
     CHECK(other && !first->acquire_storage(error));
     other.reset();

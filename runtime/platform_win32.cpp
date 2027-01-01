@@ -347,12 +347,14 @@ bool remove_path(const char *path) {
 
 // Windows releases an ended process's locks "depending on available system resources", so a process
 // exec started tries a while for the lock its predecessor held.
-bool try_lock_file(int fd) {
+std::error_code lock_file(int fd) {
     for (int tries = 1;; ++tries) {
         OVERLAPPED at{};
         if (LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at))
-            return true;
-        if (!g_replaced || tries == 40 || GetLastError() != ERROR_LOCK_VIOLATION) return false;
+            return {};
+        const DWORD error = GetLastError();
+        if (error != ERROR_LOCK_VIOLATION) return {int(error), std::system_category()};
+        if (!g_replaced || tries == 40) return std::make_error_code(std::errc::operation_would_block);
         Sleep(50);
     }
 }
