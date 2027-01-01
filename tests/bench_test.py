@@ -23,7 +23,7 @@ sys.path.insert(0, str(BENCH.parent))
 import bench  # noqa: E402
 
 HOST = """#!%s
-import os, sys, time
+import fcntl, os, signal, subprocess, sys, termios, time
 from pathlib import Path
 from PIL import Image
 env = os.environ
@@ -38,8 +38,16 @@ with open(env["FAKE_LOG"], "a") as log:
         os._exit(0)
     time.sleep(float(env.get("FAKE_SLEEP", 0)))
     for frame in range(int(env["RECOMP_GX2_SHOT"].split(",")[-1]) + 1):
+        if f"{frame}" == env.get("FAKE_PAUSE"):
+            os.kill(os.getppid(), signal.SIGSTOP)
         print(f"Latte frame {frame} draws=9 interval={COST} cpu={COST} gpu=1.5 gpu_batches=1 shader_wait=0", file=sys.stderr, flush=True)
         time.sleep(.01)
+    if "FAKE_PAUSE" in env: subprocess.Popen(["sh", "-c", f"sleep 1; kill -CONT {os.getppid()}"])
+    # A real title goes on for long enough to be read. This one is short, so it waits: the bench only comes back for the
+    # second line once it is done with everything before.
+    for _ in range(2 if "RECOMP_FRAME_CLOCK" not in env else 0):
+        print("waiting for the bench", file=sys.stderr, flush=True)
+        while any(fcntl.ioctl(2, termios.FIONREAD, bytes(4))): time.sleep(.01)
     if os.getcwd().endswith(env.get("FAKE_CRASH", "never")):
         sys.exit("radv/amdgpu: The CS has been cancelled because the context is lost.\\nhost call stack:\\n 0x1\\n 0x2\\n 0x3\\n 0x4")
     if "FAKE_WRITE" in env: (Path(env["FAKE_WRITE"]) / "written").touch()
@@ -808,6 +816,11 @@ class BenchTest(unittest.TestCase):
         frames = re.findall(r"Latte frame (\d+)", (folder / "out/candidate-1/log.txt").read_text())
         self.assertEqual(int(frames[-1]), 22 + bench.RUN_ON)
         self.assertTrue(json.loads((folder / "runs.jsonl").read_text())["threads"])
+
+    def test_slow_reader_still_times_the_title(self):
+        # The supervisor stands still from the last timed frame until a second after the last one, as on a busy machine.
+        job = self.job("time", self.host("waits"), "--pairs", "1", "--env", "FAKE_PAUSE=22")
+        self.wait(job)
 
     def test_lone_run_of_a_broken_pair_is_shown(self):
         pair = {side: self.run_of() for side in ("baseline", "candidate")}
