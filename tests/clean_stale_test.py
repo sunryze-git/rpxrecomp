@@ -64,6 +64,8 @@ def make_synthetic_repo(root: Path) -> Path:
     git(repo, "init", "-b", "main")
     git(repo, "config", "user.name", "Test User")
     git(repo, "config", "user.email", "test@example.com")
+    # `git commit` leaves maintenance running, and its worktree prune can delete a worktree that is being added.
+    git(repo, "config", "maintenance.auto", "false")
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     git(repo, "add", "README.md")
     git(repo, "commit", "-m", "Initial commit")
