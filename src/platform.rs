@@ -70,12 +70,7 @@ impl Console {
         let compiler = PowerPc {
             storage: Some(storage),
             build_root: Some(self.output.clone()),
-            mods_dirs: self
-                .mods
-                .is_dir()
-                .then(|| self.mods.clone())
-                .into_iter()
-                .collect(),
+            mods_dirs: vec![self.mods.clone()],
             use_nand: true,
             ..PowerPc::default()
         };
@@ -116,6 +111,11 @@ mod tests {
             )
             .unwrap();
         }
+
+        fs::write(&console.mods, "").unwrap();
+        let error = console.build_game(0x0005_0000_1234_5678).unwrap_err();
+        assert!(error.contains("the mods folder cannot be read"), "{error}");
+        fs::remove_file(&console.mods).unwrap();
 
         console.build_game(0x0005_0000_1234_5678).unwrap();
         let bundle = console.output.join("bundles/0005000012345678");

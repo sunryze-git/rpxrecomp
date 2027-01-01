@@ -1,6 +1,7 @@
 //! Code mods selected at recompile time. Keep in sync with runtime/mods.cpp.
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -268,16 +269,34 @@ pub fn read(dir: &Path) -> Result<Mod, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// A zero title ID selects all enabled mods, as in the runtime.
-pub fn discover_for_title(root: &Path, title_id: u64) -> Vec<Mod> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
+/// A zero title ID selects all enabled mods, as in the runtime. A missing folder holds no mods. A mod that
+/// cannot be read is named and skipped.
+pub fn discover_for_title(root: &Path, title_id: u64) -> Result<Vec<Mod>, String> {
+    // Cafe shows only what follows the last colon and space, so that part is a sentence of its own.
+    let unreadable = |e| {
+        format!(
+            "{}: the mods folder cannot be read because of the error \"{e}\"",
+            root.display()
+        )
+    };
+    let entries = match fs::read_dir(root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(unreadable)?,
     };
     let mut mods = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.join("mod.toml").is_file() {
-            continue;
+    for entry in entries {
+        let dir = entry.map_err(unreadable)?.path();
+        let manifest = dir.join("mod.toml");
+        match fs::metadata(&manifest) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            Err(e) => {
+                eprintln!("mods: skipping {}: {e}", manifest.display());
+                continue;
+            }
         }
         match read(&dir) {
             Ok(m) if m.enabled && (title_id == 0 || m.title_ids.contains(&title_id)) => {
@@ -288,12 +307,13 @@ pub fn discover_for_title(root: &Path, title_id: u64) -> Vec<Mod> {
         }
     }
     mods.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-    mods
+    Ok(mods)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::title::Staging;
 
     #[test]
     fn parses_code_mod_and_validates_runtime_fields() {
@@ -374,11 +394,27 @@ code_hooks="0x02002000", "02001000"
             )
             .unwrap();
         }
-        let found = discover_for_title(&root, 1);
+        let found = discover_for_title(&root, 1).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(
             found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["z", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn only_a_missing_folder_means_no_mods() {
+        let scratch = Staging::new(&std::env::temp_dir().join("mods")).unwrap();
+        let root = scratch.path.join("mods");
+        assert!(discover_for_title(&root, 1).unwrap().is_empty());
+        fs::write(&root, "").unwrap();
+        let cause = fs::read_dir(&root).unwrap_err();
+        assert_eq!(
+            discover_for_title(&root, 1).unwrap_err(),
+            format!(
+                "{}: the mods folder cannot be read because of the error \"{cause}\"",
+                root.display()
+            )
         );
     }
 }

@@ -13,7 +13,7 @@
 use crate::title;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -319,13 +319,19 @@ pub(crate) fn lock(root: &Path) -> Result<Lock, String> {
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.try_lock().map_err(|_| {
-        format!(
-            "{}: the storage is in use by another process",
-            root.display()
-        )
-    })?;
+    file.try_lock().map_err(|e| lock_failure(root, &e))?;
     Ok(Lock(file))
+}
+
+/// Cafe shows only what follows the last colon and space, so that part is a sentence of its own.
+fn lock_failure(root: &Path, error: &TryLockError) -> String {
+    let root = root.display();
+    match error {
+        TryLockError::WouldBlock => format!("{root}: the storage is in use by another process"),
+        TryLockError::Error(e) => {
+            format!("{root}: the storage cannot be locked because of the error \"{e}\"")
+        }
+    }
 }
 
 fn relative(root: &Path, path: &Path) -> Result<String, String> {
@@ -2340,6 +2346,23 @@ mod tests {
         scratch.write("nand/nand.json", &saved);
         drop(held);
         verify(&nand).unwrap();
+    }
+
+    #[test]
+    fn only_a_held_lock_reads_as_in_use() {
+        let root = Path::new("nand");
+        assert_eq!(
+            lock_failure(root, &TryLockError::WouldBlock),
+            "nand: the storage is in use by another process"
+        );
+        let failed = lock_failure(
+            root,
+            &TryLockError::Error(io::Error::other("no locks here")),
+        );
+        assert_eq!(
+            failed,
+            "nand: the storage cannot be locked because of the error \"no locks here\""
+        );
     }
 
     #[test]

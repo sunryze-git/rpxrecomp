@@ -120,7 +120,7 @@ fn load_mods(
 ) -> Result<Vec<[u8; 32]>, String> {
     let mut found = Vec::new();
     for root in roots {
-        found.extend(mods::discover_for_title(root, title_id));
+        found.extend(mods::discover_for_title(root, title_id)?);
     }
     found.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     let mut discovered = Vec::new();
