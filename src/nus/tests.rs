@@ -95,7 +95,7 @@ fn hashed(plain: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Kind, name, offset or parent, size or end, flags, content.
 type Row<'a> = (u8, &'a str, u32, u32, u16, u16);
 
-fn fst(rows: &[Row]) -> Vec<u8> {
+fn fst(rows: &[Row<'_>]) -> Vec<u8> {
     let mut data = b"FST\0".to_vec();
     data.extend(0x20u32.to_be_bytes());
     data.extend(1u32.to_be_bytes());

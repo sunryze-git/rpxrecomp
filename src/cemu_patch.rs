@@ -579,7 +579,7 @@ fn string(value: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn encode(write: &Write, symbols: &Symbols) -> Result<Vec<u8>> {
+fn encode(write: &Write<'_>, symbols: &Symbols<'_>) -> Result<Vec<u8>> {
     let &Write {
         group, pc, text, ..
     } = write;

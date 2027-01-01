@@ -159,10 +159,8 @@ fn assemble() -> Vec<u32> {
     Patch::parse("kernels", SOURCE, &Default::default())
         .and_then(|patch| patch.apply(&mut modules))
         .expect("assemble the kernels");
-    let words = modules[0].1.sections[0].data.chunks_exact(4);
-    words
-        .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
-        .collect()
+    let words = modules[0].1.sections[0].data.as_chunks().0;
+    words.iter().map(|&word| u32::from_be_bytes(word)).collect()
 }
 
 /// `copies` of the kernels one after the other. Calls through the table stay with the first copy.

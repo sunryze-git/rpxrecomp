@@ -281,7 +281,7 @@ pub fn discover_for_title(root: &Path, title_id: u64) -> Vec<Mod> {
         }
         match read(&dir) {
             Ok(m) if m.enabled && (title_id == 0 || m.title_ids.contains(&title_id)) => {
-                mods.push(m)
+                mods.push(m);
             }
             Ok(_) => {}
             Err(e) => eprintln!("mods: skipping {e}"),

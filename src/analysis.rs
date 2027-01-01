@@ -286,7 +286,7 @@ impl<'a> Program<'a> {
     /// The `stw rS, offset(r1)` that last wrote the 4-byte stack slot at `offset`, stopping if
     /// `r1` changes or another store can overwrite that slot.
     fn spilled_register(&self, addr: u32, offset: u32) -> Option<(u32, u32)> {
-        let slot = offset as i16 as i32;
+        let slot = i32::from(offset as i16);
         for (store, word) in self.fall_through(addr, 256) {
             let (op, d, a) = (word >> 26, word >> 21 & 31, word >> 16 & 31);
             if op == 36 && a == 1 && word & 0xFFFF == offset {
@@ -298,11 +298,11 @@ impl<'a> Program<'a> {
             let clobbers = match op {
                 36..=39 | 44 | 45 | 47 | 52..=55 | 60 | 61 if a == 1 => {
                     let (start, width) = match op {
-                        38 | 39 => ((word & 0xFFFF) as i16 as i32, 1),
-                        44 | 45 => ((word & 0xFFFF) as i16 as i32, 2),
-                        36 | 37 | 52 | 53 => ((word & 0xFFFF) as i16 as i32, 4),
-                        54 | 55 => ((word & 0xFFFF) as i16 as i32, 8),
-                        47 => ((word & 0xFFFF) as i16 as i32, 4 * (32 - d as i32)),
+                        38 | 39 => (i32::from((word & 0xFFFF) as i16), 1),
+                        44 | 45 => (i32::from((word & 0xFFFF) as i16), 2),
+                        36 | 37 | 52 | 53 => (i32::from((word & 0xFFFF) as i16), 4),
+                        54 | 55 => (i32::from((word & 0xFFFF) as i16), 8),
+                        47 => (i32::from((word & 0xFFFF) as i16), 4 * (32 - d as i32)),
                         60 | 61 => ((((word & 0xFFF) << 20) as i32) >> 20, 8),
                         _ => unreachable!(),
                     };
@@ -1499,7 +1499,7 @@ mod tests {
     type Traced = (u32, BTreeSet<u32>, BTreeSet<u32>);
 
     /// What `split_functions` must produce, from complete traces of every function each round.
-    fn split_by_tracing(program: &mut Program) -> (Vec<Traced>, usize) {
+    fn split_by_tracing(program: &mut Program<'_>) -> (Vec<Traced>, usize) {
         let mut rounds = 0;
         loop {
             rounds += 1;
@@ -1529,7 +1529,7 @@ mod tests {
         }
     }
 
-    fn trace_alone(program: &Program, entry: u32) -> Traced {
+    fn trace_alone(program: &Program<'_>, entry: u32) -> Traced {
         let (mut body, mut labels) = (BTreeSet::new(), BTreeSet::new());
         let mut pending = vec![entry];
         while let Some(addr) = pending.pop() {
@@ -1558,7 +1558,7 @@ mod tests {
         (entry, body, labels)
     }
 
-    fn targets(program: &Program, addr: u32) -> Vec<u32> {
+    fn targets(program: &Program<'_>, addr: u32) -> Vec<u32> {
         if program.rpx.import_branches.contains_key(&addr) {
             return Vec::new();
         }

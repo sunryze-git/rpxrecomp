@@ -163,7 +163,7 @@ pub struct Rpx {
 }
 
 fn be16(d: &[u8], o: usize) -> u32 {
-    u16::from_be_bytes([d[o], d[o + 1]]) as u32
+    u32::from(u16::from_be_bytes([d[o], d[o + 1]]))
 }
 
 fn be32(d: &[u8], o: usize) -> u32 {
@@ -777,7 +777,7 @@ pub(crate) mod tests {
     }
 
     fn relocation(kind: u8, offset: u32) -> Vec<u8> {
-        [offset, kind as u32, 0]
+        [offset, u32::from(kind), 0]
             .iter()
             .flat_map(|w| w.to_be_bytes())
             .collect()

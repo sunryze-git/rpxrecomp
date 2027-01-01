@@ -27,6 +27,219 @@ options for both: [--no-host] [--runtime <dir>] [--system-libs <dir>] [--trace-p
 Without --process, iosu translates MCP, ACP, FPD and AUXIL.
 Without -o, the bundle goes to the cache, where cafe lists it, and a title uses the NAND.
 --nand leaves out vol (use with rpxrecomp nand); --keep-build keeps the generated LLVM IR and objects in the output.";
+fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), String> {
+    let mut insert = |text: &str| {
+        hooks.insert(mods::address(text)?);
+        Ok::<_, String>(())
+    };
+    if flag == "--hook" {
+        return insert(value).map_err(|e| format!("{flag}: {e}"));
+    }
+    let contents = std::fs::read_to_string(value).map_err(|e| format!("{flag} {value}: {e}"))?;
+    for (i, line) in contents.lines().enumerate() {
+        let text = line.split('#').next().unwrap().trim();
+        if !text.is_empty() {
+            insert(text).map_err(|e| format!("{value}:{}: {e}", i + 1))?;
+        }
+    }
+    Ok(())
+}
+
+fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String> {
+    let file = file.ok_or("--patch requires a file")?;
+    patches.push((file.into(), read_patch(file, &BTreeMap::new())?));
+    Ok(())
+}
+
+fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut args = args.peekable();
+    if args.next_if(|arg| arg == "title").is_some() {
+        return commands::title(args);
+    }
+    if args.next_if(|arg| arg == "setup").is_some() {
+        return commands::setup(args);
+    }
+    if args.next_if(|arg| arg == "run").is_some() {
+        return commands::run_cafe(args);
+    }
+    if args.next_if(|arg| arg == "console").is_some() {
+        return commands::console(args);
+    }
+    if args.next_if(|arg| arg == "nand").is_some() {
+        return nand::run(args.collect());
+    }
+    if args.next_if(|arg| arg == "nus").is_some() {
+        rpxrecomp::handle_interrupts();
+        return nus::run(args);
+    }
+    if args.next_if(|arg| arg == "iosu").is_some() {
+        rpxrecomp::handle_interrupts();
+        return recompile_iosu(args.collect());
+    }
+    if args.next_if(|arg| arg == "checksum").is_some() {
+        return print_checksums(args.collect());
+    }
+    if args.next_if(|arg| arg == "program").is_some() {
+        let (Some(dir), None) = (args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        println!("{}", title::Title::open(Path::new(&dir))?.program.display());
+        return Ok(());
+    }
+    if args.next_if(|arg| arg == "mod").is_some() {
+        let (Some(dir), None) = (args.next(), args.next()) else {
+            return Err(USAGE.into());
+        };
+        print!("{}", describe_mod(Path::new(&dir))?);
+        return Ok(());
+    }
+    let mut inputs = Vec::new();
+    let mut output = None;
+    let mut options = PowerPc {
+        skip_host: false,
+        ..Default::default()
+    };
+    rpxrecomp::handle_interrupts();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--mods-dir" => options.mods_dirs.push(PathBuf::from(
+                args.next()
+                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .ok_or("--mods-dir requires a directory")?,
+            )),
+            "--patch" => add_patch(&mut options.patches, args.next().as_deref())?,
+            "--hook" | "--hooks" => {
+                add_hooks(&mut options.hooks, &arg, &args.next().ok_or(USAGE)?)?;
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "--trace-pc" => options.trace_pc = true,
+            "--strict" => options.strict = true,
+            "--slot" => {
+                let name = args.next().ok_or(USAGE)?;
+                options.slot = Some(emit::Slot::parse(&name).ok_or(USAGE)?);
+            }
+            "--storage" => options.storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--system-libs" => {
+                options.system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?));
+            }
+            "--no-host" => options.skip_host = true,
+            "--no-build" => options.build = false,
+            "--keep-build" => options.keep = true,
+            "--nand" => options.use_nand = true,
+            _ if !arg.starts_with('-') => inputs.push(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+
+    match inputs.as_slice() {
+        [] => Err(USAGE.into()),
+        [dir] if dir.is_dir() => options.title(&title::Title::open(dir)?, output),
+        _ => options.program(inputs, output),
+    }
+}
+
+/// What a mod's manifest says, as lines of a key, a tab and a value. A list has a line for each item.
+fn describe_mod(dir: &Path) -> Result<String, String> {
+    let m = mods::read(dir)?;
+    let inside = |path: &Path| path.strip_prefix(dir).unwrap().display().to_string();
+    let mut lines = vec![
+        ("id", m.package),
+        ("version", m.version),
+        ("name", m.name),
+        ("enabled", m.enabled.to_string()),
+        ("priority", m.priority.to_string()),
+        ("refresh_hz", m.refresh_hz.to_string()),
+    ];
+    lines.extend(
+        m.title_ids
+            .iter()
+            .map(|id| ("title_id", format!("{id:016x}"))),
+    );
+    lines.extend(m.programs.into_iter().map(|hash| ("program", hash)));
+    lines.extend(m.plugin_path.iter().map(|path| ("plugin", inside(path))));
+    for path in &m.patches {
+        read_patch(path.to_str().ok_or("non-UTF-8 mod patch path")?, &m.presets)?;
+        lines.push(("patch", inside(path)));
+    }
+    lines.extend(
+        m.code_hooks
+            .iter()
+            .map(|addr| ("code_hook", format!("{addr:08x}"))),
+    );
+    lines.extend(
+        m.data_patches
+            .iter()
+            .map(|addr| ("data_patch", format!("{addr:08x}"))),
+    );
+    lines.extend(
+        m.presets
+            .iter()
+            .map(|(name, value)| ("preset", format!("{name} {value}"))),
+    );
+    Ok(lines
+        .iter()
+        .map(|(key, value)| format!("{key}\t{value}\n"))
+        .collect())
+}
+
+/// Prints the checksum Cemu's graphic packs name in `moduleMatches`, for each module.
+fn print_checksums(paths: Vec<String>) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err(USAGE.into());
+    }
+    for path in paths {
+        let module = rpx::Rpx::read(Path::new(&path))?;
+        println!("{:#010x} {path}", module.patch_checksum);
+    }
+    Ok(())
+}
+
+/// Recompiles IOSU processes from a decrypted `fw.img` body into `output`, and builds iosu.so there.
+fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
+    let mut args = args.into_iter();
+    let (mut input, mut output, mut listing) = (None, None, None);
+    let mut runtime = package::runtime();
+    let mut names = Vec::new();
+    let mut build = true;
+    let mut keep = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--process" => names.push(args.next().ok_or(USAGE)?),
+            "--runtime" => runtime = PathBuf::from(args.next().ok_or(USAGE)?),
+            "--listing" => listing = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--no-build" => build = false,
+            "--keep-build" => keep = true,
+            _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let input = input.ok_or(USAGE)?;
+
+    let destination = match listing {
+        Some(path) => compiler::IosuOutput::Listing(path),
+        None => compiler::IosuOutput::Bundle {
+            output: output.ok_or(USAGE)?,
+            build,
+            keep,
+        },
+    };
+    compiler::iosu(input, &runtime, names, destination)
+}
+fn main() -> ExitCode {
+    match run(std::env::args().skip(1)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -373,219 +586,6 @@ mod tests {
         );
         for bad in ["0x", "no", "100000000", "+1"] {
             assert!(add_hooks(&mut hooks, "--hook", bad).is_err());
-        }
-    }
-}
-fn add_hooks(hooks: &mut BTreeSet<u32>, flag: &str, value: &str) -> Result<(), String> {
-    let mut insert = |text: &str| {
-        hooks.insert(mods::address(text)?);
-        Ok::<_, String>(())
-    };
-    if flag == "--hook" {
-        return insert(value).map_err(|e| format!("{flag}: {e}"));
-    }
-    let contents = std::fs::read_to_string(value).map_err(|e| format!("{flag} {value}: {e}"))?;
-    for (i, line) in contents.lines().enumerate() {
-        let text = line.split('#').next().unwrap().trim();
-        if !text.is_empty() {
-            insert(text).map_err(|e| format!("{value}:{}: {e}", i + 1))?;
-        }
-    }
-    Ok(())
-}
-
-fn add_patch(patches: &mut PatchFiles, file: Option<&str>) -> Result<(), String> {
-    let file = file.ok_or("--patch requires a file")?;
-    patches.push((file.into(), read_patch(file, &BTreeMap::new())?));
-    Ok(())
-}
-
-fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
-    let mut args = args.peekable();
-    if args.next_if(|arg| arg == "title").is_some() {
-        return commands::title(args);
-    }
-    if args.next_if(|arg| arg == "setup").is_some() {
-        return commands::setup(args);
-    }
-    if args.next_if(|arg| arg == "run").is_some() {
-        return commands::run_cafe(args);
-    }
-    if args.next_if(|arg| arg == "console").is_some() {
-        return commands::console(args);
-    }
-    if args.next_if(|arg| arg == "nand").is_some() {
-        return nand::run(args.collect());
-    }
-    if args.next_if(|arg| arg == "nus").is_some() {
-        rpxrecomp::handle_interrupts();
-        return nus::run(args);
-    }
-    if args.next_if(|arg| arg == "iosu").is_some() {
-        rpxrecomp::handle_interrupts();
-        return recompile_iosu(args.collect());
-    }
-    if args.next_if(|arg| arg == "checksum").is_some() {
-        return print_checksums(args.collect());
-    }
-    if args.next_if(|arg| arg == "program").is_some() {
-        let (Some(dir), None) = (args.next(), args.next()) else {
-            return Err(USAGE.into());
-        };
-        println!("{}", title::Title::open(Path::new(&dir))?.program.display());
-        return Ok(());
-    }
-    if args.next_if(|arg| arg == "mod").is_some() {
-        let (Some(dir), None) = (args.next(), args.next()) else {
-            return Err(USAGE.into());
-        };
-        print!("{}", describe_mod(Path::new(&dir))?);
-        return Ok(());
-    }
-    let mut inputs = Vec::new();
-    let mut output = None;
-    let mut options = PowerPc {
-        skip_host: false,
-        ..Default::default()
-    };
-    rpxrecomp::handle_interrupts();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--runtime" => options.runtime = PathBuf::from(args.next().ok_or(USAGE)?),
-            "--mods-dir" => options.mods_dirs.push(PathBuf::from(
-                args.next()
-                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
-                    .ok_or("--mods-dir requires a directory")?,
-            )),
-            "--patch" => add_patch(&mut options.patches, args.next().as_deref())?,
-            "--hook" | "--hooks" => {
-                add_hooks(&mut options.hooks, &arg, &args.next().ok_or(USAGE)?)?
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            "--trace-pc" => options.trace_pc = true,
-            "--strict" => options.strict = true,
-            "--slot" => {
-                let name = args.next().ok_or(USAGE)?;
-                options.slot = Some(emit::Slot::parse(&name).ok_or(USAGE)?);
-            }
-            "--storage" => options.storage = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--system-libs" => {
-                options.system_libraries = Some(PathBuf::from(args.next().ok_or(USAGE)?))
-            }
-            "--no-host" => options.skip_host = true,
-            "--no-build" => options.build = false,
-            "--keep-build" => options.keep = true,
-            "--nand" => options.use_nand = true,
-            _ if !arg.starts_with('-') => inputs.push(PathBuf::from(arg)),
-            _ => return Err(USAGE.into()),
-        }
-    }
-
-    match inputs.as_slice() {
-        [] => Err(USAGE.into()),
-        [dir] if dir.is_dir() => options.title(&title::Title::open(dir)?, output),
-        _ => options.program(inputs, output),
-    }
-}
-
-/// What a mod's manifest says, as lines of a key, a tab and a value. A list has a line for each item.
-fn describe_mod(dir: &Path) -> Result<String, String> {
-    let m = mods::read(dir)?;
-    let inside = |path: &Path| path.strip_prefix(dir).unwrap().display().to_string();
-    let mut lines = vec![
-        ("id", m.package),
-        ("version", m.version),
-        ("name", m.name),
-        ("enabled", m.enabled.to_string()),
-        ("priority", m.priority.to_string()),
-        ("refresh_hz", m.refresh_hz.to_string()),
-    ];
-    lines.extend(
-        m.title_ids
-            .iter()
-            .map(|id| ("title_id", format!("{id:016x}"))),
-    );
-    lines.extend(m.programs.into_iter().map(|hash| ("program", hash)));
-    lines.extend(m.plugin_path.iter().map(|path| ("plugin", inside(path))));
-    for path in &m.patches {
-        read_patch(path.to_str().ok_or("non-UTF-8 mod patch path")?, &m.presets)?;
-        lines.push(("patch", inside(path)));
-    }
-    lines.extend(
-        m.code_hooks
-            .iter()
-            .map(|addr| ("code_hook", format!("{addr:08x}"))),
-    );
-    lines.extend(
-        m.data_patches
-            .iter()
-            .map(|addr| ("data_patch", format!("{addr:08x}"))),
-    );
-    lines.extend(
-        m.presets
-            .iter()
-            .map(|(name, value)| ("preset", format!("{name} {value}"))),
-    );
-    Ok(lines
-        .iter()
-        .map(|(key, value)| format!("{key}\t{value}\n"))
-        .collect())
-}
-
-/// Prints the checksum Cemu's graphic packs name in `moduleMatches`, for each module.
-fn print_checksums(paths: Vec<String>) -> Result<(), String> {
-    if paths.is_empty() {
-        return Err(USAGE.into());
-    }
-    for path in paths {
-        let module = rpx::Rpx::read(Path::new(&path))?;
-        println!("{:#010x} {path}", module.patch_checksum);
-    }
-    Ok(())
-}
-
-/// Recompiles IOSU processes from a decrypted `fw.img` body into `output`, and builds iosu.so there.
-fn recompile_iosu(args: Vec<String>) -> Result<(), String> {
-    let mut args = args.into_iter();
-    let (mut input, mut output, mut listing) = (None, None, None);
-    let mut runtime = package::runtime();
-    let mut names = Vec::new();
-    let mut build = true;
-    let mut keep = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-o" => output = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--process" => names.push(args.next().ok_or(USAGE)?),
-            "--runtime" => runtime = PathBuf::from(args.next().ok_or(USAGE)?),
-            "--listing" => listing = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--no-build" => build = false,
-            "--keep-build" => keep = true,
-            _ if !arg.starts_with('-') && input.is_none() => input = Some(PathBuf::from(arg)),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let input = input.ok_or(USAGE)?;
-
-    let destination = match listing {
-        Some(path) => compiler::IosuOutput::Listing(path),
-        None => compiler::IosuOutput::Bundle {
-            output: output.ok_or(USAGE)?,
-            build,
-            keep,
-        },
-    };
-    compiler::iosu(input, &runtime, names, destination)
-}
-fn main() -> ExitCode {
-    match run(std::env::args().skip(1)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
         }
     }
 }

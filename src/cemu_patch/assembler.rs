@@ -252,7 +252,13 @@ fn condition_bit(text: &str) -> Result<u32> {
     }
 }
 
-pub fn assemble(name: &str, args: &str, pc: u32, symbols: &Symbols, group: usize) -> Result<u32> {
+pub fn assemble(
+    name: &str,
+    args: &str,
+    pc: u32,
+    symbols: &Symbols<'_>,
+    group: usize,
+) -> Result<u32> {
     if pc & 3 != 0 {
         return Err(format!("unaligned instruction at {pc:#x}"));
     }

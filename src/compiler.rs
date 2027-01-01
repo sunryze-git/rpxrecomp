@@ -39,7 +39,7 @@ fn load(
         );
         placed.add(&module);
         module.tls_index = tls_modules;
-        tls_modules += module.has_tls() as u32;
+        tls_modules += u32::from(module.has_tls());
         for export in module.exports.iter().filter(|e| !e.is_func) {
             data_exports.insert((name.to_lowercase(), export.name.clone()), export.addr);
         }
@@ -266,7 +266,7 @@ impl PowerPc {
             None => {
                 println!(
                     "warning: no OS title found, so its system libraries will not be recompiled"
-                )
+                );
             }
         }
         if storage.is_none() && !use_nand {
@@ -488,7 +488,6 @@ fn write_sources<'a>(
 }
 
 /// Recompiles the modules. The system libraries among them get their host overrides.
-#[allow(clippy::too_many_arguments)]
 fn recompile(
     inputs: &[PathBuf],
     output: &Path,

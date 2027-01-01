@@ -553,8 +553,7 @@ fn free_space(directory: &Path) -> Option<u64> {
         return None;
     }
     let system = unsafe { system.assume_init() };
-    matches!(system.f_type as u32, EXT4 | TMPFS)
-        .then(|| system.f_bavail as u64 * system.f_bsize as u64)
+    matches!(system.f_type as u32, EXT4 | TMPFS).then(|| system.f_bavail * system.f_bsize as u64)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -709,7 +708,7 @@ fn id_from_path(dir: &Path) -> Option<u64> {
             .then(|| u32::from_str_radix(text, 16).ok())
             .flatten()
     };
-    Some((half(high)? as u64) << 32 | half(low)? as u64)
+    Some(u64::from(half(high)?) << 32 | u64::from(half(low)?))
 }
 
 #[cfg(test)]

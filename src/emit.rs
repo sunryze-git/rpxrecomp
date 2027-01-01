@@ -91,7 +91,7 @@ struct GuestJumps {
 impl GuestJumps {
     /// A setjmp is a leaf that stores r1 and LR, through mflr, into the buffer at r3. A longjmp
     /// takes r1 from memory other than the stack.
-    fn find(program: &Program) -> GuestJumps {
+    fn find(program: &Program<'_>) -> GuestJumps {
         let mut jumps = GuestJumps::default();
         for function in &program.functions {
             let code = || {
@@ -147,7 +147,7 @@ pub fn bundle_name(stem: &str) -> String {
 }
 
 // Encode arbitrary input stems as safe, unambiguous Make and IR identifiers.
-pub(crate) fn module_names(modules: &[Module]) -> Vec<String> {
+pub(crate) fn module_names(modules: &[Module<'_>]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     modules
         .iter()
@@ -171,7 +171,11 @@ pub(crate) fn module_names(modules: &[Module]) -> Vec<String> {
         .collect()
 }
 
-pub fn write(modules: &[Module], mut output: Output<'_>, options: &Options) -> io::Result<Stats> {
+pub fn write(
+    modules: &[Module<'_>],
+    mut output: Output<'_>,
+    options: &Options,
+) -> io::Result<Stats> {
     let name = options.app.strip_prefix("../").unwrap_or(&options.app);
     if bundle_name(name) != name {
         return Err(io::Error::other(format!(
@@ -415,7 +419,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn write_to(dir: &std::path::Path, modules: &[Module], options: &Options) -> io::Result<Stats> {
+    fn write_to(
+        dir: &std::path::Path,
+        modules: &[Module<'_>],
+        options: &Options,
+    ) -> io::Result<Stats> {
         write(modules, Output::new(dir, &[]).unwrap(), options)
     }
 

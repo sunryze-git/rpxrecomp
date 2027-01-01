@@ -860,7 +860,7 @@ impl Builder {
             };
             self.write_fp(offset, v);
         } else {
-            self.write_slot(offset, t, v)
+            self.write_slot(offset, t, v);
         }
     }
     fn write_fp(&mut self, offset: u32, mut v: FpValue) {
@@ -1297,7 +1297,7 @@ impl Builder {
     /// remapping and individual gather checks in the cold implementation.
     fn multiple(&mut self, pc: u32, addr: Address, first: u32, store: bool) {
         let ea = self.address(addr);
-        let boundary = Boundary::Helper(Effects::transfer((u32::MAX << first) as u128, store));
+        let boundary = Boundary::Helper(Effects::transfer(u128::from(u32::MAX << first), store));
         self.boundary(false, boundary);
         let limit = 0xfc2a0000u32 - 4 * (32 - first);
         let high = self.value(format!("icmp ugt i32 {ea}, {limit}"));
@@ -1311,7 +1311,7 @@ impl Builder {
         } else {
             self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
         };
-        writeln!(self.code,"  call void @ir_multiple(ptr %c, i32 {mapped}, i32 {first}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",store as u8).unwrap();
+        writeln!(self.code,"  call void @ir_multiple(ptr %c, i32 {mapped}, i32 {first}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",u8::from(store)).unwrap();
         let ix = self.value(format!("zext i32 {ea} to i64"));
         let base = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
         let mut reg = first;
@@ -1354,7 +1354,7 @@ impl Builder {
             "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:\n  \
              call void @ir_string(ptr %c, i32 {first}, i32 {ea}, i32 {count}, i32 {}) strictfp\n  \
              br label %done{pc}\nfast{pc}:",
-            store as u8
+            u8::from(store)
         )
         .unwrap();
         let ix = self.value(format!("zext i32 {ea} to i64"));
@@ -1500,7 +1500,7 @@ impl Builder {
                     11 => i.simm().to_string(),
                     _ => g(self, b),
                 };
-                self.compare(i.crf(), &l, &r, op == 11 || op == 31 && x == 0)
+                self.compare(i.crf(), &l, &r, op == 11 || op == 31 && x == 0);
             }
             12 | 13 | 8 => {
                 let l = g(self, a);
@@ -1518,7 +1518,7 @@ impl Builder {
                 self.write(710, "i8", &ca);
                 self.write(4 * d, "i32", &v);
                 if op == 13 {
-                    self.compare(0, &v, "0", true)
+                    self.compare(0, &v, "0", true);
                 }
             }
             19 if x == 150 => self.code.push_str("  fence acquire\n"),
@@ -1684,7 +1684,7 @@ impl Builder {
                 }
                 self.write(a * 4, "i32", &v);
                 if op >= 28 || i.rc() {
-                    self.compare(0, &v, "0", true)
+                    self.compare(0, &v, "0", true);
                 }
             }
             31 if matches!(
@@ -1759,7 +1759,7 @@ impl Builder {
                 };
                 self.write(4 * d, "i32", &v);
                 if i.rc() {
-                    self.compare(0, &v, "0", true)
+                    self.compare(0, &v, "0", true);
                 }
             }
             // Without the overflow forms, whose opcodes are 512 higher.
@@ -1799,7 +1799,7 @@ impl Builder {
                 self.write(710, "i8", &ca);
                 self.write(4 * d, "i32", &v);
                 if i.rc() {
-                    self.compare(0, &v, "0", true)
+                    self.compare(0, &v, "0", true);
                 }
             }
             31 if matches!(
@@ -1855,7 +1855,7 @@ impl Builder {
                     _ => {
                         let mut r = g(self, b);
                         if matches!(x, 60 | 412) {
-                            r = self.value(format!("xor i32 {r}, -1"))
+                            r = self.value(format!("xor i32 {r}, -1"));
                         }
                         let kind = match x {
                             28 | 60 | 476 => "and",
@@ -1872,7 +1872,7 @@ impl Builder {
                 };
                 self.write(4 * a, "i32", &v);
                 if i.rc() {
-                    self.compare(0, &v, "0", true)
+                    self.compare(0, &v, "0", true);
                 }
             }
             42 | 43 | 46 | 47 | 56 | 57 | 60 | 61 => {
@@ -1917,7 +1917,7 @@ impl Builder {
                         self.psq_load(d, &ea, i.0);
                     }
                     if update {
-                        self.write(4 * a, "i32", if a == 0 { &ea } else { &raw })
+                        self.write(4 * a, "i32", if a == 0 { &ea } else { &raw });
                     }
                 }
             }
@@ -1974,7 +1974,7 @@ impl Builder {
                 } else {
                     let m = self.arithmetic(128 + 8 * i.c());
                     if x & 1 == 0 {
-                        r = self.value(format!("fneg double {r}"))
+                        r = self.value(format!("fneg double {r}"));
                     }
                     let v = self.value(format!(
                         "call double @fused(double {l}, double {m}, double {r}) strictfp"
@@ -1987,7 +1987,7 @@ impl Builder {
                 };
                 if op == 59 {
                     v = self.round(&v);
-                    self.write(384 + 8 * d, "double", &v)
+                    self.write(384 + 8 * d, "double", &v);
                 }
                 self.write(128 + 8 * d, "double", &v);
             }
@@ -2154,7 +2154,7 @@ impl Builder {
                 let v = if single { self.round(&v) } else { v };
                 self.write(128 + 8 * dst, "double", &v);
                 if single {
-                    self.write(384 + 8 * dst, "double", &v)
+                    self.write(384 + 8 * dst, "double", &v);
                 }
             }
             Op::Float {
@@ -2223,7 +2223,7 @@ impl Builder {
                 let v = if let Op::Convert(_, _, z) = op {
                     self.value(format!(
                         "call double @ir_convert(double {v}, i32 {}) strictfp",
-                        z as u8
+                        u8::from(z)
                     ))
                 } else {
                     let v = self.round(&v);
@@ -2329,13 +2329,13 @@ impl Builder {
         let ix = self.value(format!("zext i32 {mapped} to i64"));
         let p = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
         if !store {
-            bits = self.value(format!("load i{width}, ptr {p}, align 1"))
+            bits = self.value(format!("load i{width}, ptr {p}, align 1"));
         }
         // A reversed load is already in host order.
         if width != 8 && (store || form != Form::Reversed) {
             bits = self.value(format!(
                 "call i{width} @llvm.bswap.i{width}(i{width} {bits})"
-            ))
+            ));
         }
         if store {
             writeln!(
@@ -2373,7 +2373,7 @@ impl Builder {
             } else {
                 ea
             };
-            self.write(a * 4, "i32", &ea)
+            self.write(a * 4, "i32", &ea);
         }
     }
 }
@@ -2432,7 +2432,7 @@ fn replaced_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
         }
         later |= writes;
         if pc == f.entry || f.labels.contains(&pc) {
-            later = 0
+            later = 0;
         }
     }
     out
@@ -2558,7 +2558,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
         }
         if label {
             if fall.is_some() {
-                writeln!(b.code, "  br label %L{pc}").unwrap()
+                writeln!(b.code, "  br label %L{pc}").unwrap();
             }
             writeln!(b.code, "L{pc}:").unwrap();
             // The entry also joins when lower blocks come first: the arguments passed in
@@ -2602,7 +2602,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 writeln!(
                     b.code,
                     "  call void @ir_fpscr(ptr %c, i32 {mask}, i32 {v}, i32 {}) strictfp",
-                    set_bit as u8
+                    u8::from(set_bit)
                 )
                 .unwrap();
             }
@@ -2745,7 +2745,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             }
             Op::Mtctr(n) => {
                 let v = b.read(n * 4, "i32");
-                b.write(644, "i32", &v)
+                b.write(644, "i32", &v);
             }
             Op::Branch(Flow::Call(t) | Flow::CondCall(t)) => {
                 b.write(640, "i32", &next.to_string());
@@ -2756,7 +2756,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                             b.code,
                             "  br i1 {test}, label %call{pc}, label %skip{pc}\ncall{pc}:"
                         )
-                        .unwrap()
+                        .unwrap();
                     }
                     let pad = program.rpx.landing_pads.get(&pc);
                     if let Some(name) = import {
@@ -2780,7 +2780,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     }
                     if pred.is_some() {
                         writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
-                        b.joins = true
+                        b.joins = true;
                     }
                 }
             }
@@ -2793,7 +2793,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                         b.code,
                         "  br i1 {test}, label %taken{pc}, label %skip{pc}\ntaken{pc}:"
                     )
-                    .unwrap()
+                    .unwrap();
                 }
                 let target = match ppc::flow(i.0, pc) {
                     Flow::Jump(t) | Flow::CondJump(t) => Some(t),
@@ -2802,7 +2802,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 };
                 if let Some(name) = import {
                     if polls {
-                        b.poll(pc)
+                        b.poll(pc);
                     }
                     b.tail(name);
                 } else if let Some(t) = target {
@@ -2815,7 +2815,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                         });
                         if memory {
                             b.code
-                                .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n")
+                                .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n");
                         }
                         if polls {
                             b.poll(pc);
@@ -2831,15 +2831,15 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                                     .map(|a| program.word(a).unwrap())
                                     .collect();
                                 if ppc::polls_reserved_word(&words) {
-                                    b.code.push_str("  call void @ir_spin() strictfp\n")
+                                    b.code.push_str("  call void @ir_spin() strictfp\n");
                                 }
                             }
                         }
                     }
                     if f.labels.contains(&t) && f.body.contains(&t) {
-                        writeln!(b.code, "  br label %L{t}").unwrap()
+                        writeln!(b.code, "  br label %L{t}").unwrap();
                     } else if program.entries.contains(&t) {
-                        b.tail(format!("fn_{t:08X}"))
+                        b.tail(format!("fn_{t:08X}"));
                     } else {
                         b.bad_branch(pc, t);
                         b.code.push_str("  unreachable\n");
@@ -2855,9 +2855,9 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 }
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
-                    b.joins = true
+                    b.joins = true;
                 } else {
-                    fall = None
+                    fall = None;
                 }
             }
             Op::Syscall => b.runtime_call(format!("@ppc_syscall(ptr %c, i32 {pc})")),
@@ -3358,7 +3358,7 @@ mod tests {
             if entry == 0xf000 {
                 assert!(
                     !body.builder.code.contains("@widen(") && !body.builder.code.contains("@cut(")
-                )
+                );
             }
             if entry == 0x2000 {
                 assert!(!body.builder.code.contains("~{memory}"));
@@ -3832,8 +3832,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                 // Few registers, so that the operands overlap.
                 let mut reg = || 1 + below(5);
                 let (d, a, b, m) = (reg(), reg(), reg(), reg());
-                let load =
-                    d << 21 | 3 << 16 | below(2) << 15 | below(2) * 2 << 12 | (below(16) * 4);
+                let load = d << 21 | 3 << 16 | below(2) << 15 | below(2) << 13 | below(16) << 2;
                 words.push(match below(21) {
                     0..=2 => 56 << 26 | load,
                     3 | 4 => 60 << 26 | load,
@@ -4016,7 +4015,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                         x_form([31, 4][below(2) as usize], 0, a, b, 1014)
                     }
                     _ => [
-                        43 << 26 | d << 21 | 3 << 16 | 2 * below(4),
+                        43 << 26 | d << 21 | 3 << 16 | below(4) << 1,
                         x_form(63, 1 + below(5), 0, 1 + below(5), 136),
                         x_form(31, 0, 3, 10, 54),
                         x_form(31, 0, 0, 0, 598),

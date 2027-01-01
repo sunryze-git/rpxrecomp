@@ -69,7 +69,7 @@ impl Metadata {
             return Err("the title's metadata does not have Nintendo's signature".into());
         }
         let mut covered = 0;
-        for group in tmd[GROUPS..CONTENTS].chunks_exact(GROUP_SIZE) {
+        for group in tmd[GROUPS..CONTENTS].as_chunks::<GROUP_SIZE>().0 {
             let first = usize::from(be16(group, 0).ok_or(cut)?);
             let members = usize::from(be16(group, 2).ok_or(cut)?);
             if members == 0 {
@@ -95,7 +95,9 @@ impl Metadata {
             return Err("the server sent the metadata of another title".into());
         }
         let contents = records
-            .chunks_exact(CONTENT_SIZE)
+            .as_chunks::<CONTENT_SIZE>()
+            .0
+            .iter()
             .map(|record| {
                 Some(Content {
                     id: be32(record, 0)?,

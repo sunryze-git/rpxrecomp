@@ -157,8 +157,10 @@ impl Builder {
         assert_eq!(sections[1].addr, base + 0x1000);
         let bytes = [&sections[0].data[..], &sections[1].data].concat();
         let words = bytes
-            .chunks_exact(4)
-            .map(|word| u32::from_be_bytes(word.try_into().unwrap()));
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&word| u32::from_be_bytes(word));
         self.add(name, words.collect(), flags);
     }
 

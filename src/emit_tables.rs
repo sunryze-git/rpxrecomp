@@ -68,7 +68,7 @@ fn abi_version() -> &'static str {
 
 /// The bytes that relocations and patches changed in each section, as (section, offset, length,
 /// offset in the byte table), and that byte table.
-fn fixups(modules: &[Module]) -> (Vec<String>, Vec<u8>) {
+fn fixups(modules: &[Module<'_>]) -> (Vec<String>, Vec<u8>) {
     let (mut rows, mut bytes) = (Vec::new(), Vec::new());
     let sections = modules
         .iter()
@@ -104,7 +104,7 @@ pub const MEMORY: &str = "@ir_mem_base = hidden constant ptr inttoptr (i64 @GUES
 
 /// Writes recomp_tables.ll. recomp.mk fills in what depends on the target: `@GUEST_BASE@`, `@ARCH@`,
 /// `@LEVEL@` and `@BUILD_ID@`, which no string can contain.
-pub fn write(modules: &[Module], hooks: &BTreeSet<u32>, title_id: u64) -> String {
+pub fn write(modules: &[Module<'_>], hooks: &BTreeSet<u32>, title_id: u64) -> String {
     let main = modules[0].program.rpx;
     let names = module_names(modules);
     let mut t = Tables::default();
@@ -124,7 +124,8 @@ pub fn write(modules: &[Module], hooks: &BTreeSet<u32>, title_id: u64) -> String
             let (lib, name) = (t.text(&import.lib), t.text(&import.name));
             imports.push(format!(
                 "i32 {index}, {lib}, {name}, i32 {}, i32 {}, ptr {symbol}",
-                import.addr, import.is_func as u32
+                import.addr,
+                u32::from(import.is_func)
             ));
         }
     }
@@ -161,7 +162,8 @@ pub fn write(modules: &[Module], hooks: &BTreeSet<u32>, title_id: u64) -> String
             let name = t.text(&export.name);
             exports.push(format!(
                 "i32 {index}, {name}, i32 {}, i32 {}",
-                export.addr, export.is_func as u32
+                export.addr,
+                u32::from(export.is_func)
             ));
         }
         for section in rpx.sections.iter().filter(|s| s.is_loaded()) {

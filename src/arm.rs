@@ -180,7 +180,7 @@ impl Ops {
     fn emit(&self, out: &mut String, base: u32) {
         let val = |v| match v {
             Temp(i) => Temp(base + i),
-            imm => imm,
+            Imm(value) => Imm(value),
         };
         for (i, op) in self.0.iter().enumerate() {
             let id = base + i as u32;
@@ -314,7 +314,7 @@ impl Ops {
                 let c = if matches!(op, 5..=7) {
                     self.read(C)
                 } else {
-                    Imm(sub as u32)
+                    Imm(u32::from(sub))
                 };
                 return self.add(a, b, c, set);
             }
@@ -743,17 +743,23 @@ fn single(word: u32, addr: u32, extra: bool, code: Option<&dyn Code>) -> Insn {
     b
 }
 
+/// How a load or store of several registers steps through memory.
+struct Block {
+    load: bool,
+    /// The address changes before each access, not after it.
+    pre: bool,
+    up: bool,
+    writeback: bool,
+}
+
 impl Ops {
-    fn block(
-        &mut self,
-        rn: u32,
-        mask: u32,
-        load: bool,
-        pre: bool,
-        up: bool,
-        writeback: bool,
-        pc: u32,
-    ) -> Option<Value> {
+    fn block(&mut self, rn: u32, mask: u32, kind: Block, pc: u32) -> Option<Value> {
+        let Block {
+            load,
+            pre,
+            up,
+            writeback,
+        } = kind;
         let bytes = 4 * mask.count_ones();
         let base = self.read(rn);
         let end = self.bin(if up { "add" } else { "sub" }, base, Imm(bytes));
@@ -793,9 +799,13 @@ fn block_transfer(word: u32, addr: u32) -> Insn {
         return unsupported(4, addr, word);
     }
     let mut b = Insn::new(4, if load { "ldm" } else { "stm" });
-    b.target = b
-        .ops
-        .block(rn, mask, load, pre, up, writeback, addr.wrapping_add(12));
+    let kind = Block {
+        load,
+        pre,
+        up,
+        writeback,
+    };
+    b.target = b.ops.block(rn, mask, kind, addr.wrapping_add(12));
     let pop = load && rn == 13 && writeback && up && !pre;
     if pop {
         b.popped = mask & 0x7fff;
@@ -1170,7 +1180,13 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
                 let pop = half & 2048 != 0;
                 let mask = (half & 255) | ((half >> 8 & 1) << if pop { 15 } else { 14 });
                 let mut b = Insn::new(2, if pop { "pop" } else { "push" });
-                b.target = b.ops.block(13, mask, pop, !pop, pop, true, pc);
+                let kind = Block {
+                    load: pop,
+                    pre: !pop,
+                    up: pop,
+                    writeback: true,
+                };
+                b.target = b.ops.block(13, mask, kind, pc);
                 if pop {
                     b.popped = mask & 0x7fff;
                 }
@@ -1188,7 +1204,13 @@ pub fn thumb(half: u32, next: Option<u32>, addr: u32, code: &dyn Code) -> Insn {
             }
             let load = group == 25;
             let mut b = Insn::new(2, if load { "ldm" } else { "stm" });
-            b.ops.block(lo(8), mask, load, false, true, true, pc);
+            let kind = Block {
+                load,
+                pre: false,
+                up: true,
+                writeback: true,
+            };
+            b.ops.block(lo(8), mask, kind, pc);
             b
         }
         0x1A | 0x1B => {
@@ -1265,7 +1287,7 @@ impl Ops {
         *next += self.len();
         result.map(|v| match v {
             Temp(i) => Temp(base + i),
-            imm => imm,
+            Imm(value) => Imm(value),
         })
     }
 }

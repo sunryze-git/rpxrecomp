@@ -179,7 +179,7 @@ impl Keys {
 }
 
 /// Tells Cafe how far the command is.
-fn progress(step: std::fmt::Arguments) {
+fn progress(step: std::fmt::Arguments<'_>) {
     if std::env::var_os("RPX_PROGRESS").is_some() {
         println!("rpx-progress: nus {step}");
     }
@@ -855,7 +855,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 }
             }
             (id, "title" | "newest" | "update") if ids.is_empty() => {
-                ids.push(parse_title_id(id).ok_or(USAGE)?)
+                ids.push(parse_title_id(id).ok_or(USAGE)?);
             }
             _ => return Err(USAGE.into()),
         }
@@ -922,10 +922,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                 .map_err(|why| format!("{id:016x}: {why}"))?;
             match outcome {
                 Outcome::Downloaded(version) => {
-                    println!("{}: version {version} downloaded", directory.display())
+                    println!("{}: version {version} downloaded", directory.display());
                 }
                 Outcome::Current(version) => {
-                    println!("{}: version {version} is up to date", directory.display())
+                    println!("{}: version {version} is up to date", directory.display());
                 }
             }
             Ok(())

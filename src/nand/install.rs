@@ -10,7 +10,7 @@ use super::{
     sync_dir, sync_file_system,
 };
 use crate::title;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -215,9 +215,9 @@ fn record_missing(
     let recorded = manifest.files.len();
     for path in files_under(title).map_err(|e| format!("{}: {e}", title.display()))? {
         let name = format!("{prefix}{}", relative(title, &path)?);
-        if !manifest.files.contains_key(&name) {
+        if let Entry::Vacant(entry) = manifest.files.entry(name) {
             let hash = sha256::file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            manifest.files.insert(name, hash);
+            entry.insert(hash);
         }
     }
     if manifest.files.len() == recorded {
@@ -319,7 +319,7 @@ fn add_to_title_list(rights: &Path, id: u64) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    if list.chunks_exact(8).any(|entry| entry == id.to_be_bytes()) {
+    if list.as_chunks().0.contains(&id.to_be_bytes()) {
         return Ok(());
     }
     list.extend(id.to_be_bytes());

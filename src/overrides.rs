@@ -382,7 +382,7 @@ pub(crate) mod tests {
     fn coreinit_overrides_reject_another_build() {
         let moved = |name: &'static str| {
             move |exports: &mut Vec<Export>| {
-                exports.iter_mut().find(|e| e.name == name).unwrap().addr += 4
+                exports.iter_mut().find(|e| e.name == name).unwrap().addr += 4;
             }
         };
         let without = |name: &'static str| {

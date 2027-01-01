@@ -62,7 +62,9 @@ fn be32(data: &[u8], at: usize) -> Option<u32> {
 }
 
 fn be16(data: &[u8], at: usize) -> Option<u32> {
-    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?) as u32)
+    Some(u32::from(u16::from_be_bytes(
+        data.get(at..at + 2)?.try_into().ok()?,
+    )))
 }
 
 fn is_arm_elf(elf: &[u8]) -> bool {
@@ -199,7 +201,7 @@ fn arm_clobbers_flags(w: u32) -> bool {
     let extra_ldst = (w >> 25) & 7 == 0 && w & 0x90 == 0x90 && w & 0x60 != 0;
     let dp_sets = !extra_ldst && (w >> 26) & 3 == 0 && (w >> 20) & 1 != 0;
     let call =
-        w & 0x0F00_0000 == 0x0B00_0000 || w & 0x0FFF_FFF0 == 0x012F_FF30 || w >> 25 == 0b1111_101;
+        w & 0x0F00_0000 == 0x0B00_0000 || w & 0x0FFF_FFF0 == 0x012F_FF30 || w >> 25 == 0b111_1101;
     dp_sets || call
 }
 
@@ -515,10 +517,11 @@ impl<'a> Program<'a> {
                     break;
                 }
                 let Some(insn) = self.decode(key) else { break };
-                if let Some(value) = insn.literal {
-                    if self.in_code(value & !1) && (value & 1 != 0 || value & 3 == 0) {
-                        pointers.insert(value);
-                    }
+                if let Some(value) = insn.literal
+                    && self.in_code(value & !1)
+                    && (value & 1 != 0 || value & 3 == 0)
+                {
+                    pointers.insert(value);
                 }
                 let next = addr + insn.len;
                 let flow = insn.flow.clone();
@@ -726,7 +729,7 @@ define hidden void @{name}_body(ptr noalias %c, i32 %return_address) {{
                 }
                 Flow::Next | Flow::Stop => {}
                 Flow::Jump(t) | Flow::CondJump(t) => {
-                    writeln!(out, "{}", self.transfer(f, addr, t)).unwrap()
+                    writeln!(out, "{}", self.transfer(f, addr, t)).unwrap();
                 }
                 Flow::Call(t) | Flow::CondCall(t) => {
                     if self.program.entries.contains(&t) {
@@ -744,7 +747,7 @@ define hidden void @{name}_body(ptr noalias %c, i32 %return_address) {{
                     }
                 }
                 Flow::Return | Flow::CondReturn => {
-                    writeln!(out, "  store i32 {}, ptr %pc\n  ret void", target.unwrap()).unwrap()
+                    writeln!(out, "  store i32 {}, ptr %pc\n  ret void", target.unwrap()).unwrap();
                 }
                 Flow::IndirectCall | Flow::CondIndirectCall => {
                     Self::call(
@@ -1475,7 +1478,7 @@ mod tests {
     // Link the translated functions with a separate IR test driver. Each case
     // starts with a zeroed ARMContext and checks architectural register values.
     type Case<'a> = (u32, &'a [(u32, u32)], &'a [(u32, u32)]);
-    fn execute(program: &Program, indirect: &str, cases: &[Case<'_>]) {
+    fn execute(program: &Program<'_>, indirect: &str, cases: &[Case<'_>]) {
         use std::process::Command;
         let scratch = crate::title::Staging::new(&std::env::temp_dir().join("iosu-ir")).unwrap();
         let dir = &scratch.path;

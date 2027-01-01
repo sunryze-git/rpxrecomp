@@ -137,7 +137,7 @@ fn subtract(a: &mut Number, b: &Number) {
     let mut borrow = false;
     for (a, b) in a.iter_mut().zip(b) {
         let (value, first) = a.overflowing_sub(*b);
-        let (value, second) = value.overflowing_sub(borrow as u32);
+        let (value, second) = value.overflowing_sub(u32::from(borrow));
         *a = value;
         borrow = first || second;
     }
@@ -149,7 +149,8 @@ fn multiply(a: &Number, b: &Number, modulus: &Number) -> Number {
     let mut add = |term: Option<&Number>| {
         let mut carry = 0;
         for i in 0..LIMBS {
-            let sum = result[i] as u64 + term.map_or(result[i], |term| term[i]) as u64 + carry;
+            let sum =
+                u64::from(result[i]) + u64::from(term.map_or(result[i], |term| term[i])) + carry;
             result[i] = sum as u32;
             carry = sum >> 32;
         }

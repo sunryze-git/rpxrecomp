@@ -76,8 +76,8 @@ impl State {
 fn portable(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
     for block in blocks {
         let mut w = [0u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (i, &word) in block.as_chunks().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -123,9 +123,15 @@ fn compressor() -> Compress {
 }
 
 #[cfg(target_arch = "x86_64")]
+/// # Safety
+/// The CPU must have SHA and SSE4.1.
 #[target_feature(enable = "sha,sse4.1")]
 fn sha_ni(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
-    use std::arch::x86_64::*;
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi64x,
+        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi8,
+        _mm_shuffle_epi32, _mm_storeu_si128,
+    };
     // SAFETY: each unaligned load and store covers 16 bytes of its array.
     unsafe {
         // The instructions keep the state as ABEF and CDGH.
@@ -170,9 +176,14 @@ fn sha_ni(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+/// # Safety
+/// The CPU must have SHA-2.
 #[target_feature(enable = "sha2")]
 fn armv8_sha2(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
-    use std::arch::aarch64::*;
+    use std::arch::aarch64::{
+        uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8,
+        vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
     // SAFETY: each load and store covers 16 bytes of its array.
     unsafe {
         let mut abcd = vld1q_u32(hash.as_ptr());

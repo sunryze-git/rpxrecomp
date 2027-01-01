@@ -116,7 +116,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         match arg.as_str() {
             "--json" if command == "install" && !json => json = true,
             "--from" if command == "init" || command == "upgrade" => {
-                from = Some(PathBuf::from(args.next().ok_or(USAGE)?))
+                from = Some(PathBuf::from(args.next().ok_or(USAGE)?));
             }
             _ if !arg.starts_with('-') => paths.push(PathBuf::from(arg)),
             _ => return Err(USAGE.into()),
@@ -1203,7 +1203,7 @@ mod json {
                 '\\' => out.push_str("\\\\"),
                 '\n' => out.push_str("\\n"),
                 letter if (letter as u32) < 0x20 => {
-                    out.push_str(&format!("\\u{:04x}", letter as u32))
+                    out.push_str(&format!("\\u{:04x}", letter as u32));
                 }
                 letter => out.push(letter),
             }
