@@ -3,6 +3,7 @@
 #include "gx2.h"
 #include "gx2_frame_stats.h"
 #include "latte_render.h"
+#include <algorithm>
 #include <cinttypes>
 #include <ctime>
 #include <stdexcept>
@@ -16,11 +17,12 @@
 namespace latte {
 namespace {
 
-uint64_t thread_time() {
+uint64_t read_clock(clockid_t clock) {
     timespec t{};
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    clock_gettime(clock, &t);
     return uint64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
 }
+uint64_t thread_time() { return read_clock(CLOCK_THREAD_CPUTIME_ID); }
 
 // Counts what the constructing thread runs in user mode. Other load on the machine slows a pass down
 // but hardly changes this. The counter is pinned: it counts all the time or its reads fail.
@@ -70,10 +72,10 @@ class Player {
                  [] { return player->clock(); },
                  render_draw,
                  invalidate_textures,
-                 wait_work,
+                 [] { player->wait_all(); },
                  sample_occlusion,
                  submit_work,
-                 completed_work,
+                 [] { return player->finished.load(); },
                  invalidate_texture_cache,
                  queue_occlusion,
                  stream_callbacks()};
@@ -83,7 +85,10 @@ class Player {
     ReplayFrame frame;
     InstructionCounter instructions;
     size_t next_clock = 0;
-    uint64_t flips = 0, frame_draws = 0;
+    // The work that the replay has waited for. The processor learns of no other finished work, because a title can
+    // draw an object or leave it out by whether the GPU has answered yet, and that would differ from pass to pass.
+    std::atomic<uint64_t> finished = 0;
+    uint64_t flips = 0, frame_draws = 0, others = 0;
     bool unsubmitted = false;
     std::optional<bool> passing; // the recorded end of the next wait, and whether it had blocked
 
@@ -94,24 +99,42 @@ class Player {
     }
 
     template<class Work>
-    void timed(Work &&work) {
-        const auto first = instructions.read();
-        const auto start = thread_time();
+    void elapsed(Work &&work) {
+        const auto start = read_clock(CLOCK_MONOTONIC);
         work();
-        frame.cp_ns += thread_time() - start;
-        frame.instructions += instructions.read() - first;
+        frame.elapsed_ns += read_clock(CLOCK_MONOTONIC) - start;
+    }
+    template<class Work>
+    void timed(Work &&work) {
+        elapsed([&] {
+            const auto first = instructions.read();
+            const auto start = thread_time();
+            work();
+            frame.cp_ns += thread_time() - start;
+            frame.instructions += instructions.read() - first;
+        });
+    }
+    // CPU time of the other threads since the last call.
+    uint64_t others_time() {
+        const auto now = read_clock(CLOCK_PROCESS_CPUTIME_ID) - thread_time();
+        return now - std::exchange(others, now);
     }
 
     void wait_gpu(uint64_t work) {
         if (completed_work() < work) gpu->wait(work, 1, UINT64_MAX);
+        if (finished < work) finished = work;
+    }
+
+    void wait_all() {
+        wait_work();
+        finished = submitted_work();
     }
 
     // The guest only reused memory once the GPU was done with it, so its writes wait for the GPU.
     void settle() {
         wait_gpu(submitted_work());
         timed([&] {
-            if (cp.has_pending_writes() || has_pending_stream_publishes())
-                cp.publish_completed_writes(completed_work());
+            if (cp.has_pending_writes() || has_pending_stream_publishes()) cp.publish_completed_writes(finished);
         });
     }
 
@@ -128,7 +151,7 @@ class Player {
 
     void finish_gpu() {
         cp.submit_unsubmitted();
-        wait_work();
+        wait_all();
         cp.publish_completed_writes(completed_work());
     }
 
@@ -152,12 +175,21 @@ class Player {
         cp.restore_state(file.state);
         next_clock = 0;
         frame_draws = cp.draws;
-        CafeUiPerformance stats;
-        gx2::vk::frame_stats.poll(true, stats);
         // The first frame can leave an output as it was. Its swap shows these unless it scans a new one.
         scan(file.shown);
+        finish_frames();
         unsubmitted = false;
         passing.reset();
+        others_time();
+    }
+
+    // Returns the GPU time of the work that no frame has reported yet.
+    uint64_t finish_frames() {
+        finish_gpu();
+        swap_frame();
+        CafeUiPerformance stats;
+        gx2::vk::frame_stats.poll(true, stats);
+        return stats.gpu_time;
     }
 
     // cp_worker's choice for a burst that keeps up with the guest: submit what retired, unless
@@ -184,7 +216,7 @@ class Player {
             });
             if (state == Result::Fault) fail(cp.error);
             if (state != Result::Waiting || cp.wait_reason != Processor::Wait::Writeback) break;
-            wait_gpu(cp.blocked_work);
+            elapsed([&] { wait_gpu(cp.blocked_work); });
         }
         if (passing) fail("the recording passed a wait that the replay did not reach,");
     }
@@ -291,11 +323,19 @@ public:
                 command(e);
                 events = events.subspan(1);
             }
-            if (e.kind == CaptureKind::Frame) result.frames.push_back(std::exchange(frame, {}));
+            if (e.kind == CaptureKind::Frame) {
+                frame.process_ns = frame.cp_ns + others_time();
+                result.frames.push_back(std::exchange(frame, {}));
+                if (std::ranges::count(options.settle, result.frames.size()))
+                    result.frames.back().gpu_ns += finish_frames();
+            }
             // A new submission, or one that this event lets past its wait.
-            else if (cp.queued_word_count()) run();
+            else if (cp.queued_word_count())
+                run();
         }
-        finish_gpu();
+        // The last frames were still on the GPU when they were shown.
+        const auto rest = finish_frames();
+        if (!result.frames.empty()) result.frames.back().gpu_ns += rest;
         if (!instructions.working())
             for (auto &f : result.frames) f.instructions = 0;
         result.draws = cp.draws;
@@ -342,23 +382,28 @@ void replay_and_print(const CaptureFile &file, const ReplayOptions &options, con
         for (size_t i = 0; i < result.frames.size(); ++i) {
             const auto &f = result.frames[i];
             sum.cp_ns += f.cp_ns;
+            sum.elapsed_ns += f.elapsed_ns;
+            sum.process_ns += f.process_ns;
             sum.instructions += f.instructions;
             sum.gpu_ns += f.gpu_ns;
             sum.draws += f.draws;
             sum.flushes += f.flushes;
             sum.submits += f.submits;
             hidden += !f.shown;
-            std::printf("pass %u frame %zu cp=%.3f minstr=%.3f gpu=%.3f draws=%" PRIu64 " flushes=%" PRIu64
-                        " submits=%" PRIu64,
-                        pass, i, f.cp_ns / 1e6, f.instructions / 1e6, f.gpu_ns / 1e6, f.draws, f.flushes, f.submits);
+            std::printf("pass %u frame %zu elapsed=%.3f cp=%.3f process=%.3f minstr=%.3f gpu=%.3f draws=%" PRIu64
+                        " flushes=%" PRIu64 " submits=%" PRIu64,
+                        pass, i, f.elapsed_ns / 1e6, f.cp_ns / 1e6, f.process_ns / 1e6, f.instructions / 1e6,
+                        f.gpu_ns / 1e6, f.draws, f.flushes, f.submits);
             if (options.hash) std::printf(" tv=%016" PRIx64 " drc=%016" PRIx64, f.images[0], f.images[1]);
             std::putchar('\n');
         }
         const double frames = double(result.frames.size()), cp = sum.cp_ns / 1e6 / frames;
-        std::printf("pass %u%s frames=%zu cp=%.4f ms/frame minstr=%.4f gpu=%.4f ms/frame draws=%" PRIu64
-                    " flushes=%" PRIu64 " submits=%" PRIu64 "\n",
-                    pass, pass < options.warmups ? " (warm-up)" : "", result.frames.size(), cp,
-                    sum.instructions / 1e6 / frames, sum.gpu_ns / 1e6 / frames, sum.draws, sum.flushes, sum.submits);
+        std::printf(
+            "pass %u%s frames=%zu elapsed=%.4f ms/frame cp=%.4f ms/frame process=%.4f ms/frame minstr=%.4f gpu=%.4f ms/frame draws=%" PRIu64
+            " flushes=%" PRIu64 " submits=%" PRIu64 "\n",
+            pass, pass < options.warmups ? " (warm-up)" : "", result.frames.size(), sum.elapsed_ns / 1e6 / frames, cp,
+            sum.process_ns / 1e6 / frames, sum.instructions / 1e6 / frames, sum.gpu_ns / 1e6 / frames, sum.draws,
+            sum.flushes, sum.submits);
         if (hidden) std::printf("pass %u could not show %zu frames\n", pass, hidden);
         if (pass >= options.warmups) {
             least = measured ? std::min(least, cp) : cp;

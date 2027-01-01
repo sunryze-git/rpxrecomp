@@ -530,6 +530,8 @@ scripts/bench.py wait JOB_ID --timeout 360
 Use the directory reported as `images` for `OUTPUT` below. Keep a private copy outside the
 bench for long-term use. The bench eventually expires old jobs.
 
+Compare two builds with [`submit replay`](bench.md#test-the-renderer). To look at single frames, play it by hand:
+
 ```sh
 scripts/bench.py run --timed -- build/recomp/host/cafe --latte-replay "$OUTPUT/menu.latte" --passes 5
 ```
@@ -545,22 +547,25 @@ prints each frame and pass, then the mean and the spread (highest pass minus low
 
 | Field | Meaning |
 |---|---|
+| `elapsed` | Time of the same work as in `cp`, with its waits for shaders and for GPU results that commands need, in milliseconds |
+| `process` | `cp` and the CPU time of all other threads, such as those that compile shaders |
 | `cp` | CPU time of the command processor and renderer thread, in milliseconds |
 | `minstr` | Instructions that thread ran in user mode for the same work, in millions, or 0 without access to a hardware counter |
-| `gpu` | GPU time that completed since the previous frame. It depends on the GPU's clock speed |
+| `gpu` | GPU time that completed since the previous frame, so mostly of the frames before it. The last frame has the rest. It depends on the GPU's clock speed |
 | `draws` | Draws the command processor ran |
 | `flushes`, `submits` | Renderer batches and queue submissions |
 
 - Replay stops with an error when a frame's draws or retired submissions differ from the recording.
 - `--hash` adds a hash of each shown image. Compare hashes between builds to check that a change draws
   the same. Leave it off when timing, because it reads every image back.
+- `--settle 2,10` finishes the GPU's work after the first 2 and the first 10 frames of each pass, so that all of it
+  counts for the frames before.
 - The settings of the running build apply, so set `RECOMP_LATTE_RENDERER_MODE` and similar variables
   the same way for both builds.
 - Other programs slow `cp` down, mostly in bursts, but hardly change `minstr`. Compare small changes by
   `minstr`, and check `cp` on an idle machine as well: `minstr` does not show cache misses or time in the
   kernel.
-- Replay has no guest threads competing for the CPU, and it submits work without the live batching and
-  deferral. Confirm a kept change in the title itself.
+- The bench guide lists [what a replay cannot show](bench.md#test-the-renderer).
 - Matching hashes do not show that the image is right, only that both builds draw the same one. Compare
   a new capture with screenshots of the title once.
 - Every pass starts from the render targets that existed when the capture started, loaded from guest

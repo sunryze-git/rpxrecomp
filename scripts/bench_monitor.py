@@ -184,7 +184,7 @@ class Reader:
             )
         if spec:
             title = str(state["label"]).partition(" ")[2] or state["label"]
-            job["name"] = f"{'Time' if kind == 'time' else 'Capture'} {mask(title)}"
+            job["name"] = f"{dict(time='Time', replay='Replay').get(kind, 'Capture')} {mask(title)}"
             job.update(pairs=int(spec["pairs"]), compare=bool(spec["base"]), settings=sorted(map(str, spec["env"])))
         elif command:
             job.update(command=" ".join(mask_command(command)), name=command_name(command) or job["name"])

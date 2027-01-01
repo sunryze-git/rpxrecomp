@@ -1729,7 +1729,7 @@ int replay_capture(const char *path, const latte::ReplayOptions &options) {
     return !gx2::finish_renderer() && !status ? 1 : status;
 }
 
-// --latte-replay <capture> [--passes <count>] [--hash]
+// --latte-replay <capture> [--passes <count>] [--settle <frames>,...] [--hash]
 bool parse_replay(int argc, char **argv, latte::ReplayOptions &options) {
     if (argc < 3) return false;
     for (int i = 3; i < argc; ++i) {
@@ -1739,6 +1739,15 @@ bool parse_replay(int argc, char **argv, latte::ReplayOptions &options) {
             const unsigned long passes = strtoul(argv[++i], &end, 10);
             if (*end || !passes || passes > 1000000) return false;
             options.passes = uint32_t(passes);
+        } else if (!strcmp(argv[i], "--settle") && i + 1 < argc) {
+            for (const char *at = argv[++i];;) {
+                char *end;
+                const unsigned long frames = strtoul(at, &end, 10);
+                if (end == at || !frames || frames > 1000000 || (*end && *end != ',')) return false;
+                options.settle.push_back(uint32_t(frames));
+                if (!*end) break;
+                at = end + 1;
+            }
         } else return false;
     }
     return true;
@@ -1763,7 +1772,7 @@ int runtime_main(int argc, char **argv, const CafeFrontend &frontend) {
         fprintf(help ? stdout : stderr,
                 "usage: %s [--version | --boot | bundle directory or program .so]\n"
                 "       %s --prepare-shaders <bundle directory or program .so> [workers]\n"
-                "       %s --latte-replay <capture> [--passes <count>] [--hash]\n"
+                "       %s --latte-replay <capture> [--passes <count>] [--settle <frames>,...] [--hash]\n"
                 "Open the library, boot the system with --boot, or run a bundle directly.\n"
                 "SDL_VIDEO_DRIVER=offscreen runs without a window and skips the library.\n",
                 argv[0], argv[0], argv[0]);

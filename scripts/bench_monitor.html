@@ -91,7 +91,7 @@ function choose(button,id){
 const ran=j=>j.ran??now-j.started+j.used;
 function pair(j){
   const m=/^running: (\w+)-(\d+)(?:-try(\d+))?$/.exec(j.reason);
-  return m&&j.kind=='time'?{text:`${j.compare?'pair':'run'} ${m[2]} of ${Math.max(m[2],j.pairs)}`,side:m[1],attempt:+m[3]}:null}
+  return m&&j.kind!='shots'?{text:`${j.compare?'pair':'run'} ${m[2]} of ${Math.max(m[2],j.pairs)}`,side:m[1],attempt:+m[3]}:null}
 function note(j){
   if(j.dead)return['its process is gone','soon'];
   if(j.status=='running')return[pair(j)?`${pair(j).text}, ${span(ran(j))}`:span(ran(j))];
@@ -106,7 +106,7 @@ function cell(j){
   e.title=j.name;choose(e,j.id);return e}
 function about(j){
   if(!j.pairs)return'';
-  const what=j.kind=='time'?`${count(j.pairs,j.compare?'pair':'run')}${j.compare?' of new build and baseline':''}`:j.compare?'Compares two builds':'Captures one build';
+  const what=j.kind!='shots'?`${count(j.pairs,j.compare?'pair':'run')}${j.compare?' of new build and baseline':''}`:j.compare?'Compares two builds':'Captures one build';
   return what+(j.settings.length?`. Settings: ${j.settings.join(', ')}`:'')}
 function details(j){
   const e=el('div','more'),left=el('div'),right=el('div','mute'),say=s=>right.append(el('p','',s));

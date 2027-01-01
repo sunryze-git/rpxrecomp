@@ -10,6 +10,7 @@ import random
 import re
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,30 @@ with open(env["FAKE_LOG"], "a") as log:
 """
 
 
+# It replays 14 frames. The cost of the first pass is tenfold. FAKE_LATE names a frame of it that lacks a draw.
+REPLAYER = """#!%s
+import os, sys
+env, (_, option, capture, _, passes, _, settle, *hashes) = os.environ, sys.argv
+assert option == "--latte-replay" and env["RECOMP_LATTE_RENDERER_MODE"] == "performance" and "SECRET" not in env
+assert settle == "2,10"
+assert not list(os.scandir(env["XDG_CACHE_HOME"])), "the caches are not empty"
+name = os.path.basename(os.getcwd())
+if name == env.get("FAKE_CRASH"): sys.exit("replay broke")
+for n in range(3 + int(passes)):
+    for f in range(14):
+        cost = float(env.get("FAKE_COST", 2)) * (1 if n else 10) * (8 if f == 3 else 30 if n and f < 2 else 1)
+        late, at = map(int, env.get("FAKE_STALL", "0:0").split(":"))
+        wait = late if (n, f) == (0, at) else 0
+        spike = 50 if "FAKE_SPIKE" in env and (n, f) == (4, 6) else 0
+        image = f"{f + 1:016x}"
+        if n == 0 and f == int(env.get("FAKE_LATE", -1)) or f == 3 and env.get("FAKE_WRONG"): image = "f" * 16
+        if f == 0 and env.get("FAKE_LOOSE"): image = f"{n + 99:016x}"
+        text = f"pass {n} frame {f} elapsed={cost + wait + spike:.3f} cp={cost:.3f} process={cost * 2 + wait:.3f} minstr={cost * 9:.3f} gpu={env.get('FAKE_GPU', 1) if not spike else 99} draws=5 flushes=1 submits=2"
+        print(text + (f" tv={image} drc={1:016x}" if hashes else ""))
+    if "FAKE_SKIP" in env or "FAKE_SKIP_TIMED" in env and not hashes: print(f"pass {n} skipped {env.get('FAKE_SKIP', 1)} draws")
+"""
+
+
 class BenchTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -61,6 +86,7 @@ class BenchTest(unittest.TestCase):
         for name in ("bundles/fake/fake.so", "iosu/iosu.so", "root/app.so"):
             (self.dir / "recomp" / name).write_text(name)
         self.driver("1")
+        self.kernel_log("")
         self.settings()
         (self.state / "titles.json").write_text(
             json.dumps(
@@ -83,12 +109,19 @@ class BenchTest(unittest.TestCase):
     def settings(self, **changes):
         # In one step, because a supervisor that is still starting reads it.
         bench.write(
-            self.state / "config.json", dict(other_cpu_percent=1000, other_gpu_percent=1000, quiet_wait_s=0) | changes
+            self.state / "config.json",
+            dict(other_cpu_percent=1000, other_gpu_percent=1000, quiet_wait_s=0, steady_gpu_clock=False) | changes,
         )
 
     def driver(self, version):
         path = self.dir / "bin/vulkaninfo"
         path.write_text(f"#!/bin/sh\necho 'driverInfo = {version}'\n")
+        path.chmod(0o755)
+
+    def kernel_log(self, text):
+        """What the kernel says from now on, whenever it is asked."""
+        path = self.dir / "bin/journalctl"
+        path.write_text(f"#!/bin/sh\ncat <<'END'\n{text}\nEND\n")
         path.chmod(0o755)
 
     def host(self, name, color=10, cost=5.0):
@@ -622,6 +655,147 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(self.starts(), 8 + 7)
         self.assertNotEqual(self.submit("time", new, "--pairs", "11").returncode, 0)
 
+    def replay(self, *args, pairs=3, name="player"):
+        path = self.dir / name
+        path.write_text(REPLAYER % sys.executable)
+        path.chmod(0o755)
+        (self.state / "replays").mkdir(exist_ok=True)
+        (self.state / "replays/scene.latte").write_text("recorded")
+        command = ["submit", "replay", "scene", "--host", path, "--wait", "--pairs", pairs, *args]
+        done = self.bench(*command)
+        self.assertNotIn("Traceback", done.stderr)
+        return done
+
+    def test_replay_tells_new_frames_from_known_ones(self):
+        done = self.replay("--base-env", "A=1", "--host-env", "FAKE_COST=3")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        text = done.stdout
+        self.assertIn("IMAGES SAME in all 14 frames", text)
+        changed = r"CHANGED: elapsed, ms per frame \+50\.0%, all CPU, ms per frame \+50\.0%"
+        for part in ("WARM", "NEW", "COLD"):
+            self.assertRegex(text, rf"{part}: {changed}")
+            self.assertRegex(text, rf"{part}: NO CHANGE FOUND.*GPU, ms per frame 0\.5%")
+        warm, new, cold = (text.split(f"{title}:\n")[1].split("\n\n")[0] for title in bench.PIECES.values())
+        # 11 frames of 2 ms and one of 16, after two slow ones at each restart. New frames are the last 4 and cold ones the first 10.
+        self.assertRegex(warm, r"\| render thread CPU, ms per frame \| 3\.167 .*\| 4\.750 .*\*\*changed")
+        self.assertRegex(warm, r"\| worst repeatable frame, elapsed ms \| 16\.00 .*\| 24\.00")
+        self.assertRegex(new, r"\| elapsed, ms per frame \| 20\.000 .*\| 30\.000")
+        self.assertRegex(cold, r"\| elapsed, ms per frame \| 34\.000 .*\| 51\.000")
+        self.assertRegex(cold, r"\| render thread CPU, ms per frame \| 34\.000 .*\| 51\.000 .*\+50\.0% \| +\|")
+        self.assertIn("renderer mode: performance", text)
+        job = re.search(r"jobs/([\d-]+)/runs", text)[1]
+        self.assertTrue(self.load(job)["timed"])
+        runs = [
+            json.loads(line)["side"][0] for line in (self.state / "jobs" / job / "runs.jsonl").read_text().splitlines()
+        ]
+        self.assertEqual("".join(runs), "bccbbc")
+        # The same question has its answer, until the capture changes.
+        self.assertIn("same job exists", self.replay("--base-env", "A=1", "--host-env", "FAKE_COST=3").stderr)
+
+    def test_replay_of_other_images_is_no_gain(self):
+        for setting, text in (
+            ("FAKE_WRONG=1", "IMAGES DIFFER in 1 of 14 frames, first in 3, on TV"),
+            ("FAKE_LOOSE=1", "IMAGES UNSTABLE: candidate draws 1 of 14"),
+            ("FAKE_SKIP=7", "DRAWS SKIPPED in each pass: baseline 0, candidate 7"),
+        ):
+            done = self.replay("--host-env", setting, "--host-env", "FAKE_COST=1")
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn(text, done.stdout)
+            for part in ("WARM", "NEW", "COLD"):
+                self.assertIn(f"{part}: NO SPEED CLAIM", done.stdout)
+            self.assertNotRegex(done.stdout, r"(?i)\bchanged\b")
+            self.assertIn("| all CPU, ms per frame |", done.stdout)
+
+    def test_replay_that_skips_draws_only_when_timed(self):
+        done = self.replay("--host-env", "FAKE_SKIP_TIMED=1", "--host-env", "FAKE_COST=1")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("candidate-1 skipped 1 draws in a pass, but 0 with its images read", done.stdout)
+        self.assertNotIn("CHANGED", done.stdout)
+
+    def test_incomplete_new_frames_are_no_gain(self):
+        for frame, void, other in ((2, "COLD", "NEW"), (12, "NEW", "COLD")):
+            done = self.replay("--host-env", f"FAKE_LATE={frame}", "--host-env", "FAKE_COST=1")
+            self.assertEqual(done.returncode, 3, done.stdout)
+            self.assertIn(f"{void}: NO SPEED CLAIM: candidate did not draw 1 frames completely", done.stdout)
+            self.assertNotIn(f"{void}: CHANGED", done.stdout)
+            for part in (other, "WARM"):
+                self.assertIn(f"{part}: CHANGED", done.stdout)
+
+    def test_replay_shows_a_wait_for_a_shader(self):
+        for frame, part, other in ((1, "COLD", "NEW"), (11, "NEW", "COLD")):
+            text = self.replay("--base-env", "A=1", "--host-env", f"FAKE_STALL=400:{frame}").stdout
+            self.assertRegex(text, rf"{part}: CHANGED: elapsed, .*worst frame, elapsed ms \+")
+            self.assertNotIn("WARM: CHANGED", text)
+            self.assertNotIn(f"{other}: CHANGED", text)
+
+    def test_replay_shows_a_frame_that_is_slow_once(self):
+        text = self.replay("--base-env", "A=1", "--host-env", "FAKE_SPIKE=1").stdout
+        warm = text.split("WARM, ")[1]
+        self.assertRegex(warm, r"\| worst repeatable frame, elapsed ms \| 16\.00 .*\| 16\.00 .*no change")
+        self.assertRegex(warm, r"\| worst frame, elapsed ms \| 16\.00 .*\| 52\.00 .*changed")
+        self.assertRegex(warm, r"\| worst frame, GPU ms \| 1\.00 .*\| 99\.00 .*changed")
+
+    def test_replay_that_breaks(self):
+        done = self.replay("--env", "FAKE_CRASH=baseline-2", "--base-env", "A=1")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("the replay ended with status 1: replay broke", done.stdout)
+        self.assertRegex(
+            done.stdout, r"STOPPED before the end(.|\n)*IMAGES SAME(.|\n)*\| elapsed, ms per frame \| 3\.167"
+        )
+        self.assertIn("no capture", self.bench("submit", "replay", "nothing", "--host", self.dir / "player").stderr)
+
+    def test_gpu_fault_stops_a_job(self):
+        self.kernel_log("Dec 31 23:39:12 pc kernel: amdgpu 0000:03:00.0: ring gfx_0.0.0 timeout, signaled seq=1")
+        for done in (self.replay(), self.submit("time", self.host("hung"), "--pairs", "1", "--wait")):
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("the kernel reported a GPU fault during", done.stdout)
+        self.assertEqual(self.starts(), 1)
+        self.kernel_log(
+            "Dec 31 23:36:58 pc kernel: amdgpu 0000:03:00.0: VM memory stats for proc cafe is non-zero when fini"
+        )
+        self.assertEqual(self.replay("--fresh", "--reason", "again").returncode, 0)
+
+    def test_steady_gpu_clock(self):
+        drm = self.dir / "drm"
+        for node, size in (("renderD128", 1), ("renderD129", 9)):
+            (drm / node / "device").mkdir(parents=True)
+            (drm / node / "device/mem_info_vram_total").write_text(str(size))
+        calls, opened, closed = [], [], []
+
+        def ioctl(node, number, data):
+            calls.append((node, number, struct.unpack("=IIIi", data)))
+            data[:4] = struct.pack("=I", 7)
+
+        real = bench.Path
+        with (
+            unittest.mock.patch.object(bench, "Path", lambda p: drm if p == "/sys/class/drm" else real(p)),
+            unittest.mock.patch.object(bench.os, "open", lambda path, flags: opened.append(str(path)) or 5),
+            unittest.mock.patch.object(bench.os, "close", closed.append),
+            unittest.mock.patch.object(bench.fcntl, "ioctl", ioctl),
+        ):
+            with bench.steady_gpu_clock() as note:
+                self.assertEqual((note, closed), ("GPU clock: held steady", []))
+            self.assertEqual((opened, closed), (["/dev/dri/renderD129"], [5]))
+            self.assertEqual(calls, [(5, 0xC0106442, (1, 0, 0, 0)), (5, 0xC0106442, (6, 1, 7, 0))])
+            drm = self.dir / "empty"
+            with bench.steady_gpu_clock() as note:
+                self.assertIn("GPU CLOCK NOT HELD: only the amdgpu driver", note)
+
+    def test_never_beside(self):
+        self.settings(never_beside=["unwanted"])
+        job = self.job("time", self.host("lonely"), "--env", "FAKE_SLEEP=60")
+        self.until(lambda: self.starts() == 1)
+        other = subprocess.Popen(
+            [sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(15, b'unwanted'); time.sleep(61)"]
+        )
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.until(lambda: self.load(job)["status"] == "failed")
+        self.assertIn("unwanted runs, which must not share the GPU", self.load(job)["reason"])
+        self.assertFalse(self.members(job))
+        # Work that does not draw goes on.
+        self.assertEqual(self.bench("run", "--", "sleep", "1.5").returncode, 0)
+
     def test_one_build_with_two_settings(self):
         host = self.host("both")
         done = self.submit("time", host, "--host-env", "FAKE_SLEEP=.01", "--env", "N=1", "--wait", "--pairs", "3")
@@ -668,16 +842,26 @@ class BenchTest(unittest.TestCase):
         host = self.host("crash")
         done = self.submit("time", host, "--base", host, "--env", "FAKE_CRASH=baseline-2", "--wait", "--pairs", "3")
         self.assertEqual(done.returncode, 1)
-        self.assertRegex(done.stdout, r"the GPU was reset during the run, .*status 1: .*context is lost")
+        self.assertRegex(done.stdout, r"status 1: .*context is lost.*The GPU was reset during the run")
         self.assertRegex(done.stdout, r"STOPPED before the end(.|\n)*render CPU, ms per frame \| 5\.000 \| 5\.000")
 
     @staticmethod
     def run_of(noise=lambda: 1, factor=1, **changes):
-        keys = [key for _, key, _ in (*bench.JUDGED, *bench.CONTEXT)]
+        keys = [key for part in (*bench.LIVE, *bench.REPLAY) for rows in part[1:] for _, key, _ in rows]
         costs = {key: 100 * noise() * factor for key in keys}
         return costs | dict(other_cores=0.1, other_gpu=0, threads=[], others=[], gpu_others=[]) | changes
 
-    SPEC = dict(host="h", base="b", env={}, pairs=5, detect=5, cpus=[0, 1], other_cpu_percent=10, other_gpu_percent=10)
+    SPEC = dict(
+        kind="time",
+        host="h",
+        base="b",
+        env={},
+        pairs=5,
+        detect=5,
+        cpus=[0, 1],
+        other_cpu_percent=10,
+        other_gpu_percent=10,
+    )
 
     def test_equal_builds_rarely_differ(self):
         draw = random.Random(1)
@@ -699,7 +883,7 @@ class BenchTest(unittest.TestCase):
     def test_stutter_is_no_change(self):
         """Equal builds that miss either no or three frames, in all combinations."""
         sides = list(itertools.product((0, 3), repeat=5))
-        rows = [bench.compare(key, list(a), list(b)) for a in sides for b in sides for key in ("missed",)]
+        rows = [bench.compare("missed", list(a), list(b), jumpy=True) for a in sides for b in sides]
         self.assertLess(sum(row["changed"] for row in rows) / len(rows), 0.005)
 
     def test_made_up_pairs_keep_the_promise(self):
@@ -719,8 +903,8 @@ class BenchTest(unittest.TestCase):
                 judged = {}
                 table = bench.time_table
 
-                def keep(results):
-                    lines, rows = table(results)
+                def keep(*args):
+                    lines, rows = table(*args)
                     judged.update(rows)
                     return lines, rows
 

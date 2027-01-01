@@ -8,7 +8,8 @@ These are the extra rules for coding agents.
   `git fetch <remote> && git worktree add -b <branch> .worktrees/<topic> <remote>/main --no-track`.
   Use `upstream` on a fork or `origin` on a direct clone.
 - Start titles only through `scripts/bench.py` ([guide](docs/bench.md)): `submit shots` or `submit time`,
-  then `wait`. Never write a runner, benchmark script or lock of your own. If the bench cannot do
+  then `wait`. Test renderer changes with `submit replay`, not with running titles. Never write a runner,
+  benchmark script or lock of your own. If the bench cannot do
   something, use its `debug --reason` command and report the gap. Wrap other long builds and tests in
   `scripts/bench.py run --`.
 - Write Rust by the numbered rules in [docs/rust.md](docs/rust.md). Before final review of a Rust change, have

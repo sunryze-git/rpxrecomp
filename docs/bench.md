@@ -6,7 +6,9 @@ agents can use it at once without disturbing each other's measurements. Linux on
 ```sh
 # Do two builds draw the same Menu?
 scripts/bench.py submit shots menu --host new/host/cafe --base old/host/cafe --wait
-# Is the new build faster?
+# Does the new build draw a recording the same, and faster?
+scripts/bench.py submit replay menu --host new/host/cafe --base old/host/cafe --wait
+# Is the new build faster with the title's own code running?
 scripts/bench.py submit time menu --host new/host/cafe --base old/host/cafe --wait
 ```
 
@@ -24,6 +26,7 @@ has them, or else from `build/recomp`. Name another with `--recomp`. Comparing i
 |---|---|
 | `submit shots TITLE` | Capture frames with the frame-locked clock |
 | `submit time TITLE` | Measure frames in real time, alone on the machine |
+| `submit replay CAPTURE` | Play a recording on both sides, compare their images and measure the renderer |
 | `wait JOB...` | Follow jobs until they end. With `--timeout`, exit with 4 if one is still going |
 | `status` | What runs, what waits and why |
 | `cancel JOB...` | Stop or drop jobs |
@@ -34,6 +37,68 @@ has them, or else from `build/recomp`. Name another with `--recomp`. Comparing i
 `wait` exits with 0 if the job finished and the images are within their limits, 1 if they differ or the job failed, and 3
 if a timed comparison could not show a change of the wanted size in one of the costs. It prints the results in every case,
 also those measured before a job failed.
+
+## Test the renderer
+
+Test renderer changes, images and speed alike, with `submit replay`. A title's own code is the same under every renderer, so
+running it only adds noise. Start a title only to [record](graphics.md#capture-and-replay) a new scene.
+
+`CAPTURE` is a path, or the name of a file in `replays` in the state folder, without `.latte`. **Recordings hold title data.
+Keep them on your machine.** Each run starts a new process with empty shader and driver caches and plays the recording
+six times. To compare two settings of one build, leave out `--base` and use `--host-env` and `--base-env`.
+
+First, each side plays the recording once with its images read back. There is no speed claim if the sides show
+different images in any frame, if one skips more draws, or if a build draws a frame differently each time. Those runs are not timed.
+The sides then take turns, and each run gives three results:
+
+| Result | Frames |
+|---|---|
+| `WARM` | The last three passes, without the first 2 frames of each. The renderer has drawn each frame before. The first frames of a pass are slow because memory starts over, which no title does |
+| `NEW` | The first pass after its first 10 frames. Each frame still has things that the renderer has not seen |
+| `COLD` | The first 10 frames, with empty caches |
+
+A renderer can win one and lose another, so quote all three. `NEW` and `COLD` make no claim if a side left something out of
+these frames at first and drew it in later passes.
+
+| Row | Meaning |
+|---|---|
+| elapsed | Time the render thread took, with its waits for shaders and for GPU results that commands need |
+| all CPU | CPU time of the whole process, so also of the threads that compile shaders |
+| GPU | GPU time of these frames, at a fixed clock. See below |
+| render thread CPU, instructions | What that thread alone did. Good for small warm changes. It misses waits and other threads, so it is not judged in `NEW` and `COLD` |
+| worst repeatable frame | The slowest frame by its median over the warm passes, so one with more work |
+| worst frame | The slowest frame of any pass, also if it was slow once. Its GPU time can include work of the frame before |
+
+On AMD, a job holds the GPU's clock steady while it times. Otherwise the clock falls for the side that gives the GPU less
+to do, and equal work takes longer there. Where the clock cannot be held, the result says so. Then compare `GPU clock MHz`
+on both sides before you trust a GPU time. Turn this off with `steady_gpu_clock`.
+
+Reading the recording, hashing images and storing the title's memory changes are in none of them.
+
+How small a change shows differs per job, so read `would catch`. With 5 runs per side of two games on a desktop PC, it was:
+
+| | Known frames | New frames | First 10 frames |
+|---|---|---|---|
+| elapsed | 0.7% to 2.1% | 1.0% to 3.2% | 0.6% to 4.7% |
+| all CPU | 0.7% to 2.2% | 1.2% to 10.2% | 0.7% to 6.3% |
+| GPU | 0.5% to 0.7% | 0.6% to 0.7% | 0.6% to 0.8% |
+
+There, 12 jobs that compared a build with itself called none of 216 values changed. CPU time that was 1.1% to 2.8% too high
+was found in 8 of 8 jobs, and GPU time that was 0.5% to 1.2% too high in 6 of 8. A stall of 20 to 60 ms in the first frames was
+found in 13 of 16, on the render thread or on one that compiles shaders. What was missed was smaller than the job's limit.
+
+What a replay cannot show:
+
+- **Overlap of CPU and GPU.** It waits for the GPU before each group of memory changes, often several times per frame. Elapsed time
+  is therefore no frame rate.
+- **The title's threads.** Nothing competes for the CPU, stores to memory while the renderer reads it, or waits for the GPU's results.
+- **Live timing.** Submissions are not batched or delayed as in a title, and no frame waits for the display.
+  A title can also leave out a draw once the GPU reports that it would not be seen. A replay only takes such reports where it waits
+  for the GPU, so it can draw more than the title did and then stops with a wrong number of draws.
+- **The path around the renderer:** the HOME Menu, changes of title, and reads of drawn memory by the title.
+  `make -C tests check-vulkan` has cases for some of these.
+- **Whether the picture is right.** It only shows that both sides draw the same one. Compare a new recording with the title once.
+- **Anything outside the recorded scenes.**
 
 ## Watch the queue
 
@@ -106,14 +171,14 @@ hits both sides. The first lines give the verdict:
 
 Set another goal than 5% with `--detect PERCENT`, from 1 up. More than 10 pairs need `--reason`.
 
-- **Costs:** the CPU time of the thread that renders, the CPU time and instructions of all threads, and the GPU time,
+- **Costs of a title:** the CPU time of the thread that renders, the CPU time and instructions of all threads, and the GPU time,
   each per frame. The goal applies to these four. Missed frames, FPS and p99 are judged too, but do not make a job inconclusive.
 - **Missed frames:** frames that took over 1.5 times the median frame of their run, as a number per run.
 - **`noise`:** how much single runs of one build differ (the standard deviation), in percent of the baseline.
 - **`would catch`:** a change of this size shows in about 4 of 5 jobs. It is a guess from a few runs.
 - **False alarms:** each cost calls equal builds different in about 1 of 200 jobs, if the noise is bell-shaped. Missed frames,
   FPS and p99 often jump instead, so they only count as changed if no run of one side overlaps the other. Together that
-  makes about 1 of 30 tables at 5 pairs, and more at 3. Check a small or odd change with a second job.
+  makes about 1 of 30 tables at 5 pairs, and more at 3. A replay has three tables. Check a small or odd change with a second job.
 - **Instructions** vary least, and other programs hardly affect them. They do not show slower memory or a lower clock.
   They only count work outside the kernel, and are missing where the kernel or CPU does not count them.
 - **GPU time depends on the GPU's clock**, which falls when there is less to do. Compare `GPU clock MHz` on both sides before
@@ -122,6 +187,9 @@ Set another goal than 5% with `--detect PERCENT`, from 1 up. More than 10 pairs 
 Before a run, the bench waits until other programs use at most 10% of the title's CPUs and 10% of the GPU, for up to
 5 minutes per job. A pair that they disturb is measured again, if most pairs were left alone. Otherwise all pairs count, and
 the noise shows what that did. The bench can only see the GPU use of your own programs, and not on every driver.
+
+A job that uses the GPU stops when the kernel log reports a GPU fault, and keeps what the kernel said in `kernel.txt`. It also
+stops while a program named in `never_beside` runs.
 
 ## Agents
 
@@ -153,8 +221,8 @@ Menu is built in. Describe other titles in `titles.json` there:
 default), and `tolerance` takes the limits of `tests/shot_diff.py` per screen (`tv`, `drc`).
 
 `config.json` can set `shared` (4), `debug_slots` (1), `long_debug_s` (600), `turn_s` (600),
-`unattended_s` (3600), `other_cpu_percent` (10), `other_gpu_percent` (10), `quiet_wait_s` (300) and `recomp`, a
-default folder with bundles. `old_lock` names two files, a gate and a lane, that older scripts lock with
+`unattended_s` (3600), `other_cpu_percent` (10), `other_gpu_percent` (10), `quiet_wait_s` (300), `steady_gpu_clock` (true), `never_beside`, a list
+of program names that must not share the GPU with a job, and `recomp`, a default folder with bundles. `old_lock` names two files, a gate and a lane, that older scripts lock with
 `flock`. The bench then takes them too.
 
 ## One title by hand
@@ -215,9 +283,7 @@ Use disposable save data for experiments.
 
 ### Comparing renderer builds on the same work
 
-Live scenes vary between launches. [Record a window once](graphics.md#capture-and-replay)
-and replay it with both builds. Alternate the builds over several launches. Compare instructions
-per frame as well as CPU time, which can vary more between launches than between passes.
+Live scenes vary between launches, so use [`submit replay`](#test-the-renderer).
 
 ### Reuse and ABI changes
 

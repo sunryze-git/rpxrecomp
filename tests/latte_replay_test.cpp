@@ -306,6 +306,32 @@ void exercise(Process &recorded, Process &replayed) {
     ++file.frames[1].draws;
     expect_error("frame 1 has", [&] { replay(file); });
     --file.frames[1].draws;
+    // A draw that is left out if the GPU has seen the triangle by then is always there, however fast the GPU is.
+    // The other draws give it time to answer. The first query is empty, so that the second one starts without a wait.
+    constexpr uint32_t busy = 400, unseen = 1 << 16;
+    std::vector<uint32_t> words{0xC0024600, 0x115, query,      0,     0xC0024600, 0x115,
+                                query + 8,  0,     0xC0024600, 0x115, query,      0};
+    draw(words, last, red);
+    words.insert(words.end(), {0xC0024600, 0x115, query + 8, 0, 0xC0012000, query, unseen});
+    words.insert(words.end(), {0xC0012000, 0, 0});
+    for (uint32_t i = 0; i < busy; ++i) draw(words, cover, red);
+    words.insert(words.end(), {0xC0012000, query, unseen});
+    draw(words, cover, green);
+    words.insert(words.end(), {0xC0012000, 0, 0});
+    for (auto &word : words) word = __builtin_bswap32(word);
+    auto asking = file;
+    auto submission = *std::ranges::find(asking.events, latte::CaptureKind::Submission, &latte::CaptureEvent::kind);
+    submission.bytes = {reinterpret_cast<const uint8_t *>(words.data()), words.size() * 4};
+    assert(asking.events.back().kind == latte::CaptureKind::Frame);
+    asking.events.insert(asking.events.end() - 1, submission);
+    asking.frames.back().draws += busy + 2;
+    asking.frames.back().retired++;
+    passes = 0;
+    latte::replay(asking, {2, true, 1}, stop, [&](unsigned, const latte::ReplayPass &result) {
+        assert(result.frames.back().draws == kDraws[kFrames - 1] + busy + 2);
+        ++passes;
+    });
+    assert(passes == 3);
     // Without the end of a wait, the replay stops there.
     auto waiting = file;
     std::erase_if(waiting.events, [](const latte::CaptureEvent &e) { return e.kind == latte::CaptureKind::Wait; });

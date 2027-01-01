@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <vector>
 
 namespace latte {
 
@@ -13,14 +14,21 @@ struct ReplayOptions {
     // Unmeasured passes first. The first pass fills the caches, and the next can still cost a few
     // percent more than the ones after it.
     uint32_t warmups = 3;
+    // After these numbers of frames, finish the GPU's work, so that it all counts for the frames before.
+    std::vector<uint32_t> settle;
 };
 
 struct ReplayFrame {
     // CPU time of this thread in the command processor and renderer.
     uint64_t cp_ns = 0;
+    // Time that passed in the same work. It includes waits for shaders, and for GPU results that the
+    // command processor needs, but not the replay's own waits before it changes guest memory.
+    uint64_t elapsed_ns = 0;
+    // cp_ns and the CPU time of all other threads, such as those that compile shaders.
+    uint64_t process_ns = 0;
     // User-mode instructions in the same work, 0 without a hardware counter.
     uint64_t instructions = 0;
-    // GPU batches that finished since the previous frame.
+    // GPU batches that finished since the previous frame. The last frame also has those after it.
     uint64_t gpu_ns = 0;
     uint64_t draws = 0, flushes = 0, submits = 0;
     bool shown = false;               // false if the images it shows were drawn before the recording

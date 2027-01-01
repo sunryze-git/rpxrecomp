@@ -2,16 +2,18 @@
 """Queue title runs, builds and tests on this machine and share their results. See docs/bench.md."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -40,6 +42,8 @@ DEFAULTS = dict(
     other_cpu_percent=10,
     other_gpu_percent=10,
     quiet_wait_s=300,
+    never_beside=[],
+    steady_gpu_clock=True,
     keep_s=14 * 86400,
     debug_slots=1,
     long_debug_s=600,
@@ -146,6 +150,17 @@ def members(job_id):
             except OSError:
                 continue  # It has ended or belongs to someone else.
     return found
+
+
+def running_programs():
+    names = set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                names.add((entry / "comm").read_text().strip())
+            except OSError:
+                continue
+    return names
 
 
 def descendants():
@@ -282,6 +297,7 @@ class Job:
         self.id, self.alive, self.dir = job_id, alive, STATE / "jobs" / job_id
         self.config, self.old, self.checked, self.holding = config(), [], 0, False
         self.children = set()
+        self.gpu, self.guarded = False, 0  # Whether the job draws, and when its neighbours were last checked.
 
     @classmethod
     def create(cls, label, timed, limit_s, attended=False, **extra):
@@ -324,6 +340,10 @@ class Job:
         state = load(self.id)
         if state.get("cancel"):
             raise Stopped("cancelled")
+        if self.holding and self.gpu and time.monotonic() - self.guarded > 1:
+            self.guarded = time.monotonic()
+            if found := running_programs() & set(self.config["never_beside"]):
+                raise Stopped(f"{', '.join(sorted(found))} runs, which must not share the GPU with a title")
         if self.holding and state["used_s"] + time.time() - state["started"] > state["limit_s"]:
             raise Stopped(f"over its time limit of {state['limit_s'] / 60:.3g} min")
         if not self.holding and not state["attended"]:
@@ -602,6 +622,28 @@ def busy_ticks(cpus):
     return total
 
 
+def cpu_others(title=()):
+    """CPU time so far in ticks, by process, of those outside the title."""
+    found = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and int(entry.name) not in title:
+            try:
+                name, fields = (entry / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
+                found[int(entry.name)] = name, sum(map(int, fields.split()[11:13]))
+            except OSError:
+                continue  # It has ended.
+    return found
+
+
+def cpu_share(before, after, seconds):
+    """The cores that each program used between two readings."""
+    shares = {}
+    for pid, (name, t) in after.items():
+        name = "kernel workers" if name.startswith("kworker/") else name  # Theirs change with the work.
+        shares[name] = shares.get(name, 0) + max(0, t - before.get(pid, ("", 0))[1]) / TICK / seconds
+    return shares
+
+
 def gpu_clients(title=()):
     """GPU time so far in seconds, by client, of the processes outside the title that this user may read."""
     found = {}
@@ -632,7 +674,7 @@ def gpu_share(before, after, seconds):
 
 def usage(job_id, cpus, counters):
     """CPU time so far: per thread of the title, per other process, and in all on the CPUs the title may use."""
-    own, delay, threads, others = 0, {}, {}, {}
+    own, delay, threads = 0, {}, {}
     title = members(job_id)
     # The title first and quickly, because it goes on meanwhile.
     at, busy, counts = time.monotonic(), busy_ticks(cpus), counters.read()
@@ -645,20 +687,13 @@ def usage(job_id, cpus, counters):
                 delay[task.name] = int((task / "schedstat").read_text().split()[1]) / 1e9
         except OSError:
             continue  # It has ended.
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdigit() and int(entry.name) not in title:
-            try:
-                name, fields = (entry / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
-                others[int(entry.name)] = name, sum(map(int, fields.split()[11:13]))
-            except OSError:
-                continue
     return dict(
         at=at,
         own=own,
         busy=busy,
         delay=delay,
         threads=threads,
-        others=others,
+        others=cpu_others(title),
         gpu_others=gpu_clients(title),
         counters=counts,
     )
@@ -676,10 +711,7 @@ def largest(cores):
 def summarize(rows, before, after, gpu, clock):
     ticks = (after["at"] - before["at"]) * TICK
     threads = {name: (t - before["threads"].get(name, 0)) / ticks for name, t in after["threads"].items()}
-    others = {}
-    for pid, (name, t) in after["others"].items():
-        name = "kernel workers" if name.startswith("kworker/") else name  # Theirs change with the work.
-        others[name] = others.get(name, 0) + max(0, t - before["others"].get(pid, ("", 0))[1]) / ticks
+    others = cpu_share(before["others"], after["others"], after["at"] - before["at"])
     intervals = [r["interval"] for r in rows]
     own = (after["own"] - before["own"]) / (after["at"] - before["at"])
     delay = sum(seconds - before["delay"].get(task, 0) for task, seconds in after["delay"].items())
@@ -758,6 +790,69 @@ RUN_ON = 30  # Frames after the timed ones.
 GPU_LOST = re.compile(r"context is lost|DEVICE_LOST|VkResult -4\b")
 
 
+def private_env(spec, home, cache, out):
+    """What a cafe gets from the bench whatever it runs, with folders of its own below home."""
+    for name in ("home", "config", "data", "state", "tmp"):
+        (home / name).mkdir()
+    (home / "run").mkdir(mode=0o700)
+    return (
+        {k: os.environ[k] for k in ("PATH", "LANG", "USER") if k in os.environ}
+        | spec["shell"]
+        | dict(
+            HOME=home / "home",
+            XDG_CONFIG_HOME=home / "config",
+            XDG_DATA_HOME=home / "data",
+            TMPDIR=home / "tmp",
+            XDG_STATE_HOME=home / "state",
+            XDG_RUNTIME_DIR=home / "run",
+            XDG_CACHE_HOME=cache,
+            SDL_VIDEO_DRIVER="offscreen",
+            SDL_AUDIO_DRIVER="dummy",
+            RECOMP_NETWORK="0",
+            RECOMP_CRASH_DIR=out,
+        )
+    )
+
+
+def failure(status, out):
+    """Why a cafe ended with an error, from its log."""
+    text = (out / "log.txt").read_text(errors="replace")
+    # A crash report explains itself before its call stack.
+    told = [x for x in text.partition("call stack:")[0].splitlines() if x.strip() and "Latte frame" not in x]
+    why = ". The GPU was reset during the run" if GPU_LOST.search(text) else ""
+    return f"ended with status {status}: {' | '.join(told[-4:])}. See {out / 'log.txt'}{why}"
+
+
+KERNEL_FAULT = re.compile(
+    r"ring \S+ (?:timeout|reset)|GPU reset|GPU hang|device wedged|Illegal opcode|page fault.*(?:hub|ring)|device coredump|Xid"
+)
+
+
+def check_kernel(job, name, since):
+    """Stop the job if the kernel logged a GPU fault since then. Finds nothing where this user may not read the log."""
+    try:
+        command = ["journalctl", "-k", "-q", "-o", "short-precise", f"--since=@{int(since)}"]
+        log = subprocess.run(command, capture_output=True, text=True, errors="replace").stdout
+    except OSError:
+        return
+    if faults := [line for line in log.splitlines() if KERNEL_FAULT.search(line)]:
+        (job.dir / "kernel.txt").write_text(log)
+        raise Stopped(
+            f"the kernel reported a GPU fault during {name}: {faults[0]}. See {job.dir / 'kernel.txt'}. For about "
+            "5 minutes, root can copy more from /sys/class/drm/card*/device/devcoredump/data"
+        )
+
+
+@contextmanager
+def watched(job, name):
+    """Around a run on the GPU. A fault of the GPU explains more than how the run ended."""
+    started = time.time()
+    try:
+        yield
+    finally:
+        check_kernel(job, name, started)
+
+
 def launch(job, spec, out, cache, timed):
     """Run a title once on private copies of its save data. Return the timings of its frame window."""
     title, host = spec["title"], spec["host"]
@@ -767,36 +862,18 @@ def launch(job, spec, out, cache, timed):
     with tempfile.TemporaryDirectory(prefix="run-", dir=job.dir) as scratch:
         home = Path(scratch)
         copy(STATE / "nand" / spec["nand"], home / "nand")
-        for name in ("home", "config", "data", "state", "tmp"):
-            (home / name).mkdir()
-        (home / "run").mkdir(mode=0o700)
         recomp = Path(spec["recomp"])
-        env = (
-            {k: os.environ[k] for k in ("PATH", "LANG", "USER") if k in os.environ}
-            | spec["shell"]
-            | dict(
-                HOME=home / "home",
-                XDG_CONFIG_HOME=home / "config",
-                XDG_DATA_HOME=home / "data",
-                TMPDIR=home / "tmp",
-                XDG_STATE_HOME=home / "state",
-                XDG_RUNTIME_DIR=home / "run",
-                XDG_CACHE_HOME=cache,
-                SDL_VIDEO_DRIVER="offscreen",
-                SDL_AUDIO_DRIVER="dummy",
-                RECOMP_NETWORK="0",
-                RECOMP_MODS_DIR=home / "mods",
-                RECOMP_NAND=home / "nand",
-                RECOMP_ROOT=recomp / "root",
-                RECOMP_IOSU=recomp / "iosu/iosu.so",
-                RECOMP_BUNDLES=recomp / "bundles",
-                RECOMP_LATTE_FRAME_STATS="1",
-                RECOMP_SHOT_DIR=out,
-                RECOMP_CRASH_DIR=out,
-                RECOMP_IOSU_LOG=out / "iosu.log",
-                # The title ends after its last capture. Encoding that must not count as work of the timed frames.
-                RECOMP_GX2_SHOT=last + RUN_ON if timed else ",".join(map(str, title["shots"])),
-            )
+        env = private_env(spec, home, cache, out) | dict(
+            RECOMP_MODS_DIR=home / "mods",
+            RECOMP_NAND=home / "nand",
+            RECOMP_ROOT=recomp / "root",
+            RECOMP_IOSU=recomp / "iosu/iosu.so",
+            RECOMP_BUNDLES=recomp / "bundles",
+            RECOMP_LATTE_FRAME_STATS="1",
+            RECOMP_SHOT_DIR=out,
+            RECOMP_IOSU_LOG=out / "iosu.log",
+            # The title ends after its last capture. Encoding that must not count as work of the timed frames.
+            RECOMP_GX2_SHOT=last + RUN_ON if timed else ",".join(map(str, title["shots"])),
         )
         if not timed:
             env |= build_budget(job.config["shared"], inherit=False)
@@ -886,14 +963,7 @@ def launch(job, spec, out, cache, timed):
                 if counters:
                     counters.close()
     if proc.returncode:
-        text = (out / "log.txt").read_text(errors="replace")
-        why = "the GPU was reset during the run, " if GPU_LOST.search(text) else ""
-        # A crash report explains itself before its call stack.
-        told = [
-            line for line in text.partition("call stack:")[0].splitlines() if line.strip() and "Latte frame" not in line
-        ]
-        tail = " | ".join(told[-4:])
-        raise Stopped(f"{why}the title ended with status {proc.returncode}: {tail}. See {out / 'log.txt'}")
+        raise Stopped(f"the title {failure(proc.returncode, out)}")
     if spec["at"] and (tool is None or tool.returncode):
         raise Stopped(
             f"frame {spec['at'][0]} was not reached"
@@ -967,7 +1037,8 @@ def warm_cache(job, spec, timed):
         job.update(reason="running: fills the shader caches")
         cache = job.dir / f"warm-{seed.name}"
         cache.mkdir()
-        launch(job, spec | dict(wrap=None, at=None), job.dir / "out" / f"warmup-{seed.name}", cache, timed)
+        with watched(job, "the warm-up"):
+            launch(job, spec | dict(wrap=None, at=None), job.dir / "out" / f"warmup-{seed.name}", cache, timed)
         seed.parent.mkdir(exist_ok=True)
         try:
             cache.rename(seed)
@@ -982,7 +1053,8 @@ def run_once(job, spec, name, timed):
         cache = Path(scratch) / "cache"
         cache.mkdir() if spec["cold"] else copy(warm_cache(job, spec, timed), cache)
         job.update(reason=f"running: {name}")
-        return launch(job, spec, job.dir / "out" / name, cache, timed)
+        with watched(job, name):
+            return launch(job, spec, job.dir / "out" / name, cache, timed)
 
 
 def capture(job, spec, name, again=False):
@@ -1029,27 +1101,274 @@ def shots_job(job, spec):
     return code, lines
 
 
-# Label, name in a result and digits. A job has to be able to show a change in each of these costs.
-COSTS = (
-    ("render CPU, ms per frame", "render", 3),
-    ("all CPU, ms per frame", "cpu", 2),
-    ("instructions, M per frame", "instructions", 2),
-    ("GPU, ms per frame", "gpu", 3),
+@contextmanager
+def steady_gpu_clock():
+    """Around runs that compare GPU time. Left alone, the clock drops for the side that gives the GPU less to do, which
+    then looks slower. The driver takes the clock back when the file closes, so also if the bench dies. Returns what to
+    tell the reader."""
+    node = None
+    try:
+        # Two calls of amdgpu: make a context, then ask for a fixed clock for as long as that lives.
+        context, make, set_clock, standard = 0xC0106442, 1, 6, 1
+        cards = [p for p in Path("/sys/class/drm").glob("renderD*/device") if (p / "mem_info_vram_total").exists()]
+        if not cards:
+            raise OSError("only the amdgpu driver can do that")
+        card = max(cards, key=lambda p: int((p / "mem_info_vram_total").read_text()))
+        node = os.open(Path("/dev/dri") / card.parent.name, os.O_RDWR | os.O_CLOEXEC)
+        call = bytearray(struct.pack("=IIIi", make, 0, 0, 0))
+        fcntl.ioctl(node, context, call)
+        call[:] = struct.pack("=IIIi", set_clock, standard, struct.unpack_from("=I", call)[0], 0)
+        fcntl.ioctl(node, context, call)
+        note = "GPU clock: held steady"
+    except OSError as error:
+        note = f"GPU CLOCK NOT HELD: {error}. A side that gives the GPU less to do can show more GPU time"
+    try:
+        yield note
+    finally:
+        if node is not None:
+            os.close(node)
+
+
+WARMUPS, PASSES = 3, 3
+START = 10  # Frames of the first pass that a title would spend behind a loading screen.
+RESTART = 2  # Frames after which a pass has checked all of guest memory again, which a title never does at once.
+
+
+def play(job, spec, name, hashes=False):
+    """Replay a capture once, from empty caches. Return the frames of each pass, and what other programs did."""
+    out = job.dir / "out" / name
+    out.mkdir(parents=True)
+    job.update(reason=f"running: {name}")
+    with tempfile.TemporaryDirectory(prefix="run-", dir=job.dir) as scratch, watched(job, name):
+        home = Path(scratch)
+        (home / "cache").mkdir()
+        env = private_env(spec, home, home / "cache", out) | dict(RECOMP_LATTE_RENDERER_MODE=RENDERER_MODE)
+        env |= spec["env"] | {JOB: job.id, LANE: "timed"}
+        command = [*shlex.split(spec["wrap"] or ""), STATE / "hosts" / spec["host"] / "cafe"]
+        command += ["--latte-replay", spec["title"]["capture"], "--passes", PASSES]
+        command += ["--settle", f"{RESTART},{START}", *(["--hash"] if hashes else [])]
+
+        def reading():
+            own = resource.getrusage(resource.RUSAGE_CHILDREN)
+            busy = busy_ticks(spec["cpus"]) / TICK - own.ru_utime - own.ru_stime
+            return time.monotonic(), busy, cpu_others(), gpu_clients()
+
+        before = reading()
+        with (out / "replay.txt").open("w") as text, (out / "log.txt").open("w") as log:
+            proc = job.spawn(
+                list(map(str, command)),
+                env={k: str(v) for k, v in env.items()},
+                cwd=out,
+                stdin=subprocess.DEVNULL,
+                stdout=text,
+                stderr=log,
+            )
+            sensors, clock = list(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")), []
+            try:
+                while proc.poll() is None:
+                    job.check()
+                    # Each pass is printed at its end, so this leaves out the start.
+                    if sensors and (out / "replay.txt").stat().st_size:
+                        card = max((int(s.read_text()), s.parent) for s in sensors)[1]
+                        clock += [int(f.read_text()) / 1e6 for f in card.glob("hwmon/hwmon*/freq1_input")]
+                    if time.monotonic() - before[0] > spec["title"]["timeout"]:
+                        raise Stopped(f"the replay ran over {spec['title']['timeout']} s, see {out / 'log.txt'}")
+                    time.sleep(0.05)
+            finally:
+                kill_job(job.id, own=True)
+                proc.wait()
+        after = reading()
+    if proc.returncode:
+        raise Stopped(f"the replay {failure(proc.returncode, out)}")
+    passes, skipped = {}, 0
+    for line in (out / "replay.txt").read_text().splitlines():
+        if m := re.match(r"pass \d+ skipped (\d+) draws", line):
+            skipped = max(skipped, int(m[1]))
+        if m := re.match(r"pass (\d+) frame \d+ (.*)", line):
+            passes.setdefault(int(m[1]), []).append(dict(re.findall(r"(\w+)=(\S+)", m[2])))
+    lengths = {len(frames) for frames in passes.values()}
+    if any("elapsed" not in frame for frames in passes.values() for frame in frames):
+        raise Stopped("this build's replay does not report elapsed time. Use one from a newer commit")
+    if sorted(passes) != list(range(WARMUPS + PASSES)) or len(lengths) != 1:
+        raise Stopped(f"the replay printed {len(passes)} of {WARMUPS + PASSES} passes, see {out / 'replay.txt'}")
+    seconds = after[0] - before[0]
+    others, gpu_others = cpu_share(before[2], after[2], seconds), gpu_share(before[3], after[3], seconds)
+    return [passes[i] for i in sorted(passes)], dict(
+        skipped=skipped,
+        gpu_clock=statistics.fmean(clock) if clock else None,
+        other_cores=max(0, (after[1] - before[1]) / seconds),
+        other_gpu=100 * sum(gpu_others.values()),
+        others=[o for o in largest(others) if o[1] >= 0.05],
+        gpu_others=[o for o in largest(gpu_others) if o[1] >= 0.01],
+    )
+
+
+# What the replay calls them. Time that a thread waits for a shader only shows in the elapsed time.
+KINDS = dict(elapsed="elapsed", thread="cp", instructions="minstr", cpu="process", gpu="gpu").items()
+
+
+def pieces(passes):
+    """What a replay tells apart. The first pass starts with empty caches. After its start, each new frame still has
+    things to draw that the renderer has not seen. The last passes only repeat known frames, but start with a restart."""
+    return (
+        ("warm", [frames[RESTART:] for frames in passes[WARMUPS:] if len(frames) > RESTART]),
+        ("new", [frames[START:] for frames in passes[:1] if len(frames) > START]),
+        ("cold", [frames[:START] for frames in passes[:1]]),
+    )
+
+
+def replay_costs(passes):
+    """The costs per frame of each piece."""
+    found = {}
+    for part, chosen in pieces(passes):
+        for name, key in KINDS:
+            rows = [[float(frame[key]) for frame in frames] for frames in chosen]
+            counted = any(map(any, rows))  # All are 0 where the machine cannot count them.
+            found[f"{part}_{name}"] = statistics.fmean(itertools.chain(*rows)) if counted else None
+            # A frame that is slow in every pass has more work. One that is slow once was disturbed.
+            usual = [statistics.median(frame) for frame in zip(*rows)]
+            found[f"{part}_worst_{name}"] = max(usual, default=None) if counted else None
+            found[f"{part}_worst_any_{name}"] = max(map(max, rows), default=None) if counted else None
+        for key in ("draws", "submits"):
+            values = [float(f[key]) for frames in chosen for f in frames]
+            found[f"{part}_{key}"] = statistics.fmean(values) if values else None
+    return found
+
+
+def compare_images(shown):
+    """Whether all sides show the same images once their caches are full, what makes the times of a piece worthless, and
+    text about both."""
+    final = {side: [(f["tv"], f["drc"]) for f in passes[-1]] for side, passes in shown.items()}
+    lines, same, late = [], True, {}
+    for side, passes in shown.items():
+        seen = [[(f["tv"], f["drc"]) for f in frames] for frames in passes]
+        if not any(int(h, 16) for frame in final[side] for h in frame):
+            lines.append(f"IMAGES MISSING: {side} showed none")
+            same = False
+        if loose := [i for i, frame in enumerate(zip(*seen[WARMUPS:])) if len(set(frame)) > 1]:
+            lines.append(
+                f"IMAGES UNSTABLE: {side} draws {len(loose)} of {len(final[side])} frames differently each time"
+            )
+            same = False
+        # Draws that wait for a shader can be left out, which makes a first pass look cheap.
+        for part, frames in (("cold", slice(START)), ("new", slice(START, None))):
+            if wrong := sum(a != b for a, b in zip(seen[0][frames], final[side][frames])):
+                late.setdefault(part, []).append(f"{side} did not draw {wrong} frames completely")
+    if len(final) == 2:
+        old, new = final.values()
+        if wrong := [i for i, (a, b) in enumerate(zip(old, new)) if a != b]:
+            screens = [n for j, n in enumerate(("TV", "GamePad")) if any(old[i][j] != new[i][j] for i in wrong)]
+            lines.insert(
+                0,
+                f"IMAGES DIFFER in {len(wrong)} of {len(old)} frames, first in {wrong[0]}, on {' and '.join(screens)}",
+            )
+            same = False
+        elif len(old) != len(new):
+            lines.insert(0, f"IMAGES DIFFER: {len(old)} and {len(new)} frames")
+            same = False
+        elif same:
+            lines.insert(0, f"IMAGES SAME in all {len(old)} frames")
+    return same, {part: " and ".join(texts) for part, texts in late.items()}, lines
+
+
+def replay_job(job, spec):
+    """Check the images of both sides in runs of their own, because reading them back costs time. Then time them."""
+    checked = {side: play(job, one, f"{side}-images", True) for side, one in sides(spec).items()}
+    same, void, lines = compare_images({side: passes for side, (passes, _) in checked.items()})
+    skipped = {side: about["skipped"] for side, (_, about) in checked.items()}
+    if any(skipped.values()):
+        lines.append("DRAWS SKIPPED in each pass: " + ", ".join(f"{side} {n}" for side, n in skipped.items()))
+    why = [] if same else ["the sides do not draw the same"]
+    if len(set(skipped.values())) > 1:
+        why.append("one side skips more draws")
+    if why:
+        void = dict.fromkeys(PIECES, f"{' and '.join(why)}, so the times do not compare equal work")
+
+    def measure(one, name):
+        # For this run only, because a long job lets others run in between.
+        with steady_gpu_clock() if job.config["steady_gpu_clock"] else nullcontext("GPU clock: not held") as clock:
+            passes, others = play(job, one, name)
+        if clock not in lines:
+            lines.append(clock)
+        side = name.rpartition("-")[0]
+        if others["skipped"] != skipped[side]:
+            raise Stopped(
+                f"{name} skipped {others['skipped']} draws in a pass, but {skipped[side]} with its images read"
+            )
+        return replay_costs(passes) | others
+
+    code, result = time_job(job, spec | dict(void=void), measure, lines)
+    return FAILED if why else code, [*lines, *result]
+
+
+# Parts of a result: a name, the costs, what else is judged, and what only helps to explain them. Each row has a label, a
+# name in a run and digits. A job has to be able to show a change in each cost.
+PIECES = dict(
+    warm="WARM, frames it has drawn before",
+    new=f"NEW FRAMES, drawn for the first time, after the first {START}",
+    cold=f"COLD, the first {START} frames with empty caches",
 )
-JUDGED = (*COSTS, ("missed frames", "missed", 1), ("FPS", "fps", 1), ("frame p99 ms", "p99", 2))
-# What only helps to explain the rows above.
-CONTEXT = (
-    ("worst frame ms", "worst", 1),
-    ("frame p50 ms", "p50", 2),
-    ("shader wait ms, in all", "shader_wait", 1),
-    ("cycles, M per frame", "cycles", 2),
-    ("CPU cores used", "cores", 2),
-    ("waits for a CPU, % of CPU time", "delay", 1),
-    ("GPU busy %", "gpu_busy", 0),
-    ("GPU clock MHz", "gpu_clock", 0),
-    ("other programs, cores", "other_cores", 2),
-    ("other programs, GPU %", "other_gpu", 1),
+OTHERS = (("other programs, cores", "other_cores", 2), ("other programs, GPU %", "other_gpu", 1))
+LIVE = (
+    (
+        "",
+        (
+            ("render CPU, ms per frame", "render", 3),
+            ("all CPU, ms per frame", "cpu", 2),
+            ("instructions, M per frame", "instructions", 2),
+            ("GPU, ms per frame", "gpu", 3),
+        ),
+        (("missed frames", "missed", 1), ("FPS", "fps", 1), ("frame p99 ms", "p99", 2)),
+        (
+            ("worst frame ms", "worst", 1),
+            ("frame p50 ms", "p50", 2),
+            ("shader wait ms, in all", "shader_wait", 1),
+            ("cycles, M per frame", "cycles", 2),
+            ("CPU cores used", "cores", 2),
+            ("waits for a CPU, % of CPU time", "delay", 1),
+            ("GPU busy %", "gpu_busy", 0),
+            ("GPU clock MHz", "gpu_clock", 0),
+            *OTHERS,
+        ),
+    ),
 )
+REPLAY = tuple(
+    (
+        part,
+        (
+            ("elapsed, ms per frame", f"{part}_elapsed", 3),
+            ("all CPU, ms per frame", f"{part}_cpu", 3),
+            ("GPU, ms per frame", f"{part}_gpu", 3),
+            *(thread if part == "warm" else []),
+        ),
+        (
+            *([("worst repeatable frame, elapsed ms", "warm_worst_elapsed", 2)] if part == "warm" else []),
+            ("worst frame, elapsed ms", f"{part}_worst_any_elapsed", 2),
+            ("worst frame, GPU ms", f"{part}_worst_any_gpu", 2),
+        ),
+        (
+            *([] if part == "warm" else thread),
+            ("GPU clock MHz", "gpu_clock", 0),
+            ("draws per frame", f"{part}_draws", 0),
+            ("submissions per frame", f"{part}_submits", 1),
+            *OTHERS,
+        ),
+    )
+    for part in ("warm", "new", "cold")
+    # Shaders compile on this thread in one renderer and on others in the next, so cold it only helps to explain.
+    for thread in [
+        [
+            ("render thread CPU, ms per frame", f"{part}_thread", 3),
+            ("render thread instructions, M per frame", f"{part}_instructions", 3),
+        ]
+    ]
+)
+
+
+def layout(spec):
+    return REPLAY if spec["kind"] == "replay" else LIVE
+
+
 CHANCE = 0.005  # That equal builds look different in one row.
 SMALLEST = 0.5  # Percent. A smaller difference is never called a change.
 
@@ -1068,9 +1387,9 @@ def student(inside, freedom):
     return t
 
 
-def compare(key, old, new):
+def compare(key, old, new, jumpy=False):
     """Judge two equally long sets of runs by a t test. None if they are too few. The numbers are in percent of the old
-    mean, or in the metric's own unit if that is 0."""
+    mean, or in the metric's own unit if that is 0. Jumpy ones are mostly still, with rare leaps."""
     count = len(old)
     if count < 3 or len(new) != count:
         return None
@@ -1084,8 +1403,8 @@ def compare(key, old, new):
     catches = limit + student(0.8, freedom) * error
     change = (statistics.fmean(new) - mean) * scale
     changed = abs(change) >= limit * (1 - 1e-9)
-    if key not in {cost for _, cost, _ in COSTS}:
-        # Rare stutter makes these jump, which a t test takes for a change too often. So no run may overlap.
+    if jumpy:
+        # A t test takes a leap for a change too often. So no run may overlap.
         changed = changed and (min(new) > max(old) or max(new) < min(old))
         catches = max(catches, (max(old + new) - min(old + new)) * scale)
     return dict(
@@ -1106,20 +1425,25 @@ def cell(results, key, digits):
     return text + (f" ({min(values):.{digits}f} to {max(values):.{digits}f})" if len(values) > 1 else ""), values
 
 
-def time_table(results):
+def time_table(results, costs, jumps, context, claim=True):
     """The table, and how each judged row compares."""
     both = len(results) == 2
     heads = [*(f"{side} ({len(runs)})" for side, runs in results.items()), *(["change", ""] if both else []), "noise"]
     heads += ["would catch"] if both else []
     lines = ["| | " + " | ".join(heads) + " |", "|---" * (len(heads) + 1) + "|"]
     judged = {}
-    for label, key, digits in (*JUDGED, *CONTEXT):
+    for label, key, digits in (*costs, *jumps, *context):
         cells = [cell(runs, key, digits) for runs in results.values()]
         texts, values = [c[0] for c in cells], [c[1] for c in cells]
         if both:
             old, new = (statistics.fmean(v) if v else 0 for v in values)
             texts.append(f"{(new / old - 1) * 100:+.1f}%" if all(values) and old else "")
-            row = compare(key, *values) if (label, key, digits) in JUDGED and all(values) else None
+            context_only = (label, key, digits) in context
+            row = (
+                compare(key, *values, (label, key, digits) in jumps)
+                if claim and not context_only and all(values)
+                else None
+            )
             if row:
                 judged[label] = row
                 texts[-1] = f"{row['change']:+.1f}{row['unit']}"
@@ -1127,7 +1451,7 @@ def time_table(results):
                 texts += [f"{row[k]:.1f}{row['unit']}" for k in ("noise", "catches")]
             else:
                 texts += [""] * 3
-        elif (label, key, digits) in JUDGED and len(values[0]) > 1 and statistics.fmean(values[0]):
+        elif (label, key, digits) not in context and len(values[0]) > 1 and statistics.fmean(values[0]):
             texts.append(f"{statistics.stdev(values[0]) / abs(statistics.fmean(values[0])) * 100:.1f}%")
         else:
             texts.append("")
@@ -1160,8 +1484,17 @@ def report(spec, pairs):
     results = {side: runs for side in sides(spec) if (runs := [p[side] for p in chosen if side in p])}
     if not results:
         return INCONCLUSIVE, ["INCONCLUSIVE: no run finished"]
-    table, judged = time_table(results)
+    parts = layout(spec)
+    tables, verdicts = [], []
     runs = [run for p in chosen for run in p.values()]
+    for name, costs, jumps, context in parts:
+        if name and all(run[key] is None for run in runs for _, key, _ in costs):
+            verdicts.append((name, None, f"not measured here: the recording has {START} frames or fewer"))
+            continue
+        void = spec.get("void", {}).get(name)
+        table, judged = time_table(results, costs, jumps, context, not void)
+        tables += [f"{PIECES[name]}:" if name else "", *table]
+        verdicts.append((name, costs, judged) if not void else (name, None, f"NO SPEED CLAIM: {void}"))
     notes = []
     if len(chosen) < len(whole):
         notes.append(f"left out {len(whole) - len(chosen)} of {len(whole)} pairs, which other programs disturbed")
@@ -1170,11 +1503,17 @@ def report(spec, pairs):
     for number, pair in enumerate(pairs, 1):
         if pair not in whole and pair not in chosen:
             for side, run in pair.items():
-                costs = (f"{label} {cell([run], key, digits)[0]}" for label, key, digits in COSTS)
+                costs = (
+                    f"{name} {label} {cell([run], key, digits)[0]}".strip()
+                    for name, rows, *_ in parts
+                    for label, key, digits in rows
+                )
                 notes.append(
                     f"not in the table, because the other side is missing: {side}-{number}, " + ", ".join(costs)
                 )
     for side, one in results.items():
+        if "threads" not in one[-1]:
+            continue
         notes.append(
             f"{side} busiest threads, in cores: " + ", ".join(f"{n} {t:.2f}" for n, t in one[-1]["threads"][:3])
         )
@@ -1182,14 +1521,24 @@ def report(spec, pairs):
         if used := busiest(runs, key):
             notes.append(f"also running, in {what}: " + ", ".join(f"{n} {v * scale:.{digits}f}" for n, v in used))
     if not spec["base"]:
-        return 0, [*table, *notes]
+        return 0, [*tables, "", *notes]
     if len(results) < 2 or len(chosen) < 3:
         text = f"INCONCLUSIVE: too few pairs ({len(whole)}) to tell how much the runs of one build differ. It takes 3 or more"
-        return INCONCLUSIVE, [text, *table, *notes]
+        return INCONCLUSIVE, [text, *tables, "", *notes]
+    lines, unsure = [], False
+    for name, rows, judged in verdicts:
+        vague, text = judge(spec, rows, judged, runs, len(chosen)) if rows else (True, [judged])
+        lines += [f"{name.upper()}: {line}" if name else line for line in text]
+        unsure |= vague
+    return INCONCLUSIVE if unsure else 0, [*lines, *tables, "", *notes]
+
+
+def judge(spec, rows, judged, runs, count):
+    """Put the rows of one part into words. Also return whether a change as large as the goal could hide in a cost."""
     lines = []
     if changed := [f"{label} {row['change']:+.1f}{row['unit']}" for label, row in judged.items() if row["changed"]]:
         lines.append("CHANGED: " + ", ".join(changed))
-    costs = {label: judged[label] for label, *_ in COSTS if label in judged}
+    costs = {label: judged[label] for label, *_ in rows if label in judged}
     vague = {n: c for n, c in costs.items() if not c["changed"] and c["catches"] > spec["detect"]}
     if same := [f"{n} {c['catches']:.1f}%" for n, c in costs.items() if not c["changed"] and n not in vague]:
         lines.append("NO CHANGE FOUND, and one of this size would show in about 4 of 5 jobs: " + ", ".join(same))
@@ -1203,11 +1552,11 @@ def report(spec, pairs):
                 for n, c in vague.items()
             )
             + f". The goal is {spec['detect']:g}%. Other programs used {cores:.1f} cores and {gpu:.0f}% of the GPU. "
-            f"At this noise it takes about {math.ceil(len(chosen) * (worst / spec['detect']) ** 2)} pairs"
+            f"At this noise it takes about {math.ceil(count * (worst / spec['detect']) ** 2)} pairs"
         )
-    if missing := [label for label, key, _ in COSTS if label not in judged]:
+    if missing := [label for label, *_ in rows if label not in judged]:
         lines.append(f"not measured here: {', '.join(missing)}")
-    return INCONCLUSIVE if vague or not costs else 0, [*lines, "", *table, "", *notes]
+    return bool(vague) or not costs, lines
 
 
 def settle(job, spec, patience):
@@ -1232,8 +1581,10 @@ def settle(job, spec, patience):
     return time.monotonic() - started
 
 
-def time_job(job, spec):
-    """Measure the sides in turns. Pairs that others disturbed are made up for if most pairs were left alone."""
+def time_job(job, spec, measure=None, before=()):
+    """Measure the sides in turns. Pairs that others disturbed are made up for if most pairs were left alone. If it stops
+    early, the result starts with the lines from before."""
+    measure = measure or (lambda one, name: run_once(job, one, name, timed=True))
     pairs, quiet, patience = [], 0, job.config["quiet_wait_s"]
 
     def result():
@@ -1253,13 +1604,13 @@ def time_job(job, spec):
             number = len(pairs)
             for side in sorted(sides(spec), reverse=number % 2 == 0):  # Swap the order in every pair.
                 patience -= settle(job, spec, patience)
-                run = pairs[-1][side] = run_once(job, sides(spec)[side], f"{side}-{number}", timed=True)
+                run = pairs[-1][side] = measure(sides(spec)[side], f"{side}-{number}")
                 with (job.dir / "runs.jsonl").open("a") as file:
                     file.write(json.dumps(dict(side=side, pair=number, at=time.time(), **run)) + "\n")
             quiet += not any(disturbed(spec, run) for run in pairs[-1].values())
     except BaseException:  # The caller records why.
         if any(pairs):
-            lines = ["STOPPED before the end. What was measured until then:", *result()[1]]
+            lines = ["STOPPED before the end. What was measured until then:", *before, *result()[1]]
             (job.dir / "result.txt").write_text("\n".join(lines) + "\n")
         raise
     return result()
@@ -1271,9 +1622,13 @@ def supervise_submitted(job_id, alive):
     spec = json.loads((job.dir / "spec.json").read_text())
     with supervise(job):
         job.enter()
-        if library_digests(spec["recomp"], spec["title"]["bundle"]) != spec["libraries"]:
+        job.gpu = True
+        if spec["kind"] == "replay":
+            if capture_digest(spec["title"]["capture"]) != spec["libraries"]:
+                raise Stopped(f"{spec['title']['capture']} changed after the job was submitted")
+        elif library_digests(spec["recomp"], spec["title"]["bundle"]) != spec["libraries"]:
             raise Stopped(f"the libraries in {spec['recomp']} changed after the job was submitted")
-        code, lines = (shots_job if spec["kind"] == "shots" else time_job)(job, spec)
+        code, lines = dict(shots=shots_job, time=time_job, replay=replay_job)[spec["kind"]](job, spec)
         about = spec["machine"]
         lines += [
             f"machine: {about['name']}, {about['cpu']}, {', '.join(about['gpu']) or 'unknown GPU'}, Linux {about['kernel']}"
@@ -1282,7 +1637,7 @@ def supervise_submitted(job_id, alive):
             side: " ".join(f"{k}={v}" for k, v in sorted(one["env"].items())) or "none"
             for side, one in sides(spec).items()
         }
-        if spec["kind"] == "time":
+        if spec["kind"] != "shots":
             modes = [
                 (spec["title"].get("env", {}) | one["env"]).get("RECOMP_LATTE_RENDERER_MODE", RENDERER_MODE)
                 for one in sides(spec).values()
@@ -1310,6 +1665,13 @@ def library_digests(recomp, bundle):
         return {str(f.relative_to(recomp)): file_digest(f) for f in files}
     except OSError as error:
         raise SystemExit(f"bench: {error}. Name a build folder with bundles, iosu and root with --recomp") from None
+
+
+def capture_digest(path):
+    try:
+        return {"capture": file_digest(path)}
+    except OSError as error:
+        raise SystemExit(f"bench: {error}") from None
 
 
 def store_host(path):
@@ -1391,7 +1753,68 @@ def settings(items):
     return dict(item.split("=", 1) for item in items)
 
 
+def check_timing(args):
+    if args.pairs < 1 or args.pairs > 10 and not args.reason:
+        raise SystemExit("bench: more than 10 pairs need --reason, because they keep the machine from others for long")
+    if args.detect < 1:
+        raise SystemExit(
+            f"bench: --detect needs 1 or more, because differences under {SMALLEST}% never count as a change"
+        )
+
+
+def common_spec(args, base):
+    """What a job of any kind records. Everything that changes a run has to be part of its key."""
+    if args.fresh and not args.reason:
+        raise SystemExit("bench: --fresh needs --reason, because a stored result already answers the same question")
+    return dict(
+        kind=args.kind,
+        host=store_host(args.host),
+        base=store_host(base) if base else None,
+        env=settings(args.env + args.host_env),
+        base_env=settings(args.env + args.base_env),
+        detect=args.detect,
+        wrap=args.wrap,
+        machine=machine(),
+        fresh=args.fresh,
+        reason=args.reason,
+        cpus=sorted(os.sched_getaffinity(0)),
+        other_cpu_percent=config()["other_cpu_percent"],
+        other_gpu_percent=config()["other_gpu_percent"],
+        # These choose the libraries and the driver, so they count as input.
+        shell={k: os.environ[k] for k in ("LD_LIBRARY_PATH", "XDG_DATA_DIRS", "VK_DRIVER_FILES") if k in os.environ},
+    )
+
+
+def with_key(spec):
+    runs = [run_key(side, spec["kind"]) for side in sides(spec).values()]
+    spec["key"] = digest([runs, *(spec[k] for k in ("pairs", "detect", "other_gpu_percent", "wrap", "at"))])
+    return spec
+
+
+def make_replay_spec(args):
+    check_timing(args)
+    path = next((p for p in (Path(args.title), STATE / "replays" / f"{args.title}.latte") if p.is_file()), None)
+    if not path:
+        raise SystemExit(f"bench: no capture {args.title}, as a file or in {STATE / 'replays'}")
+    base = args.base or (args.host if args.host_env or args.base_env else None)
+    return with_key(
+        common_spec(args, base)
+        | dict(
+            title=dict(capture=str(path.resolve()), passes=[WARMUPS, PASSES], timeout=args.timeout),
+            pairs=args.pairs,
+            cold=True,
+            at=None,
+            libraries=capture_digest(path),
+            recomp=None,
+            nand=None,
+            storages=[],
+        )
+    )
+
+
 def make_spec(args):
+    if args.kind == "replay":
+        return make_replay_spec(args)
     known = titles()
     if args.title not in known:
         raise SystemExit(f"bench: unknown title {args.title}. {STATE / 'titles.json'} can add to: {', '.join(known)}")
@@ -1411,14 +1834,8 @@ def make_spec(args):
         except ImportError:
             raise SystemExit("bench: comparing images needs Pillow. Run this in scripts/shell.sh") from None
     pairs = args.pairs if args.kind == "time" else 1
-    if pairs < 1 or pairs > 10 and not args.reason:
-        raise SystemExit("bench: more than 10 pairs need --reason, because they keep the machine from others for long")
-    if args.detect < 1:
-        raise SystemExit(
-            f"bench: --detect needs 1 or more, because differences under {SMALLEST}% never count as a change"
-        )
-    if args.fresh and not args.reason:
-        raise SystemExit("bench: --fresh needs --reason, because a stored result already answers the same question")
+    if args.kind == "time":
+        check_timing(args)
     recomp = args.recomp or next(
         (
             p
@@ -1429,42 +1846,19 @@ def make_spec(args):
     )
     storages = named_storages(recomp)
     check_cover(storages)
-    spec = dict(
-        kind=args.kind,
-        title=title,
-        host=store_host(args.host),
-        base=store_host(base) if base else None,
-        env=settings(args.env + args.host_env),
-        base_env=settings(args.env + args.base_env),
-        pairs=pairs,
-        detect=args.detect,
-        cold=args.cold,
-        wrap=args.wrap,
-        at=[int(args.at[0]), args.at[1]] if args.at else None,
-        recomp=str(recomp.resolve()),
-        libraries=library_digests(recomp, title["bundle"]),
-        nand=nand_snapshot(),
-        storages=[str(root) for root in storages],
-        machine=machine(),
-        fresh=args.fresh,
-        reason=args.reason,
-        cpus=sorted(os.sched_getaffinity(0)),
-        other_cpu_percent=config()["other_cpu_percent"],
-        other_gpu_percent=config()["other_gpu_percent"],
-        # These choose the libraries and the driver, so they count as input.
-        shell={k: os.environ[k] for k in ("LD_LIBRARY_PATH", "XDG_DATA_DIRS", "VK_DRIVER_FILES") if k in os.environ},
+    return with_key(
+        common_spec(args, base)
+        | dict(
+            title=title,
+            pairs=pairs,
+            cold=args.cold,
+            at=[int(args.at[0]), args.at[1]] if args.at else None,
+            recomp=str(recomp.resolve()),
+            libraries=library_digests(recomp, title["bundle"]),
+            nand=nand_snapshot(),
+            storages=[str(root) for root in storages],
+        )
     )
-    spec["key"] = digest(
-        [
-            [run_key(side, args.kind) for side in sides(spec).values()],
-            pairs,
-            args.detect,
-            spec["other_gpu_percent"],
-            args.wrap,
-            args.at,
-        ]
-    )
-    return spec
 
 
 def own_scope():
@@ -1492,7 +1886,9 @@ def submit(args):
             job_id = same[0]
             print(f"bench: the same job exists, submitted {age(load(job_id)['submitted'])} ago", file=sys.stderr)
         else:
-            job = Job.create(f"{args.kind} {args.title}", args.kind == "time", args.limit * 60, key=spec["key"])
+            job = Job.create(
+                f"{args.kind} {Path(args.title).stem}", args.kind != "shots", args.limit * 60, key=spec["key"]
+            )
             job_id = job.id
             write(job.dir / "spec.json", spec)
             with (job.dir / "supervisor.txt").open("w") as log:
@@ -1588,38 +1984,41 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     kinds = commands.add_parser("submit", help="queue a title run").add_subparsers(dest="kind", required=True)
     for kind, text in (
-        ("shots", "capture frames, and compare them with --base"),
-        ("time", "measure frames, and compare them with --base"),
+        ("replay", "time a recorded window of GPU work and check its images, and compare both with --base"),
+        ("shots", "capture frames of a title, and compare them with --base"),
+        ("time", "measure frames of a title, and compare them with --base"),
     ):
         p = kinds.add_parser(kind, help=text)
-        p.add_argument("title")
+        p.add_argument("title", metavar="CAPTURE" if kind == "replay" else "TITLE")
         p.add_argument("--host", type=Path, default=REPO / "build/recomp/host/cafe", help="the build to test")
         p.add_argument("--base", type=Path, help="the build to compare it with")
-        p.add_argument("--recomp", type=Path, help="folder with bundles, iosu and root")
-        p.add_argument("--frames", help="FIRST-LAST to time, or a list such as 250,400 to capture")
         for option, text in (
             ("--env", "a setting for both sides"),
             ("--host-env", "a setting for --host only"),
             ("--base-env", "a setting for --base only. Without --base, the same build is compared with itself"),
         ):
             p.add_argument(option, action="append", default=[], metavar="NAME=VALUE", help=text)
-        p.add_argument("--cold", action="store_true", help="start without shader caches")
         p.add_argument("--wrap", help="command to run the host under, such as 'perf record -o perf.data'")
-        p.add_argument("--at", nargs=2, metavar=("FRAME", "COMMAND"), help="run a tool at a frame. {pid} is the host")
         p.add_argument("--fresh", action="store_true", help="do not use stored results")
         p.add_argument("--reason", help="why --fresh or more than 10 pairs are needed")
         p.add_argument("--limit", type=float, default=60, help="minutes the job may run")
         p.add_argument("--wait", action="store_true", help="wait for the result")
-        p.add_argument("--pairs", type=int, default=5, help=argparse.SUPPRESS if kind == "shots" else "runs per build")
+        hidden = argparse.SUPPRESS if kind == "shots" else None
+        p.add_argument("--pairs", type=int, default=5, help=hidden or "runs per build")
         p.add_argument(
             "--detect",
             type=float,
             default=5,
             metavar="PERCENT",
-            help=argparse.SUPPRESS
-            if kind == "shots"
-            else "the change in CPU or GPU cost that the job must be able to show",
+            help=hidden or "the change in CPU or GPU cost that the job must be able to show",
         )
+        if kind == "replay":
+            p.add_argument("--timeout", type=float, default=300, help="seconds that one run may take")
+            continue
+        p.add_argument("--recomp", type=Path, help="folder with bundles, iosu and root")
+        p.add_argument("--frames", help="FIRST-LAST to time, or a list such as 250,400 to capture")
+        p.add_argument("--cold", action="store_true", help="start without shader caches")
+        p.add_argument("--at", nargs=2, metavar=("FRAME", "COMMAND"), help="run a tool at a frame. {pid} is the host")
     p = commands.add_parser("wait", help="follow jobs until they end")
     p.add_argument("jobs", nargs="+")
     p.add_argument("--timeout", type=float, help=f"seconds. Exits with {GOING} if a job is still going")
