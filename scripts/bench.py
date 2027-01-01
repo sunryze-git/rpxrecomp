@@ -15,7 +15,9 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,13 +38,15 @@ DEFAULTS = dict(
     turn_s=600,
     unattended_s=3600,
     other_cpu_percent=10,
-    baseline_s=86400,
+    other_gpu_percent=10,
+    quiet_wait_s=300,
     keep_s=14 * 86400,
     debug_slots=1,
     long_debug_s=600,
     old_lock=None,
     recomp=None,
 )
+RENDERER_MODE = "performance"  # Of timed runs, whatever the default of a build is.
 TICK = os.sysconf("SC_CLK_TCK")
 FAILED, USAGE, INCONCLUSIVE, GOING = 1, 2, 3, 4
 TITLES = {
@@ -416,7 +420,7 @@ class Job:
         self.leave()
         self.enter()
 
-    def spawn(self, command, env, new_session=True, **options):
+    def spawn(self, command, env, new_session=True, counters=None, **options):
         """Start a process that dies with this one. Must run in the main thread, which the kernel watches."""
         parent, libc = os.getpid(), ctypes.CDLL(None)
 
@@ -424,6 +428,8 @@ class Job:
             libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
             if os.getppid() != parent:
                 os._exit(1)
+            if counters:
+                counters.attach()
 
         proc = subprocess.Popen(
             command, env=env | tags(self.id), start_new_session=new_session, preexec_fn=die_with_parent, **options
@@ -543,31 +549,119 @@ def machine():
     return dict(name=platform.node(), cpu=cpu[1] if cpu else platform.machine(), kernel=platform.release(), gpu=gpu)
 
 
-def busy_ticks():
-    ticks = list(map(int, Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]))
-    return sum(ticks) - ticks[3] - ticks[4]
+class Counters:
+    """Instructions and cycles that a process and all it starts spend outside the kernel. Both are None where the kernel
+    or the CPU does not count them."""
+
+    EVENTS = dict(instructions=1, cycles=0)  # PERF_COUNT_HW_*
+    PERF_EVENT_OPEN = {"x86_64": 298, "aarch64": 241}.get(platform.machine())
+
+    def __init__(self):
+        self.here, self.there = socket.socketpair()
+        self.files = None  # Until the child has sent them, once.
+
+    def attach(self):
+        """Count this process from now on. Runs in the child, because its parent could miss what it starts at once."""
+        found = []
+        for event in self.EVENTS.values() if self.PERF_EVENT_OPEN else ():
+            # PERF_TYPE_HARDWARE, with the times enabled and running. inherit, exclude_kernel and exclude_hv.
+            about = ctypes.create_string_buffer(struct.pack("IIQQQQQ", 0, 64, event, 0, 0, 3, 0x62), 64)
+            file = ctypes.CDLL(None).syscall(self.PERF_EVENT_OPEN, about, 0, -1, -1, ctypes.c_ulong(8))
+            if file >= 0:
+                found.append(file)
+        socket.send_fds(self.there, [b"x"], found if len(found) == len(self.EVENTS) else [])
+
+    def read(self):
+        """Per event, its count and how long it was enabled and really counted."""
+        if self.files is None:
+            self.files = socket.recv_fds(self.here, 1, len(self.EVENTS))[1]
+        return {name: struct.unpack("QQQ", os.read(file, 24)) for name, file in zip(self.EVENTS, self.files)}
+
+    def close(self):
+        for file in self.files or ():
+            os.close(file)
+        self.here.close()
+        self.there.close()
 
 
-def usage(job_id):
-    """CPU time so far: per thread of the title, per other process, and in all."""
-    own, threads, others = 0, {}, {}
-    title = members(job_id)
+def counted(before, after, name):
+    """What was counted between two readings, scaled up if the CPU had to share its counters."""
+    if name not in before or name not in after:
+        return None
+    count, enabled, running = (b - a for a, b in zip(before[name], after[name]))
+    return count * enabled / running if running else None
+
+
+def busy_ticks(cpus):
+    """How long these CPUs have worked so far."""
+    total = 0
+    for line in Path("/proc/stat").read_text().splitlines():
+        if (m := re.match(r"cpu(\d+) ", line)) and int(m[1]) in cpus:
+            ticks = list(map(int, line.split()[1:9]))
+            total += sum(ticks) - ticks[3] - ticks[4]
+    return total
+
+
+def gpu_clients(title=()):
+    """GPU time so far in seconds, by client, of the processes outside the title that this user may read."""
+    found = {}
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or int(entry.name) in title:
             continue
-        pid = int(entry.name)
         try:
-            if pid in title:
-                own += sum(map(int, stat_fields(pid)[11:13]))
-                for task in (entry / "task").iterdir():
-                    name, fields = (task / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
-                    threads[f"{name}/{task.name}"] = sum(map(int, fields.split()[11:13]))
-            else:
-                name, fields = (entry / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
-                others[pid] = name, sum(map(int, fields.split()[11:13]))
+            name = (entry / "comm").read_text().strip()
+            for file in (entry / "fd").iterdir():
+                if os.readlink(file).startswith("/dev/dri/"):
+                    about = (entry / "fdinfo" / file.name).read_text()
+                    if client := re.search(r"^drm-client-id:\s*(\d+)", about, re.M):
+                        spent = re.findall(r"^drm-engine-(?:gfx|compute|render):\s*(\d+) ns", about, re.M)
+                        # A client can have several files, in several processes.
+                        found[client[1]] = name, sum(map(int, spent)) / 1e9
+        except OSError:
+            continue  # It has ended or belongs to someone else.
+    return found
+
+
+def gpu_share(before, after, seconds):
+    """The share of a GPU that each program used between two readings."""
+    shares = {}
+    for client, (name, spent) in after.items():
+        shares[name] = shares.get(name, 0) + max(0, spent - before.get(client, ("", 0))[1]) / seconds
+    return shares
+
+
+def usage(job_id, cpus, counters):
+    """CPU time so far: per thread of the title, per other process, and in all on the CPUs the title may use."""
+    own, delay, threads, others = 0, {}, {}, {}
+    title = members(job_id)
+    # The title first and quickly, because it goes on meanwhile.
+    at, busy, counts = time.monotonic(), busy_ticks(cpus), counters.read()
+    for pid in title:
+        try:
+            own += time.clock_gettime(~pid << 3 | 2)  # Its CPU clock in clock_getcpuclockid(). /proc rounds to ticks.
+            for task in Path(f"/proc/{pid}/task").iterdir():
+                name, fields = (task / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
+                threads[f"{name}/{task.name}"] = sum(map(int, fields.split()[11:13]))
+                delay[task.name] = int((task / "schedstat").read_text().split()[1]) / 1e9
         except OSError:
             continue  # It has ended.
-    return dict(at=time.monotonic(), own=own, busy=busy_ticks(), threads=threads, others=others)
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit() and int(entry.name) not in title:
+            try:
+                name, fields = (entry / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
+                others[int(entry.name)] = name, sum(map(int, fields.split()[11:13]))
+            except OSError:
+                continue
+    return dict(
+        at=at,
+        own=own,
+        busy=busy,
+        delay=delay,
+        threads=threads,
+        others=others,
+        gpu_others=gpu_clients(title),
+        counters=counts,
+    )
 
 
 def percentile(values, percent):
@@ -579,7 +673,7 @@ def largest(cores):
     return sorted(cores.items(), key=lambda kv: -kv[1])[:4]
 
 
-def summarize(rows, before, after, gpu):
+def summarize(rows, before, after, gpu, clock):
     ticks = (after["at"] - before["at"]) * TICK
     threads = {name: (t - before["threads"].get(name, 0)) / ticks for name, t in after["threads"].items()}
     others = {}
@@ -587,22 +681,33 @@ def summarize(rows, before, after, gpu):
         name = "kernel workers" if name.startswith("kworker/") else name  # Theirs change with the work.
         others[name] = others.get(name, 0) + max(0, t - before["others"].get(pid, ("", 0))[1]) / ticks
     intervals = [r["interval"] for r in rows]
-    own = (after["own"] - before["own"]) / ticks
-    gpu_times = [r["gpu"] for r in rows if r.get("gpu_batches", 1) and "gpu" in r]
+    own = (after["own"] - before["own"]) / (after["at"] - before["at"])
+    delay = sum(seconds - before["delay"].get(task, 0) for task, seconds in after["delay"].items())
+    counts = {name: counted(before["counters"], after["counters"], name) for name in Counters.EVENTS}
+    p50 = percentile(intervals, 50)
+    gpu_others = gpu_share(before["gpu_others"], after["gpu_others"], after["at"] - before["at"])
+    # A frame without a finished batch has its GPU time in a later one, so all frames share the sum.
+    gpu_timed = any(r.get("gpu_batches", 1) and "gpu" in r for r in rows)
     return dict(
         fps=1000 / statistics.fmean(intervals),
-        p50=percentile(intervals, 50),
+        p50=p50,
         p99=percentile(intervals, 99),
         worst=max(intervals),
+        missed=sum(i > 1.5 * p50 for i in intervals),
         render=statistics.fmean(r.get("cpu", 0) for r in rows),
-        gpu=statistics.fmean(gpu_times) if gpu_times else None,
+        **{name: None if count is None else count / len(rows) / 1e6 for name, count in counts.items()},
+        gpu=sum(r.get("gpu", 0) for r in rows) / len(rows) if gpu_timed else None,
         shader_wait=sum(r.get("shader_wait", 0) for r in rows),
         cores=own,
-        # The first misses short bursts of work, the second processes that ended.
-        other_cores=max((after["busy"] - before["busy"]) / ticks - own, sum(others.values())),
+        other_cores=max(0, (after["busy"] - before["busy"]) / ticks - own),
+        delay=100 * delay / (after["at"] - before["at"]) / own if own else 0,
+        cpu=(after["own"] - before["own"]) * 1000 / len(rows),
         gpu_busy=statistics.fmean(gpu) if gpu else None,
+        gpu_clock=statistics.fmean(clock) if clock else None,
+        other_gpu=100 * sum(gpu_others.values()),
         threads=[(name.rsplit("/", 1)[0], cores) for name, cores in largest(threads)],
         others=[o for o in largest(others) if o[1] >= 0.05],
+        gpu_others=[o for o in largest(gpu_others) if o[1] >= 0.01],
     )
 
 
@@ -641,12 +746,24 @@ def check_cover(storages):
         )
 
 
-def launch(job, spec, host, out, cache, timed):
+def sides(spec):
+    """What each side of a job runs, as a spec of its own."""
+    # Older jobs have one set of settings.
+    env = spec.get("base_env", spec["env"])
+    old = dict(baseline=spec | dict(host=spec["base"], env=env)) if spec["base"] else {}
+    return old | dict(candidate=spec)
+
+
+RUN_ON = 30  # Frames after the timed ones.
+GPU_LOST = re.compile(r"context is lost|DEVICE_LOST|VkResult -4\b")
+
+
+def launch(job, spec, out, cache, timed):
     """Run a title once on private copies of its save data. Return the timings of its frame window."""
-    title = spec["title"]
+    title, host = spec["title"], spec["host"]
     first, last = title["frames"]
     out.mkdir(parents=True)
-    rows, marks, gpu = [], [], []
+    rows, marks, gpu, clock, counters = [], [], [], [], Counters() if timed else None
     with tempfile.TemporaryDirectory(prefix="run-", dir=job.dir) as scratch:
         home = Path(scratch)
         copy(STATE / "nand" / spec["nand"], home / "nand")
@@ -677,12 +794,15 @@ def launch(job, spec, host, out, cache, timed):
                 RECOMP_SHOT_DIR=out,
                 RECOMP_CRASH_DIR=out,
                 RECOMP_IOSU_LOG=out / "iosu.log",
-                RECOMP_GX2_SHOT=last if timed else ",".join(map(str, title["shots"])),
+                # The title ends after its last capture. Encoding that must not count as work of the timed frames.
+                RECOMP_GX2_SHOT=last + RUN_ON if timed else ",".join(map(str, title["shots"])),
             )
         )
         if not timed:
             env |= build_budget(job.config["shared"], inherit=False)
             env["RECOMP_FRAME_CLOCK"] = "1"
+        else:
+            env["RECOMP_LATTE_RENDERER_MODE"] = RENDERER_MODE
         env |= title.get("env", {}) | spec["env"] | {JOB: job.id, LANE: "timed" if timed else "shared"}
         storages = spec["storages"]
         command = [
@@ -695,6 +815,7 @@ def launch(job, spec, host, out, cache, timed):
             proc = job.spawn(
                 list(map(str, command)),
                 env={k: str(v) for k, v in env.items()},
+                counters=counters,
                 cwd=out,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -722,7 +843,7 @@ def launch(job, spec, host, out, cache, timed):
                     if not covered:
                         covered.append(sees_copy())
                     if timed and frame in (first, last):
-                        marks.append(usage(job.id))
+                        marks.append(usage(job.id, spec["cpus"], counters))
                     if timed and first < frame <= last:
                         rows.append({k: float(v) for k, v in re.findall(r"(\w+)=([\d.]+)", line)})
                     if spec["at"] and frame >= spec["at"][0]:
@@ -732,7 +853,10 @@ def launch(job, spec, host, out, cache, timed):
                 sensors = list(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent"))
                 while sensors and not done.wait(0.1):
                     if len(marks) == 1:
-                        gpu.append(max(int(s.read_text()) for s in sensors))
+                        load, card = max((int(s.read_text()), s.parent) for s in sensors)
+                        gpu.append(load)
+                        for hertz in card.glob("hwmon/hwmon*/freq1_input"):
+                            clock.append(int(hertz.read_text()) / 1e6)
 
             threads = [threading.Thread(target=f, daemon=True) for f in (read, sample_gpu)]
             for thread in threads:
@@ -759,9 +883,17 @@ def launch(job, spec, host, out, cache, timed):
                 kill_job(job.id, own=True)
                 proc.wait()
                 threads[0].join(5)
+                if counters:
+                    counters.close()
     if proc.returncode:
-        tail = (out / "log.txt").read_text(errors="replace").splitlines()[-3:]
-        raise Stopped(f"the title ended with status {proc.returncode}: {' | '.join(tail)}. See {out / 'log.txt'}")
+        text = (out / "log.txt").read_text(errors="replace")
+        why = "the GPU was reset during the run, " if GPU_LOST.search(text) else ""
+        # A crash report explains itself before its call stack.
+        told = [
+            line for line in text.partition("call stack:")[0].splitlines() if line.strip() and "Latte frame" not in line
+        ]
+        tail = " | ".join(told[-4:])
+        raise Stopped(f"{why}the title ended with status {proc.returncode}: {tail}. See {out / 'log.txt'}")
     if spec["at"] and (tool is None or tool.returncode):
         raise Stopped(
             f"frame {spec['at'][0]} was not reached"
@@ -773,9 +905,11 @@ def launch(job, spec, host, out, cache, timed):
             raise Stopped(f"the title did not capture {', '.join(missing)}, see {out / 'log.txt'}")
     elif len(rows) != last - first or len(marks) != 2:
         raise Stopped(f"{len(rows)} of {last - first} frames were timed, see {out / 'log.txt'}")
+    elif not marks[1]["threads"]:
+        raise Stopped(f"the title had ended before its CPU time was read, see {out / 'log.txt'}")
     if storages and covered != [True]:
         raise Stopped(f"the title may have used {', '.join(storages)} instead of its copy")
-    return summarize(rows, *marks, gpu) if timed else None
+    return summarize(rows, *marks, gpu, clock) if timed else None
 
 
 def title_pid(job_id, leader, host):
@@ -796,15 +930,25 @@ def images(title):
     return [f"shot_{frame}{screen}.png" for frame in (*(f"{f}_" for f in early), "") for screen in ("tv", "drc")]
 
 
-def run_key(spec, host, kind):
+def run_key(spec, kind):
     # Older jobs have no storages.
     return digest(
         [
             kind,
-            host,
             *(
                 spec[k]
-                for k in ("title", "env", "shell", "cpus", "other_cpu_percent", "cold", "libraries", "nand", "machine")
+                for k in (
+                    "host",
+                    "title",
+                    "env",
+                    "shell",
+                    "cpus",
+                    "other_cpu_percent",
+                    "cold",
+                    "libraries",
+                    "nand",
+                    "machine",
+                )
             ),
             *spec.get("storages", []),
         ]
@@ -816,14 +960,14 @@ def plain(spec):
     return not spec["wrap"] and not spec["at"] and spec["machine"]["gpu"]
 
 
-def warm_cache(job, spec, host, timed):
+def warm_cache(job, spec, timed):
     """Shader caches that one earlier run of this build has filled."""
-    seed = STATE / "seeds" / run_key(spec, host, "time" if timed else "shots")
+    seed = STATE / "seeds" / run_key(spec, "time" if timed else "shots")
     if not seed.exists():
         job.update(reason="running: fills the shader caches")
-        cache = job.dir / f"warm-{host}"
+        cache = job.dir / f"warm-{seed.name}"
         cache.mkdir()
-        launch(job, spec | dict(wrap=None, at=None), host, job.dir / "out" / f"warmup-{host}", cache, timed)
+        launch(job, spec | dict(wrap=None, at=None), job.dir / "out" / f"warmup-{seed.name}", cache, timed)
         seed.parent.mkdir(exist_ok=True)
         try:
             cache.rename(seed)
@@ -833,21 +977,21 @@ def warm_cache(job, spec, host, timed):
     return seed
 
 
-def run_once(job, spec, host, name, timed):
+def run_once(job, spec, name, timed):
     with tempfile.TemporaryDirectory(prefix="cache-", dir=job.dir) as scratch:
         cache = Path(scratch) / "cache"
-        cache.mkdir() if spec["cold"] else copy(warm_cache(job, spec, host, timed), cache)
+        cache.mkdir() if spec["cold"] else copy(warm_cache(job, spec, timed), cache)
         job.update(reason=f"running: {name}")
-        return launch(job, spec, host, job.dir / "out" / name, cache, timed)
+        return launch(job, spec, job.dir / "out" / name, cache, timed)
 
 
-def capture(job, spec, host, name, again=False):
+def capture(job, spec, name, again=False):
     """A folder with the images of a build, from an earlier run if there is one."""
-    stored = STATE / "captures" / run_key(spec, host, "shots")
+    stored = STATE / "captures" / run_key(spec, "shots")
     if stored.exists() and plain(spec) and not spec["fresh"] and not again:
         os.utime(stored)
         return stored
-    run_once(job, spec, host, name, timed=False)
+    run_once(job, spec, name, timed=False)
     out = job.dir / "out" / name
     if plain(spec):
         stored.parent.mkdir(exist_ok=True)
@@ -860,13 +1004,14 @@ def capture(job, spec, host, name, again=False):
 
 def shots_job(job, spec):
     sys.path.insert(0, str(REPO / "tests"))
-    new = capture(job, spec, spec["host"], "candidate")
+    new = capture(job, spec, "candidate")
     lines = [f"images: {new}"]
     if not spec["base"]:
         return 0, lines
     import shot_diff
 
-    old = capture(job, spec, spec["base"], "baseline", again=spec["base"] == spec["host"])
+    base = sides(spec)["baseline"]
+    old = capture(job, base, "baseline", again=run_key(base, "shots") == run_key(spec, "shots"))
     lines.append(f"baseline images: {old}")
     code = 0
     for name in images(spec["title"]):
@@ -884,129 +1029,240 @@ def shots_job(job, spec):
     return code, lines
 
 
-METRICS = (
-    ("FPS", "fps", 1),
-    ("frame p50 ms", "p50", 2),
-    ("frame p99 ms", "p99", 2),
-    ("render CPU ms", "render", 3),
-    ("GPU ms", "gpu", 3),
-    ("CPU cores used", "cores", 2),
-    ("GPU busy %", "gpu_busy", 0),
-    ("other cores", "other_cores", 2),
+# Label, name in a result and digits. A job has to be able to show a change in each of these costs.
+COSTS = (
+    ("render CPU, ms per frame", "render", 3),
+    ("all CPU, ms per frame", "cpu", 2),
+    ("instructions, M per frame", "instructions", 2),
+    ("GPU, ms per frame", "gpu", 3),
 )
+JUDGED = (*COSTS, ("missed frames", "missed", 1), ("FPS", "fps", 1), ("frame p99 ms", "p99", 2))
+# What only helps to explain the rows above.
+CONTEXT = (
+    ("worst frame ms", "worst", 1),
+    ("frame p50 ms", "p50", 2),
+    ("shader wait ms, in all", "shader_wait", 1),
+    ("cycles, M per frame", "cycles", 2),
+    ("CPU cores used", "cores", 2),
+    ("waits for a CPU, % of CPU time", "delay", 1),
+    ("GPU busy %", "gpu_busy", 0),
+    ("GPU clock MHz", "gpu_clock", 0),
+    ("other programs, cores", "other_cores", 2),
+    ("other programs, GPU %", "other_gpu", 1),
+)
+CHANCE = 0.005  # That equal builds look different in one row.
+SMALLEST = 0.5  # Percent. A smaller difference is never called a change.
 
 
-# Student's t for a chance of 0.5%, by degrees of freedom. With so few runs, equal builds can still differ in about 1%.
-T_LIMIT = {2: 14.09, 3: 7.45, 4: 5.60, 5: 4.77, 6: 4.32, 7: 4.03, 8: 3.83, 9: 3.69, 10: 3.58}
+def student(inside, freedom):
+    """The t that a share of Student's distribution lies within, both ways from 0. For even degrees of freedom."""
+    low, high = 0, 1000
+    for _ in range(60):
+        t = (low + high) / 2
+        angle = math.atan(t / math.sqrt(freedom))
+        term = total = 1
+        for k in range(1, freedom // 2):
+            term *= (2 * k - 1) / (2 * k) * math.cos(angle) ** 2
+            total += term
+        low, high = (t, high) if math.sin(angle) * total < inside else (low, t)
+    return t
 
 
-def verdict(old, new):
-    """Whether the means of two sets of runs differ by more than chance and by at least half a percent (Welch's test)."""
-    if min(len(old), len(new)) < 3:
-        return "too few runs to judge"
-    a, b = statistics.variance(old) / len(old), statistics.variance(new) / len(new)
-    limit = 0.005 * abs(statistics.fmean(old))
-    if a + b:
-        freedom = (a + b) ** 2 / (a * a / (len(old) - 1) + b * b / (len(new) - 1))
-        limit = max(limit, T_LIMIT[max(2, min(10, int(freedom + 1e-9)))] * math.sqrt(a + b))
-    return "**changed**" if abs(statistics.fmean(new) - statistics.fmean(old)) > limit else "no clear change"
+def compare(key, old, new):
+    """Judge two equally long sets of runs by a t test. None if they are too few. The numbers are in percent of the old
+    mean, or in the metric's own unit if that is 0."""
+    count = len(old)
+    if count < 3 or len(new) != count:
+        return None
+    mean = statistics.fmean(old)
+    scale = 100 / abs(mean) if mean else 1
+    spread = math.sqrt((statistics.variance(old) + statistics.variance(new)) / 2) * scale
+    error, freedom = spread * math.sqrt(2 / count), 2 * count - 2
+    # A whole missed frame per run is the least that matters.
+    least = scale if key == "missed" else SMALLEST
+    limit = max(least, student(1 - CHANCE, freedom) * error)
+    catches = limit + student(0.8, freedom) * error
+    change = (statistics.fmean(new) - mean) * scale
+    changed = abs(change) >= limit * (1 - 1e-9)
+    if key not in {cost for _, cost, _ in COSTS}:
+        # Rare stutter makes these jump, which a t test takes for a change too often. So no run may overlap.
+        changed = changed and (min(new) > max(old) or max(new) < min(old))
+        catches = max(catches, (max(old + new) - min(old + new)) * scale)
+    return dict(
+        unit="%" if mean else "",
+        change=change,
+        changed=changed,
+        noise=spread,
+        # Aims at 9 in 10. The noise is itself a guess from a few runs, which leaves about 4 in 5.
+        catches=catches,
+    )
 
 
 def cell(results, key, digits):
     values = [r[key] for r in results if r[key] is not None]
     if not values:
-        return "n/a", None
+        return "n/a", []
     text = f"{statistics.fmean(values):.{digits}f}"
     return text + (f" ({min(values):.{digits}f} to {max(values):.{digits}f})" if len(values) > 1 else ""), values
 
 
 def time_table(results):
-    sides = [side for side in ("baseline", "candidate") if results[side]]
-    lines = [
-        "| | " + " | ".join(f"{side} ({len(results[side])})" for side in sides) + " | change |",
-        "|---" * (len(sides) + 2) + "|",
-    ]
-    for label, key, digits in METRICS:
-        cells = [cell(results[side], key, digits) for side in sides]
-        change = ""
-        if len(cells) == 2 and key != "other_cores" and all(c[1] for c in cells):
-            old, new = (statistics.fmean(c[1]) for c in cells)
-            change = (f"{(new / old - 1) * 100:+.1f}%, " if old else "") + verdict(*(c[1] for c in cells))
-        lines.append(f"| {label} | " + " | ".join(c[0] for c in cells) + f" | {change} |")
-    for side in sides:
-        threads = results[side][-1]["threads"][:3]
-        lines.append(f"{side} busiest threads, in cores: " + ", ".join(f"{name} {t:.2f}" for name, t in threads))
-    if others := {name for side in sides for r in results[side] for name, _ in r["others"]}:
-        lines.append("also running: " + ", ".join(sorted(others)))
-    return lines
+    """The table, and how each judged row compares."""
+    both = len(results) == 2
+    heads = [*(f"{side} ({len(runs)})" for side, runs in results.items()), *(["change", ""] if both else []), "noise"]
+    heads += ["would catch"] if both else []
+    lines = ["| | " + " | ".join(heads) + " |", "|---" * (len(heads) + 1) + "|"]
+    judged = {}
+    for label, key, digits in (*JUDGED, *CONTEXT):
+        cells = [cell(runs, key, digits) for runs in results.values()]
+        texts, values = [c[0] for c in cells], [c[1] for c in cells]
+        if both:
+            old, new = (statistics.fmean(v) if v else 0 for v in values)
+            texts.append(f"{(new / old - 1) * 100:+.1f}%" if all(values) and old else "")
+            row = compare(key, *values) if (label, key, digits) in JUDGED and all(values) else None
+            if row:
+                judged[label] = row
+                texts[-1] = f"{row['change']:+.1f}{row['unit']}"
+                texts += ["**changed**" if row["changed"] else "no change found"]
+                texts += [f"{row[k]:.1f}{row['unit']}" for k in ("noise", "catches")]
+            else:
+                texts += [""] * 3
+        elif (label, key, digits) in JUDGED and len(values[0]) > 1 and statistics.fmean(values[0]):
+            texts.append(f"{statistics.stdev(values[0]) / abs(statistics.fmean(values[0])) * 100:.1f}%")
+        else:
+            texts.append("")
+        lines.append(f"| {label} | " + " | ".join(texts) + " |")
+    return lines, judged
 
 
-def quiet_run(job, spec, host, name):
-    """A timed run that other programs left alone, or None."""
-    allowed = len(spec["cpus"]) * spec["other_cpu_percent"] / 100
-    for attempt in range(3):
-        result = run_once(job, spec, host, f"{name}-try{attempt + 1}", timed=True)
-        result["at"] = time.time()
-        with (job.dir / "runs.jsonl").open("a") as file:
-            file.write(json.dumps(dict(name=name, attempt=attempt + 1, host=host, **result)) + "\n")
-        if result["other_cores"] <= allowed:
-            if plain(spec) and not spec["cold"]:
-                path = STATE / "timings" / f"{run_key(spec, host, 'time')}.json"
-                path.parent.mkdir(exist_ok=True)
-                write(path, [*stored_timings(job, spec, host), result])
-            return result
-    return None
+def busiest(runs, key):
+    """Other programs by their mean use over all runs."""
+    total = {}
+    for name, share in (o for r in runs for o in r[key]):
+        total[name] = total.get(name, 0) + share / len(runs)
+    return largest(total)
 
 
-def stored_timings(job, spec, host):
-    path = STATE / "timings" / f"{run_key(spec, host, 'time')}.json"
-    rows = json.loads(path.read_text()) if path.exists() else []
-    return [r for r in rows if time.time() - r["at"] < job.config["baseline_s"]]
+def disturbed(spec, run):
+    """Whether other programs used more than their share of the title's CPUs or of the GPU."""
+    return (
+        run["other_cores"] > len(spec["cpus"]) * spec["other_cpu_percent"] / 100
+        or run["other_gpu"] > spec["other_gpu_percent"]
+    )
 
 
-def still_valid(stored, fresh):
-    """Whether one new run agrees with the stored ones to within 2% of their range."""
-    for _, key, _ in METRICS:
-        if key == "other_cores":
-            continue
-        slack = dict(cores=0.1, gpu_busy=1).get(key, 0)  # Counted in clock ticks and whole percents.
-        values = [r[key] for r in stored if r[key] is not None]
-        if values and (
-            fresh[key] is None or not min(values) * 0.98 - slack <= fresh[key] <= max(values) * 1.02 + slack
-        ):
-            return False
-    return True
+def report(spec, pairs):
+    """The result of a timed job from the pairs measured so far. Return its exit status and text."""
+    whole = [p for p in pairs if len(p) == len(sides(spec))]
+    quiet = [p for p in whole if not any(disturbed(spec, run) for run in p.values())]
+    # Chosen by what other programs did, never by the timings.
+    chosen = quiet if len(quiet) >= spec["pairs"] else whole or pairs
+    results = {side: runs for side in sides(spec) if (runs := [p[side] for p in chosen if side in p])}
+    if not results:
+        return INCONCLUSIVE, ["INCONCLUSIVE: no run finished"]
+    table, judged = time_table(results)
+    runs = [run for p in chosen for run in p.values()]
+    notes = []
+    if len(chosen) < len(whole):
+        notes.append(f"left out {len(whole) - len(chosen)} of {len(whole)} pairs, which other programs disturbed")
+    elif loud := len(whole) - len(quiet):
+        notes.append(f"other programs disturbed {loud} of {len(whole)} pairs, which still count")
+    for number, pair in enumerate(pairs, 1):
+        if pair not in whole and pair not in chosen:
+            for side, run in pair.items():
+                costs = (f"{label} {cell([run], key, digits)[0]}" for label, key, digits in COSTS)
+                notes.append(
+                    f"not in the table, because the other side is missing: {side}-{number}, " + ", ".join(costs)
+                )
+    for side, one in results.items():
+        notes.append(
+            f"{side} busiest threads, in cores: " + ", ".join(f"{n} {t:.2f}" for n, t in one[-1]["threads"][:3])
+        )
+    for key, what, scale, digits in (("others", "cores", 1, 2), ("gpu_others", "% of the GPU", 100, 0)):
+        if used := busiest(runs, key):
+            notes.append(f"also running, in {what}: " + ", ".join(f"{n} {v * scale:.{digits}f}" for n, v in used))
+    if not spec["base"]:
+        return 0, [*table, *notes]
+    if len(results) < 2 or len(chosen) < 3:
+        text = f"INCONCLUSIVE: too few pairs ({len(whole)}) to tell how much the runs of one build differ. It takes 3 or more"
+        return INCONCLUSIVE, [text, *table, *notes]
+    lines = []
+    if changed := [f"{label} {row['change']:+.1f}{row['unit']}" for label, row in judged.items() if row["changed"]]:
+        lines.append("CHANGED: " + ", ".join(changed))
+    costs = {label: judged[label] for label, *_ in COSTS if label in judged}
+    vague = {n: c for n, c in costs.items() if not c["changed"] and c["catches"] > spec["detect"]}
+    if same := [f"{n} {c['catches']:.1f}%" for n, c in costs.items() if not c["changed"] and n not in vague]:
+        lines.append("NO CHANGE FOUND, and one of this size would show in about 4 of 5 jobs: " + ", ".join(same))
+    if vague:
+        worst = max(c["catches"] for c in vague.values())
+        cores, gpu = (statistics.fmean(r[key] for r in runs) for key in ("other_cores", "other_gpu"))
+        lines.append(
+            "INCONCLUSIVE: "
+            + ", ".join(
+                f"{n} differs by {c['noise']:.1f}% between runs of one build, so only {c['catches']:.1f}% would show"
+                for n, c in vague.items()
+            )
+            + f". The goal is {spec['detect']:g}%. Other programs used {cores:.1f} cores and {gpu:.0f}% of the GPU. "
+            f"At this noise it takes about {math.ceil(len(chosen) * (worst / spec['detect']) ** 2)} pairs"
+        )
+    if missing := [label for label, key, _ in COSTS if label not in judged]:
+        lines.append(f"not measured here: {', '.join(missing)}")
+    return INCONCLUSIVE if vague or not costs else 0, [*lines, "", *table, "", *notes]
+
+
+def settle(job, spec, patience):
+    """Wait until other programs leave the CPUs and the GPU alone, at most this long. Return the time it took."""
+    started = time.monotonic()
+    while (waited := time.monotonic() - started) < patience:
+        busy, gpu, at = busy_ticks(spec["cpus"]), gpu_clients(), time.monotonic()
+        while time.monotonic() - at < min(2, patience):
+            job.check()
+            time.sleep(0.1)
+        seconds = time.monotonic() - at
+        now = dict(
+            other_cores=(busy_ticks(spec["cpus"]) - busy) / TICK / seconds,
+            other_gpu=100 * sum(gpu_share(gpu, gpu_clients(), seconds).values()),
+        )
+        if not disturbed(spec, now):
+            break
+        job.update(
+            reason=f"running: waits up to {patience - waited:.0f} s for other programs, which use "
+            f"{now['other_cores']:.1f} cores and {now['other_gpu']:.0f}% of the GPU"
+        )
+    return time.monotonic() - started
 
 
 def time_job(job, spec):
-    results = dict(baseline=[], candidate=[])
-    sides = dict(candidate=spec["host"]) | (dict(baseline=spec["base"]) if spec["base"] else {})
-    lines, reused = [], []
-    if spec["base"] and plain(spec) and not spec["cold"] and not spec["fresh"]:
-        reused = stored_timings(job, spec, spec["base"])[-5:]
-        reused = reused if len(reused) >= 3 else []
-    for pair in range(1, spec["pairs"] + 1):
-        for side in sorted(sides, reverse=pair % 2 == 0):  # Swap the order in every pair.
-            if side == "baseline" and pair > 1 and reused:
-                continue
-            result = quiet_run(job, spec, sides[side], f"{side}-{pair}")
-            if result is None:
-                lines += [
-                    "INCONCLUSIVE: other programs used the CPU during three attempts at one run",
-                    f"every run: {job.dir / 'runs.jsonl'}",
-                ]
-                return INCONCLUSIVE, lines
-            results[side].append(result)
-            if side == "baseline" and pair == 1 and reused:
-                if still_valid(reused, result):
-                    results[side] = [*reused, result]
-                    lines.append(f"baseline: {len(reused)} runs from earlier jobs, confirmed by one new run")
-                else:
-                    reused = []
-                    lines.append("baseline: earlier runs did not match a new one, so it was measured again")
-        if pair < spec["pairs"]:
-            job.offer_turn()
-    return 0, [*time_table(results), *lines, f"every run: {job.dir / 'runs.jsonl'}"]
+    """Measure the sides in turns. Pairs that others disturbed are made up for if most pairs were left alone."""
+    pairs, quiet, patience = [], 0, job.config["quiet_wait_s"]
+
+    def result():
+        code, lines = report(spec, pairs)
+        return code, [*lines, f"every run: {job.dir / 'runs.jsonl'}"]
+
+    try:
+        while (
+            len(pairs) < spec["pairs"]
+            or quiet < spec["pairs"]
+            and quiet > len(pairs) / 2
+            and len(pairs) < 2 * spec["pairs"]
+        ):
+            if pairs:
+                job.offer_turn()
+            pairs.append({})
+            number = len(pairs)
+            for side in sorted(sides(spec), reverse=number % 2 == 0):  # Swap the order in every pair.
+                patience -= settle(job, spec, patience)
+                run = pairs[-1][side] = run_once(job, sides(spec)[side], f"{side}-{number}", timed=True)
+                with (job.dir / "runs.jsonl").open("a") as file:
+                    file.write(json.dumps(dict(side=side, pair=number, at=time.time(), **run)) + "\n")
+            quiet += not any(disturbed(spec, run) for run in pairs[-1].values())
+    except BaseException:  # The caller records why.
+        if any(pairs):
+            lines = ["STOPPED before the end. What was measured until then:", *result()[1]]
+            (job.dir / "result.txt").write_text("\n".join(lines) + "\n")
+        raise
+    return result()
 
 
 def supervise_submitted(job_id, alive):
@@ -1022,8 +1278,20 @@ def supervise_submitted(job_id, alive):
         lines += [
             f"machine: {about['name']}, {about['cpu']}, {', '.join(about['gpu']) or 'unknown GPU'}, Linux {about['kernel']}"
         ]
-        if spec["env"]:
-            lines.append("settings: " + " ".join(f"{k}={v}" for k, v in sorted(spec["env"].items())))
+        settings = {
+            side: " ".join(f"{k}={v}" for k, v in sorted(one["env"].items())) or "none"
+            for side, one in sides(spec).items()
+        }
+        if spec["kind"] == "time":
+            modes = [
+                (spec["title"].get("env", {}) | one["env"]).get("RECOMP_LATTE_RENDERER_MODE", RENDERER_MODE)
+                for one in sides(spec).values()
+            ]
+            lines.append("renderer mode: " + ", ".join(dict.fromkeys(modes)))
+        if len(set(settings.values())) > 1:
+            lines.append("settings: " + ", ".join(f"{side} {text}" for side, text in settings.items()))
+        elif spec["env"]:
+            lines.append(f"settings: {settings['candidate']}")
         (job.dir / "result.txt").write_text("\n".join(lines) + "\n")
         job.check(now=True)
         job.end("done", code, {0: "finished", FAILED: "images differ", INCONCLUSIVE: "inconclusive"}[code])
@@ -1102,7 +1370,7 @@ def prune():
         if path.exists():
             spec = json.loads(path.read_text())
             used |= {spec["host"], spec["base"], spec["nand"]}
-            used |= {run_key(spec, host, kind) for host in (spec["host"], spec["base"]) for kind in ("shots", "time")}
+            used |= {run_key(side, kind) for side in sides(spec).values() for kind in ("shots", "time")}
     for kind in ("jobs", "hosts", "captures", "seeds", "timings", "nand", "results"):
         for path in (STATE / kind).glob("*"):
             # Not the modification time, which a copy takes from its source.
@@ -1119,6 +1387,10 @@ def titles():
     return {name: TITLES.get(name, {}) | own.get(name, {}) for name in TITLES | own}
 
 
+def settings(items):
+    return dict(item.split("=", 1) for item in items)
+
+
 def make_spec(args):
     known = titles()
     if args.title not in known:
@@ -1129,19 +1401,24 @@ def make_spec(args):
     elif args.frames:
         title["shots"] = sorted(set(map(int, args.frames.split(","))))
     title.setdefault("shots", [title["frames"][1]])
+    # A setting for one side asks for a comparison, if need be of a build with itself.
+    base = args.base or (args.host if args.host_env or args.base_env else None)
     if args.kind == "time" and (len(title["frames"]) != 2 or title["frames"][0] >= title["frames"][1]):
         raise SystemExit("bench: --frames needs FIRST-LAST for a timed job")
-    if args.kind == "shots" and args.base:
+    if args.kind == "shots" and base:
         try:
             import PIL  # noqa: F401
         except ImportError:
             raise SystemExit("bench: comparing images needs Pillow. Run this in scripts/shell.sh") from None
     pairs = args.pairs if args.kind == "time" else 1
-    if pairs < 1 or pairs > 5 and not args.reason:
-        raise SystemExit("bench: more than 5 pairs need --reason. A spread this large rarely narrows with more runs")
+    if pairs < 1 or pairs > 10 and not args.reason:
+        raise SystemExit("bench: more than 10 pairs need --reason, because they keep the machine from others for long")
+    if args.detect < 1:
+        raise SystemExit(
+            f"bench: --detect needs 1 or more, because differences under {SMALLEST}% never count as a change"
+        )
     if args.fresh and not args.reason:
         raise SystemExit("bench: --fresh needs --reason, because a stored result already answers the same question")
-    env = dict(item.split("=", 1) for item in args.env)
     recomp = args.recomp or next(
         (
             p
@@ -1156,9 +1433,11 @@ def make_spec(args):
         kind=args.kind,
         title=title,
         host=store_host(args.host),
-        base=store_host(args.base) if args.base else None,
-        env=env,
+        base=store_host(base) if base else None,
+        env=settings(args.env + args.host_env),
+        base_env=settings(args.env + args.base_env),
         pairs=pairs,
+        detect=args.detect,
         cold=args.cold,
         wrap=args.wrap,
         at=[int(args.at[0]), args.at[1]] if args.at else None,
@@ -1171,10 +1450,20 @@ def make_spec(args):
         reason=args.reason,
         cpus=sorted(os.sched_getaffinity(0)),
         other_cpu_percent=config()["other_cpu_percent"],
+        other_gpu_percent=config()["other_gpu_percent"],
         # These choose the libraries and the driver, so they count as input.
         shell={k: os.environ[k] for k in ("LD_LIBRARY_PATH", "XDG_DATA_DIRS", "VK_DRIVER_FILES") if k in os.environ},
     )
-    spec["key"] = digest([run_key(spec, spec["host"], args.kind), spec["base"], pairs, args.wrap, args.at])
+    spec["key"] = digest(
+        [
+            [run_key(side, args.kind) for side in sides(spec).values()],
+            pairs,
+            args.detect,
+            spec["other_gpu_percent"],
+            args.wrap,
+            args.at,
+        ]
+    )
     return spec
 
 
@@ -1308,15 +1597,29 @@ def main():
         p.add_argument("--base", type=Path, help="the build to compare it with")
         p.add_argument("--recomp", type=Path, help="folder with bundles, iosu and root")
         p.add_argument("--frames", help="FIRST-LAST to time, or a list such as 250,400 to capture")
-        p.add_argument("--env", action="append", default=[], metavar="NAME=VALUE")
+        for option, text in (
+            ("--env", "a setting for both sides"),
+            ("--host-env", "a setting for --host only"),
+            ("--base-env", "a setting for --base only. Without --base, the same build is compared with itself"),
+        ):
+            p.add_argument(option, action="append", default=[], metavar="NAME=VALUE", help=text)
         p.add_argument("--cold", action="store_true", help="start without shader caches")
         p.add_argument("--wrap", help="command to run the host under, such as 'perf record -o perf.data'")
         p.add_argument("--at", nargs=2, metavar=("FRAME", "COMMAND"), help="run a tool at a frame. {pid} is the host")
         p.add_argument("--fresh", action="store_true", help="do not use stored results")
-        p.add_argument("--reason", help="why --fresh or more than 5 pairs are needed")
+        p.add_argument("--reason", help="why --fresh or more than 10 pairs are needed")
         p.add_argument("--limit", type=float, default=60, help="minutes the job may run")
         p.add_argument("--wait", action="store_true", help="wait for the result")
-        p.add_argument("--pairs", type=int, default=3, help=argparse.SUPPRESS if kind == "shots" else "runs per build")
+        p.add_argument("--pairs", type=int, default=5, help=argparse.SUPPRESS if kind == "shots" else "runs per build")
+        p.add_argument(
+            "--detect",
+            type=float,
+            default=5,
+            metavar="PERCENT",
+            help=argparse.SUPPRESS
+            if kind == "shots"
+            else "the change in CPU or GPU cost that the job must be able to show",
+        )
     p = commands.add_parser("wait", help="follow jobs until they end")
     p.add_argument("jobs", nargs="+")
     p.add_argument("--timeout", type=float, help=f"seconds. Exits with {GOING} if a job is still going")

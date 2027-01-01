@@ -90,8 +90,8 @@ function choose(button,id){
   button.onclick=()=>{open=id==open?'':id;draw()}}
 const ran=j=>j.ran??now-j.started+j.used;
 function pair(j){
-  const m=/^running: (\w+)-(\d+)-try(\d+)$/.exec(j.reason);
-  return m&&j.kind=='time'?{text:`${j.compare?'pair':'run'} ${m[2]} of ${j.pairs}`,side:m[1],attempt:+m[3]}:null}
+  const m=/^running: (\w+)-(\d+)(?:-try(\d+))?$/.exec(j.reason);
+  return m&&j.kind=='time'?{text:`${j.compare?'pair':'run'} ${m[2]} of ${Math.max(m[2],j.pairs)}`,side:m[1],attempt:+m[3]}:null}
 function note(j){
   if(j.dead)return['its process is gone','soon'];
   if(j.status=='running')return[pair(j)?`${pair(j).text}, ${span(ran(j))}`:span(ran(j))];

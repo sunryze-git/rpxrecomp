@@ -32,7 +32,8 @@ has them, or else from `build/recomp`. Name another with `--recomp`. Comparing i
 | `nand` | Copy the NAND again. Later jobs use the new copy |
 
 `wait` exits with 0 if the job finished and the images are within their limits, 1 if they differ or the job failed, and 3
-if other programs disturbed every attempt at a timed run.
+if a timed comparison could not show a change of the wanted size in one of the costs. It prints the results in every case,
+also those measured before a job failed.
 
 ## Watch the queue
 
@@ -51,6 +52,9 @@ reachable from this machine, reads the state folder without taking the queue loc
 - `--env NAME=VALUE` changes a setting. The bench ignores settings from your shell, except the library and
   driver paths (`LD_LIBRARY_PATH`, `XDG_DATA_DIRS`, `VK_DRIVER_FILES`) and the CPUs it may use. Those are part
   of what makes two jobs identical.
+- `--host-env NAME=VALUE` and `--base-env NAME=VALUE` change a setting of one side. Without `--base`, they compare a
+  build with itself.
+- Timed runs use the Performance renderer mode. `--env RECOMP_LATTE_RENDERER_MODE=accurate` picks the other.
 - `--cold` starts without shader caches. Otherwise the first run of a build fills them for the later ones.
 - `--wrap 'perf record -g -o perf.data'` runs the host under a tool.
 - `--at 2000 'gdb -batch -p {pid} -ex "thread apply all bt"'` runs a tool once a frame is reached.
@@ -86,12 +90,38 @@ job fails if an `--at` command does.
 - "Within limits" is not "identical". The Menu's TV picture animates differently at each launch: two launches
   of one build differed in half of its pixels. Only its GamePad picture shows small changes. Read the numbers,
   and look at both images.
-- Timed comparisons alternate the builds, 3 runs each. Baseline runs from the last 24 hours are used again
-  if the machine, driver and settings match and one new run confirms them.
-- "Changed" means a difference between the means of at least 0.5% that equal builds rarely show. It can
-  still be wrong, most likely when single runs stand out, and a table has seven rows. Check a small change with
-  a second comparison. "No clear change" does not prove that two builds are equal: look at the ranges.
-- A timed run is repeated if other programs used more than 10% of the CPU. The table names those programs.
+- Read a timed comparison as described [below](#read-a-timed-comparison). It never uses runs of an earlier job,
+  because the same build can measure differently an hour later.
+
+## Read a timed comparison
+
+Each side runs 5 times, or as often as `--pairs` says. The order swaps in every pair, so that a slow change of the machine
+hits both sides. The first lines give the verdict:
+
+| Line | Meaning |
+|---|---|
+| `CHANGED` | The means differ by more than runs of one build do, and by at least 0.5% |
+| `NO CHANGE FOUND` | Nothing of the size behind each cost showed. A smaller change can still be there |
+| `INCONCLUSIVE` | The runs of one build differ so much that a change under 5% can hide. It names the cost, the noise, what other programs used and about how many pairs it takes |
+
+Set another goal than 5% with `--detect PERCENT`, from 1 up. More than 10 pairs need `--reason`.
+
+- **Costs:** the CPU time of the thread that renders, the CPU time and instructions of all threads, and the GPU time,
+  each per frame. The goal applies to these four. Missed frames, FPS and p99 are judged too, but do not make a job inconclusive.
+- **Missed frames:** frames that took over 1.5 times the median frame of their run, as a number per run.
+- **`noise`:** how much single runs of one build differ (the standard deviation), in percent of the baseline.
+- **`would catch`:** a change of this size shows in about 4 of 5 jobs. It is a guess from a few runs.
+- **False alarms:** each cost calls equal builds different in about 1 of 200 jobs, if the noise is bell-shaped. Missed frames,
+  FPS and p99 often jump instead, so they only count as changed if no run of one side overlaps the other. Together that
+  makes about 1 of 30 tables at 5 pairs, and more at 3. Check a small or odd change with a second job.
+- **Instructions** vary least, and other programs hardly affect them. They do not show slower memory or a lower clock.
+  They only count work outside the kernel, and are missing where the kernel or CPU does not count them.
+- **GPU time depends on the GPU's clock**, which falls when there is less to do. Compare `GPU clock MHz` on both sides before
+  you trust a small change.
+
+Before a run, the bench waits until other programs use at most 10% of the title's CPUs and 10% of the GPU, for up to
+5 minutes per job. A pair that they disturb is measured again, if most pairs were left alone. Otherwise all pairs count, and
+the noise shows what that did. The bench can only see the GPU use of your own programs, and not on every driver.
 
 ## Agents
 
@@ -123,7 +153,7 @@ Menu is built in. Describe other titles in `titles.json` there:
 default), and `tolerance` takes the limits of `tests/shot_diff.py` per screen (`tv`, `drc`).
 
 `config.json` can set `shared` (4), `debug_slots` (1), `long_debug_s` (600), `turn_s` (600),
-`unattended_s` (3600), `other_cpu_percent` (10) and `recomp`, a
+`unattended_s` (3600), `other_cpu_percent` (10), `other_gpu_percent` (10), `quiet_wait_s` (300) and `recomp`, a
 default folder with bundles. `old_lock` names two files, a gate and a lane, that older scripts lock with
 `flock`. The bench then takes them too.
 

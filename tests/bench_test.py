@@ -2,12 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import itertools
 import json
 import os
 from pathlib import Path
 import random
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,8 @@ with open(env["FAKE_LOG"], "a") as log:
     for frame in range(int(env["RECOMP_GX2_SHOT"].split(",")[-1]) + 1):
         print(f"Latte frame {frame} draws=9 interval={COST} cpu={COST} gpu=1.5 gpu_batches=1 shader_wait=0", file=sys.stderr, flush=True)
         time.sleep(.01)
+    if os.getcwd().endswith(env.get("FAKE_CRASH", "never")):
+        sys.exit("radv/amdgpu: The CS has been cancelled because the context is lost.\\nhost call stack:\\n 0x1\\n 0x2\\n 0x3\\n 0x4")
     if "FAKE_WRITE" in env: (Path(env["FAKE_WRITE"]) / "written").touch()
     # A run that warms the caches starts no tool.
     while "FAKE_TOOL" in env and "warmup" not in os.getcwd() and not Path("tool-ran").exists(): time.sleep(.01)
@@ -78,7 +82,9 @@ class BenchTest(unittest.TestCase):
 
     def settings(self, **changes):
         # In one step, because a supervisor that is still starting reads it.
-        bench.write(self.state / "config.json", dict(other_cpu_percent=1000) | changes)
+        bench.write(
+            self.state / "config.json", dict(other_cpu_percent=1000, other_gpu_percent=1000, quiet_wait_s=0) | changes
+        )
 
     def driver(self, version):
         path = self.dir / "bin/vulkaninfo"
@@ -600,57 +606,300 @@ class BenchTest(unittest.TestCase):
 
     def test_timing(self):
         old, new = self.host("old"), self.host("new", cost=8.0)
-        done = self.submit("time", new, "--base", old, "--wait")
-        self.assertEqual(done.returncode, 0, done.stdout)
-        self.assertRegex(done.stdout, r"render CPU ms \| 5\.000 .*\| 8\.000 .*\| \+60\.0%, \*\*changed\*\*")
-        self.assertRegex(done.stdout, r"GPU ms .*\+0\.0%, no clear change")
+        done = self.submit("time", new, "--base", old, "--wait", "--pairs", "3")
+        self.assertRegex(done.stdout, r"CHANGED: .*render CPU, ms per frame \+60\.0%")
+        self.assertRegex(
+            done.stdout, r"render CPU, ms per frame \| 5\.000 .*\| 8\.000 .*\| \+60\.0% \| \*\*changed\*\* \| 0\.0%"
+        )
+        self.assertRegex(done.stdout, r"GPU, ms per frame .*\+0\.0% \| no change found \| 0\.0% \| 0\.5%")
+        self.assertIn("renderer mode: performance", done.stdout)
         self.assertEqual(self.starts(), 8)  # One warmup and three runs of each build.
-        for path in (
-            self.state / "timings"
-        ).iterdir():  # The real load of the GPU and CPU, which other programs change.
-            path.write_text(json.dumps([row | dict(gpu_busy=None, cores=None) for row in json.loads(path.read_text())]))
-        done = self.submit("time", self.host("third", cost=5.0), "--base", old, "--wait")
-        self.assertIn("confirmed by one new run", done.stdout)
-        self.assertEqual(self.starts(), 8 + 5)
-        self.assertNotEqual(self.submit("time", new, "--pairs", "6").returncode, 0)
+        order = [line.split()[1] for line in self.log.read_text().splitlines() if line.startswith("start")]
+        runs = [name for i, name in enumerate(order) if name not in order[:i] or i > order.index("new") + 1]
+        self.assertEqual(runs[-4:], ["new", "old", "old", "new"])
+        # Runs of an earlier job are no baseline, because the machine differs between jobs.
+        self.submit("time", self.host("third"), "--base", old, "--wait", "--pairs", "3")
+        self.assertEqual(self.starts(), 8 + 7)
+        self.assertNotEqual(self.submit("time", new, "--pairs", "11").returncode, 0)
+
+    def test_one_build_with_two_settings(self):
+        host = self.host("both")
+        done = self.submit("time", host, "--host-env", "FAKE_SLEEP=.01", "--env", "N=1", "--wait", "--pairs", "3")
+        self.assertIn("settings: baseline N=1, candidate FAKE_SLEEP=.01 N=1", done.stdout)
+        self.assertRegex(done.stdout, r"render CPU, ms per frame \| 5\.000 .*\| 5\.000 .*\| no change found")
+
+    def test_end_of_the_title_is_not_timed(self):
+        job = self.job("time", self.host("ends"), "--pairs", "1", "--wait").split()[0]
+        folder = self.state / "jobs" / job
+        frames = re.findall(r"Latte frame (\d+)", (folder / "out/candidate-1/log.txt").read_text())
+        self.assertEqual(int(frames[-1]), 22 + bench.RUN_ON)
+        self.assertTrue(json.loads((folder / "runs.jsonl").read_text())["threads"])
+
+    def test_lone_run_of_a_broken_pair_is_shown(self):
+        pair = {side: self.run_of() for side in ("baseline", "candidate")}
+        lines = "\n".join(bench.report(self.SPEC, [pair, pair, dict(baseline=self.run_of(render=7.125))])[1])
+        self.assertRegex(lines, r"other side is missing: baseline-3, render CPU, ms per frame 7\.125")
+
+    def test_any_failure_keeps_what_was_measured(self):
+        job = unittest.mock.Mock(config=dict(quiet_wait_s=0), dir=self.dir)
+        with (
+            unittest.mock.patch.object(bench, "run_once", side_effect=[self.run_of(), OSError("full")]),
+            self.assertRaises(OSError),
+        ):
+            bench.time_job(job, self.SPEC)
+        self.assertIn("| render CPU, ms per frame | 100.000", (self.dir / "result.txt").read_text())
+
+    def test_gpu_time_of_late_batches(self):
+        usage = dict(at=0, own=0, busy=0, delay={}, threads={}, others={}, gpu_others={}, counters={})
+        late = [dict(interval=5, gpu=2, gpu_batches=2), dict(interval=5, gpu=0, gpu_batches=0)] * 5
+        self.assertEqual(bench.summarize(late, usage, usage | dict(at=1), [], [])["gpu"], 1)
+        none = [dict(interval=5, gpu=0, gpu_batches=0)] * 5
+        self.assertIsNone(bench.summarize(none, usage, usage | dict(at=1), [], [])["gpu"])
+
+    def test_works_without_counters(self):
+        with unittest.mock.patch.object(bench.Counters, "PERF_EVENT_OPEN", None):
+            counters = bench.Counters()
+            self.addCleanup(counters.close)
+            counters.here.settimeout(5)
+            counters.attach()
+            self.assertEqual([counters.read(), counters.read()], [{}, {}])
+
+    def test_crash_keeps_what_was_measured(self):
+        host = self.host("crash")
+        done = self.submit("time", host, "--base", host, "--env", "FAKE_CRASH=baseline-2", "--wait", "--pairs", "3")
+        self.assertEqual(done.returncode, 1)
+        self.assertRegex(done.stdout, r"the GPU was reset during the run, .*status 1: .*context is lost")
+        self.assertRegex(done.stdout, r"STOPPED before the end(.|\n)*render CPU, ms per frame \| 5\.000 \| 5\.000")
+
+    @staticmethod
+    def run_of(noise=lambda: 1, factor=1, **changes):
+        keys = [key for _, key, _ in (*bench.JUDGED, *bench.CONTEXT)]
+        costs = {key: 100 * noise() * factor for key in keys}
+        return costs | dict(other_cores=0.1, other_gpu=0, threads=[], others=[], gpu_others=[]) | changes
+
+    SPEC = dict(host="h", base="b", env={}, pairs=5, detect=5, cpus=[0, 1], other_cpu_percent=10, other_gpu_percent=10)
 
     def test_equal_builds_rarely_differ(self):
         draw = random.Random(1)
+        for count in (3, 5, 10):
+            for spread in (0.3, 3):
+                rows = [
+                    bench.compare("render", *([draw.gauss(100, spread) for _ in range(count)] for _ in range(2)))
+                    for _ in range(4000)
+                ]
+                self.assertLess(sum(row["changed"] for row in rows) / 4000, 0.009, (count, spread))
+        self.assertFalse(bench.compare("render", [100] * 5, [100.4] * 5)["changed"])
+        self.assertTrue(bench.compare("render", [100] * 5, [100.6] * 5)["changed"])
+        self.assertFalse(bench.compare("missed", [0] * 5, [0, 1, 1, 1, 1])["changed"])
+        self.assertTrue(bench.compare("missed", [0] * 5, [5, 4, 5, 5, 5])["changed"])
+        # What just reaches the smallest change counts, as the table promises.
+        row = bench.compare("render", [100] * 5, [100.5] * 5)
+        self.assertEqual((row["changed"], row["catches"]), (True, 0.5))
 
-        def changed(new, *counts, old=1):
-            pairs = (
-                [[draw.gauss(100, old) for _ in range(counts[0])], [draw.gauss(new, 1) for _ in range(counts[1])]]
-                for _ in range(4000)
-            )
-            return sum(bench.verdict(*pair) == "**changed**" for pair in pairs) / 4000
+    def test_stutter_is_no_change(self):
+        """Equal builds that miss either no or three frames, in all combinations."""
+        sides = list(itertools.product((0, 3), repeat=5))
+        rows = [bench.compare(key, list(a), list(b)) for a in sides for b in sides for key in ("missed",)]
+        self.assertLess(sum(row["changed"] for row in rows) / len(rows), 0.005)
 
-        for counts in ((3, 3), (6, 3), (6, 5)):
-            for spread in (0, 0.3, 1):
-                self.assertLess(changed(100, *counts, old=spread), 0.015, (counts, spread))
-        self.assertGreater(changed(112, 3, 3), 0.8)
-        run = dict(fps=60, p50=16.7, p99=17, render=4, gpu=1, cores=0.5, gpu_busy=12)
-        self.assertTrue(bench.still_valid([run] * 3, run | dict(cores=0.55)))
-        for change in (dict(fps=30), dict(p99=80), dict(gpu_busy=50), dict(render=5)):
-            self.assertFalse(bench.still_valid([run] * 3, run | change), change)
-        self.assertEqual(bench.verdict([4.099, 4.096, 4.123], [4.115, 4.103, 4.133]), "no clear change")
+    def test_made_up_pairs_keep_the_promise(self):
+        """Runs with load on top in a quarter of them, through the whole policy of a job."""
+        draw = random.Random(4)
+        job = unittest.mock.Mock(config=dict(quiet_wait_s=0), dir=self.dir)
+
+        def jobs(slower, count):
+            found, limits = 0, []
+            for _ in range(count):
+
+                def run_once(job, spec, name, timed):
+                    loud = draw.random() < 0.12
+                    cost = draw.gauss(100, 1) * (1.15 if loud else 1) * (slower if name[0] == "c" else 1)
+                    return self.run_of(render=cost, other_cores=1 if loud else 0.1)
+
+                judged = {}
+                table = bench.time_table
+
+                def keep(results):
+                    lines, rows = table(results)
+                    judged.update(rows)
+                    return lines, rows
+
+                with (
+                    unittest.mock.patch.object(bench, "run_once", run_once),
+                    unittest.mock.patch.object(bench, "time_table", keep),
+                ):
+                    bench.time_job(job, self.SPEC)
+                row = judged["render CPU, ms per frame"]
+                found += row["changed"]
+                limits.append(row["catches"])
+            return found / count, statistics.median(limits)
+
+        alarms, limit = jobs(1, 800)
+        self.assertLess(alarms, 0.015)
+        self.assertLess(limit, 5)
+        self.assertGreater(jobs(1 + limit / 100, 400)[0], 0.75)
+
+    def test_claimed_limit_is_true(self):
+        draw = random.Random(2)
+        for count, least in ((3, 0.68), (5, 0.78), (10, 0.82)):
+            sets = [[[draw.gauss(100, 1) for _ in range(count)] for _ in range(2)] for _ in range(3000)]
+            catches = statistics.median(bench.compare("render", *pair)["catches"] for pair in sets)
+            found = sum(bench.compare("render", old, [x + catches for x in new])["changed"] for old, new in sets)
+            self.assertGreater(found / 3000, least, count)
+            self.assertLess(found / 3000, 0.95, count)
+
+    def test_student(self):
+        for inside, freedom, t in ((0.995, 4, 5.598), (0.995, 8, 3.833), (0.995, 18, 3.197), (0.8, 8, 1.397)):
+            self.assertAlmostEqual(bench.student(inside, freedom), t, 3)
+
+    def test_noise_is_reported_with_the_numbers(self):
+        draw = random.Random(3)
+        pairs = [
+            {
+                side: self.run_of(lambda: draw.gauss(1, 0.2), others=[("clang", 2.5)])
+                for side in ("baseline", "candidate")
+            }
+            for _ in range(5)
+        ]
+        code, lines = bench.report(self.SPEC, pairs)
+        text = "\n".join(lines)
+        self.assertEqual(code, bench.INCONCLUSIVE)
+        self.assertRegex(text, r"INCONCLUSIVE: render CPU, ms per frame differs by \d+\.\d% .*only \d+\.\d% would show")
+        self.assertRegex(text, r"takes about \d+ pairs")
+        self.assertIn("clang 2.50", text)
+        self.assertIn("| render CPU, ms per frame | ", text)
+        pairs = [{side: self.run_of() for side in ("baseline", "candidate")} for _ in range(5)]
+        code, lines = bench.report(self.SPEC, pairs)
+        self.assertEqual(code, 0)
+        self.assertIn("NO CHANGE FOUND", lines[0])
+        code, lines = bench.report(self.SPEC, pairs[:2])
+        self.assertEqual(code, bench.INCONCLUSIVE)
+        self.assertIn("3 or more", lines[0])
+        without = [{side: run | dict(instructions=None) for side, run in pair.items()} for pair in pairs]
+        code, lines = bench.report(self.SPEC, without)
+        self.assertEqual(code, 0)
+        self.assertIn("not measured here: instructions, M per frame", lines)
+
+    def test_disturbed_pairs_are_left_out_when_replaced(self):
+        calm = {side: self.run_of() for side in ("baseline", "candidate")}
+        for loud in (dict(other_cores=0.3), dict(other_gpu=11)):
+            bad = dict(calm, candidate=self.run_of(factor=2, **loud))
+            lines = "\n".join(bench.report(self.SPEC, [calm] * 5 + [bad])[1])
+            self.assertIn("left out 1 of 6 pairs", lines)
+            self.assertNotIn("CHANGED: ", lines)
+            lines = "\n".join(bench.report(self.SPEC, [calm] * 4 + [bad])[1])
+            self.assertIn("disturbed 1 of 5 pairs, which still count", lines)
+            self.assertRegex(lines, r"render CPU, ms per frame \| 100\.000 .*\| 120\.000")
+
+    def measured(self, loud):
+        """How many pairs a job runs when other programs disturb these."""
+        job = unittest.mock.Mock(config=dict(quiet_wait_s=0), dir=self.dir)
+        calm, bad = self.run_of(), self.run_of(other_cores=1)
+        names = []
+
+        def run_once(job, spec, name, timed):
+            names.append(name)
+            return bad if int(name.split("-")[1]) in loud else calm
+
+        with unittest.mock.patch.object(bench, "run_once", run_once):
+            code, _ = bench.time_job(job, self.SPEC)
+        self.assertEqual(code, 0)
+        return len(names) / 2
+
+    def test_disturbed_pairs_are_made_up_for(self):
+        self.assertEqual(self.measured([]), 5)
+        self.assertEqual(self.measured([2]), 6)
+        self.assertEqual(self.measured([2, 6]), 7)
+        # More runs do not help where other programs never rest.
+        self.assertEqual(self.measured(range(99)), 5)
+
+    def test_waits_before_each_run_but_not_forever(self):
+        job = unittest.mock.Mock(config=dict(quiet_wait_s=10), dir=self.dir)
+        with (
+            unittest.mock.patch.object(bench, "run_once", lambda *args, **options: self.run_of()),
+            unittest.mock.patch.object(bench, "settle", side_effect=[4, 4, 2] + [0] * 7) as settle,
+        ):
+            bench.time_job(job, self.SPEC)
+        self.assertEqual([call.args[2] for call in settle.call_args_list], [10, 6, 2] + [0] * 7)
+
+    def test_waits_for_other_programs(self):
+        job = unittest.mock.Mock()
+        spec = self.SPEC | dict(cpus=[0, 1])
+        ticks = iter([0, 400, 400, 400, 400, 400])
+        with (
+            unittest.mock.patch.object(bench, "busy_ticks", lambda cpus: next(ticks)),
+            unittest.mock.patch.object(bench, "gpu_clients", lambda: {}),
+        ):
+            waited = bench.settle(job, spec, 60)
+        self.assertTrue(3.9 < waited < 6, waited)
+        self.assertIn("for other programs", job.update.call_args.kwargs["reason"])
+        with unittest.mock.patch.object(bench, "busy_ticks", lambda cpus: time.monotonic() * 1000):
+            self.assertLess(bench.settle(job, spec, 1), 3)
+        self.assertEqual(round(bench.settle(job, spec, 0)), 0)
+
+    def test_older_jobs_have_one_set_of_settings(self):
+        spec = dict(host="h", base="b", env=dict(A="1"))
+        self.assertEqual(bench.sides(spec)["baseline"]["env"], dict(A="1"))
 
     def test_other_programs(self):
-        usage = lambda at, others: dict(at=at, own=0, busy=0, threads={}, others=others)
+        def usage(at, others, busy, gpu):
+            idle = dict(own=0, delay={}, threads={}, counters={})
+            return idle | dict(at=at, others=others, busy=busy, gpu_others=gpu)
+
         result = bench.summarize(
-            [dict(interval=5)],
-            usage(0, {7: ("kworker/1-gfx", 900)}),
-            usage(1, {7: ("kworker/1-events", 950), 8: ("clang", 25)}),
+            [dict(interval=5)] * 3 + [dict(interval=12)],
+            usage(0, {7: ("kworker/1-gfx", 900)}, 100, {"1": ("game", 2.0)}),
+            usage(1, {7: ("kworker/1-events", 950), 8: ("clang", 25)}, 180, {"1": ("game", 2.3), "2": ("game", 0.1)}),
+            [],
             [],
         )
         self.assertEqual(dict(result["others"]), {"kernel workers": 50 / bench.TICK, "clang": 25 / bench.TICK})
-        self.assertEqual(result["other_cores"], 75 / bench.TICK)
+        self.assertEqual(result["other_cores"], 80 / bench.TICK)
+        self.assertAlmostEqual(result["other_gpu"], 40)
+        self.assertEqual((result["worst"], result["missed"]), (12, 1))
+
+    def test_cpu_time_is_finer_than_a_tick(self):
+        proc = subprocess.Popen(
+            ["sleep", "61"], env=os.environ | {bench.TAG: self.dir.name, bench.OWNER: str(self.state)}
+        )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        with unittest.mock.patch.object(bench, "STATE", self.state):
+            self.until(lambda: self.members(self.dir.name))
+            used = bench.usage(self.dir.name, [0], unittest.mock.Mock(read=dict))["own"]
+        self.assertTrue(0 < used < 1 / bench.TICK, used)
+
+    def test_only_the_titles_cpus_count(self):
+        stat = "cpu  9 9 9 9 9 9 9 9\ncpu0 1 1 1 50 50 1 1 1\ncpu1 2 0 0 9 9 0 0 0\ncpu10 500 0 0 0 0 0 0 0\n"
+        with unittest.mock.patch.object(Path, "read_text", lambda path: stat):
+            self.assertEqual(bench.busy_ticks([0, 1]), 8)
+
+    def test_counts_instructions_of_children(self):
+        code = "import os, sys\nif not os.fork(): sum(range(20000000)); print(flush=True)\nsys.stdin.read()"
+        counters = bench.Counters()
+        self.addCleanup(counters.close)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            preexec_fn=counters.attach,
+            text=True,
+        )
+        self.addCleanup(proc.communicate)
+        proc.stdout.readline()
+        seen = counters.read()
+        if not seen:
+            self.skipTest("the kernel or the CPU does not count instructions here")
+        self.assertGreater(
+            bench.counted({k: (0, 0, 0) for k in seen}, seen, "instructions"), 2e8
+        )  # Python itself takes far fewer.
 
     def test_disturbed(self):
         self.settings(other_cpu_percent=50 / len(os.sched_getaffinity(0)))
         done = self.submit("time", self.host("busy"), "--pairs", "1", "--env", "FAKE_BURN=3", "--cold", "--wait")
-        self.assertEqual(done.returncode, 3, done.stdout)
-        self.assertIn("INCONCLUSIVE", done.stdout)
-        self.assertEqual(self.starts(), 3)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertIn("other programs disturbed 1 of 1 pairs", done.stdout)
+        self.assertIn("| render CPU, ms per frame | 5.000", done.stdout)
 
     def test_tools(self):
         job = self.job(
