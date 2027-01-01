@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 struct Process;
 
@@ -43,5 +44,8 @@ void close_title(uint32_t upid);
 // The GamePad's HOME button, seen by the foreground process's VPADRead: reported to AUXIL's /dev/im
 // as that process's vpadbase reports it. Needs the runtime lock.
 void press_home_button(const Process &process);
+
+// What the IOSU processes that have used a host device are to it. They are not in processes(). Needs the runtime lock.
+std::vector<Process *> device_clients();
 
 } // namespace iosu

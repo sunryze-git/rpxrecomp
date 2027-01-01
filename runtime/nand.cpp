@@ -881,14 +881,37 @@ int NandFile::close() {
     return error;
 }
 
-void FsClientState::close_all() {
-    // The process is gone, so there is no caller to tell of a failure.
+void FileSync::add(const NandFile &file, std::shared_ptr<std::mutex> io) {
+    if (!file.file || !file.writable || file.ephemeral) return;
+    const int copy = dup(fileno(file.file));
+    if (copy >= 0) copies_.push_back({copy, std::move(io)});
+    else if (!error_) error_ = errno;
+}
+
+int FileSync::run() {
+    for (const Copy &copy : copies_) {
+        std::unique_lock<std::mutex> io;
+        if (copy.io) io = std::unique_lock(*copy.io);
+        const int failed = sync_descriptor(copy.descriptor);
+        if (!error_) error_ = failed;
+        ::close(copy.descriptor);
+    }
+    copies_.clear();
+    return std::exchange(error_, 0);
+}
+
+int FsClientState::close_all() {
+    int error = 0;
     for (auto *open : {&files, &fsa_files})
-        for (auto &[handle, file] : *open) (void)file.close();
+        for (auto &[handle, file] : *open) {
+            const int failed = file.close();
+            if (!error) error = failed;
+        }
     for (auto &[handle, directory] : directories) closedir(directory);
     files.clear();
     fsa_files.clear();
     directories.clear();
     directory_paths.clear();
     fsa_clients.clear();
+    return error;
 }

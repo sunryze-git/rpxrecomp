@@ -505,6 +505,9 @@ void stop_thread_if_exiting();
 [[noreturn]] void recover_guest_fault();
 // End the host through its display loop. Called under the runtime lock.
 [[noreturn]] void request_host_exit(int status);
+// Writes what every process has open to storage, as the host program is about to end without closing it, and logs a
+// failure. Needs the runtime lock, which it gives up meanwhile.
+void sync_files_at_exit();
 // Waits under the runtime lock for all host threads to stop. False if another caller reclaimed the slot.
 bool wait_threads_stopped(Process &process);
 // Starts a process's main thread, which runs its program.

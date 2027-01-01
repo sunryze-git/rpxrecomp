@@ -2,12 +2,15 @@
 // temporary directory, with stand-ins for the rest of the runtime.
 #include "check.h"
 #include "fs.h"
+#include "ios.h"
+#include "iosu.h"
 #include "process_stubs.h"
 #include "runtime.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
@@ -46,6 +49,14 @@ std::map<std::string, int> g_flush_errors, g_sync_errors, g_close_errors;
 std::vector<std::string> g_closed;
 int g_dup_error = 0;
 bool g_closed_under_lock = false;
+std::mutex g_log_lock;
+std::vector<std::string> g_log;
+// Empties the log and returns how many of its lines report a file that was not saved.
+size_t unsaved_lines(int error) {
+    std::lock_guard lock(g_log_lock);
+    const std::string line = std::string("FS: a file may not be saved: ") + strerror(error);
+    return (size_t)std::ranges::count(std::exchange(g_log, {}), line);
+}
 
 std::string descriptor_name(int fd) {
     std::error_code error;
@@ -96,7 +107,25 @@ HleFunction::HleFunction(const char *name, ppc_func_t *fn) { g_functions[name] =
 uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
     return uint64_t(addr) + size <= sizeof g_memory ? g_memory + addr : nullptr;
 }
-void log_line(const char *, ...) {}
+// The runtime's log, which several threads can write.
+void log_line(const char *format, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    std::lock_guard lock(g_log_lock);
+    g_log.emplace_back(line);
+}
+std::vector<Process *> g_processes;
+const std::vector<Process *> &processes() { return g_processes; }
+// What an IOSU process has open through /dev/fsa.
+std::vector<Process *> g_device_clients;
+NandFile g_device_file;
+std::vector<Process *> iosu::device_clients() { return g_device_clients; }
+void ios::add_open_files(FileSync &sync) {
+    if (tls_process->iosu) sync.add(g_device_file);
+}
 HleData::HleData(const char *, void (*)(uint32_t)) {}
 uint64_t os_ticks() { return 0; }
 #include "../runtime/hle_coreinit.cpp"
@@ -535,6 +564,89 @@ void test_failed_fsa_close() {
     CHECK(call("FSADelClient", {owner}) == 0);
 }
 
+const std::string kSaves = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/";
+
+// Another process that has files open through FS and FSA.
+struct Saving {
+    Process *process = [] {
+        Process *created = new Process;
+        created->mem = g_memory;
+        return created;
+    }();
+    ProcessScope scope{process};
+    Saving() {
+        uint32_t file = 0;
+        for (const char *name : {"exit-one.dat", "exit-two.dat", "exit-ram.dat"})
+            file = open((kSaves + name).c_str(), "w");
+        fs_client().files.at(file).ephemeral = true;
+        const uint32_t owner = call("FSAAddClient", {});
+        text(kPath, (kSaves + "exit-fsa.dat").c_str());
+        CHECK(call("FSAOpenFile", {owner, kPath, text(kMode, "w"), kHandle}) == 0);
+        g_synced.clear();
+        g_closed.clear();
+    }
+};
+const std::vector<std::string> kSynced = {"exit-fsa.dat", "exit-one.dat", "exit-two.dat"};
+
+// A process ends with files open. Nobody is left to tell of a failure, so the log does.
+void test_failed_process_end() {
+    for (const std::string &name : kSynced)
+        for (auto *errors : {&g_flush_errors, &g_sync_errors, &g_close_errors}) {
+            Process *process;
+            {
+                Saving saving;
+                process = saving.process;
+            }
+            *errors = {{name, ENOSPC}};
+            unsaved_lines(ENOSPC);
+            delete process;
+            CHECK(errors->empty());
+            CHECK(unsaved_lines(ENOSPC) == 1);
+            std::ranges::sort(g_synced);
+            CHECK(g_synced == kSynced);
+            CHECK(g_closed.size() == 4);
+        }
+    Process *process = Saving().process;
+    g_sync_errors = {{"exit-ram.dat", EIO}};
+    unsaved_lines(EIO);
+    delete process;
+    CHECK(unsaved_lines(EIO) == 0);
+    g_sync_errors.clear();
+}
+
+// The host program ends without closing the processes. What they have open is synced, and a failure is logged.
+void test_sync_at_exit() {
+    Saving saving;
+    g_processes = {saving.process};
+    Process client(true);
+    client.mem = g_memory;
+    g_device_clients = {&client};
+    const std::string host = g_nand->resolve({}, kSaves + "exit-device.dat", NandIntent::Write).host;
+    g_device_file = {g_nand->open_file(host, "w"), true, host, false};
+    std::vector<std::string> all = kSynced;
+    all.insert(all.begin(), "exit-device.dat");
+    for (const std::string &name : all) {
+        g_sync_errors = {{name, EIO}, {"exit-ram.dat", EIO}};
+        g_synced.clear();
+        g_synced_under_lock = false;
+        unsaved_lines(EIO);
+        sched_enter();
+        sync_files_at_exit();
+        CHECK(!std::async(std::launch::async, lock_is_free).get());
+        sched_leave();
+        CHECK(unsaved_lines(EIO) == 1);
+        std::ranges::sort(g_synced);
+        CHECK(g_synced == all);
+        CHECK(!g_synced_under_lock);
+    }
+    g_sync_errors.clear();
+    CHECK(g_closed.empty());
+    CHECK(g_device_file.close() == 0);
+    g_processes.clear();
+    g_device_clients.clear();
+    delete saving.process;
+}
+
 // A flush waits for a write that another thread has begun.
 void test_flush_during_write() {
     constexpr uint32_t kSize = 0x30000; // More than a pipe holds.
@@ -682,6 +794,8 @@ int main() {
     test_failed_flush();
     test_failed_close();
     test_failed_fsa_close();
+    test_failed_process_end();
+    test_sync_at_exit();
     test_flush_during_write();
     test_fs_status_imports();
     test_sys_config_bounds();

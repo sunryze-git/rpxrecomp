@@ -14,6 +14,7 @@
 #include <utility>
 
 struct Process;
+class FileSync;
 
 namespace ios {
 
@@ -113,6 +114,8 @@ void answer_open(const Request &request, int32_t fd);
 
 // Closes the calling process's handles as it ends, as the IOSU kernel does. Needs the runtime lock.
 void close_process();
+// Adds the files the calling process has open through /dev/fsa. Needs the runtime lock.
+void add_open_files(FileSync &sync);
 // Ends the volumes the exiting process mounted through /dev/fsa.
 void end_mounts();
 

@@ -25,6 +25,8 @@ const char *hle_name(uint32_t, bool &) { return nullptr; }
 uint64_t title_id() { return current_bundle().title_id; }
 char crash_directory[] = "/tmp/cafe-thread-crash-XXXXXX";
 std::string default_output_dir() { return crash_directory; }
+bool g_synced_at_exit = false;
+void sync_files_at_exit() { g_synced_at_exit = host_workers.empty(); }
 bool gx2::finish_renderer() { return host_workers.empty(); }
 namespace display {
 int run(bool *user_quit) {
@@ -795,7 +797,8 @@ bool test_display_exit() {
     g_power_off_title = &test.process;
     static const auto start = std::chrono::steady_clock::now();
     std::atexit([] {
-        if (!finished || !host_workers.empty() || std::chrono::steady_clock::now() - start < std::chrono::seconds(1))
+        if (!finished || !g_synced_at_exit || !host_workers.empty() ||
+            std::chrono::steady_clock::now() - start < std::chrono::seconds(1))
             _exit(1);
     });
     threads_run_display();

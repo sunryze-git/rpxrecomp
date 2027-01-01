@@ -1157,6 +1157,7 @@ void threads_run_display() {
         wake_threads_for_exit();
         sched_wait(&host_workers);
     }
+    sync_files_at_exit();
     if (!gx2::finish_renderer() && !status) status = 1;
     exit(status);
 }

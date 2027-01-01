@@ -1,5 +1,7 @@
 // coreinit filesystem client, backed by the virtual NAND (nand.h).
 #include "fs.h"
+#include "ios.h"
+#include "iosu.h"
 #include "runtime.h"
 #include <cerrno>
 #include <cstdlib>
@@ -300,7 +302,13 @@ void fs_complete_async(uint32_t client, uint32_t block, int32_t status, uint32_t
     sched_notify(&completions.queue);
 }
 
-ProcessLocal<FsClientState> g_fs_client;
+namespace {
+// No request is left to answer when a process ends with files open, so a failure is only logged.
+struct ProcessFiles : FsClientState {
+    ~ProcessFiles() { fsa_sync_result(close_all()); }
+};
+} // namespace
+ProcessLocal<ProcessFiles> g_fs_client;
 
 FsClientState &fs_client() {
     FsClientState &client = *g_fs_client;
@@ -605,39 +613,23 @@ Target save_target(PPCContext *c, uint32_t slot, const std::string &rel, NandInt
     return target(path, intent);
 }
 
-// Writes what the process has open to storage. Writable files are unbuffered (Nand::open_file), so
-// only the host's own cache is left. The copies stay valid if the guest closes a file meanwhile, and
-// the gate lets a write that has begun finish first. A failure does not keep the other files from storage.
-// Returns 0 or the first errno.
-int sync_open_files() {
-    struct Copy {
-        int descriptor;
-        std::shared_ptr<FileGate> gate;
-    };
-    const FsClientState &client = fs_client();
-    std::vector<Copy> copies;
-    int error = 0;
-    for (const auto *files : {&client.files, &client.fsa_files})
-        for (const auto &[handle, open] : *files) {
-            if (!open.file || !open.writable || open.ephemeral) continue;
-            int copy = dup(fileno(open.file));
-            if (copy < 0) {
-                if (!error) error = errno;
-                continue;
-            }
-            // Files opened through FSA have no gate.
-            auto gate = files == &client.files ? g_file_gates->at(handle) : nullptr;
-            copies.push_back({copy, std::move(gate)});
-        }
-    if (copies.empty()) return error;
-    sched_leave();
-    for (const Copy &copy : copies) {
-        std::unique_lock<std::mutex> io;
-        if (copy.gate) io = std::unique_lock(copy.gate->io_lock);
-        const int failed = sync_descriptor(copy.descriptor);
-        if (!error) error = failed;
-        close(copy.descriptor);
+void add_open_files(FileSync &sync) {
+    const FsClientState &client = *g_fs_client;
+    for (const auto &[handle, file] : client.files) {
+        const std::shared_ptr<FileGate> &gate = g_file_gates->at(handle);
+        sync.add(file, {gate, &gate->io_lock});
     }
+    // Files opened through FSA have no gate.
+    for (const auto &[handle, file] : client.fsa_files) sync.add(file);
+}
+
+// Writes what the process has open to storage. Writable files are unbuffered (Nand::open_file), so
+// only the host's own cache is left. Returns 0 or the first errno.
+int sync_open_files() {
+    FileSync sync;
+    add_open_files(sync);
+    sched_leave();
+    const int error = sync.run();
     sched_enter();
     return error;
 }
@@ -648,6 +640,22 @@ HLE(SAVEInitSaveDir) {
     Target path = save_target(c, ARG(0), "", NandIntent::Write);
     if (path.status == kOk) nand().make_dirs(path.host);
     RETURN(path.status);
+}
+
+void sync_files_at_exit() {
+    FileSync sync;
+    const auto add = [&](const std::vector<Process *> &running) {
+        for (Process *process : running) {
+            ProcessScope scope(process);
+            add_open_files(sync);
+            ios::add_open_files(sync);
+        }
+    };
+    add(processes());
+    add(iosu::device_clients()); // such as ACP, which keeps files of its own
+    sched_leave();
+    fsa_sync_result(sync.run());
+    sched_enter();
 }
 
 HLE(FSFlushQuota) { RETURN(fs_sync_result(sync_open_files())); }

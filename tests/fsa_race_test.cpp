@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -102,6 +103,14 @@ std::mutex g_sync_lock;
 std::multiset<std::string> g_synced;
 std::map<std::string, int> g_sync_errors;
 bool g_synced_under_lock = false;
+std::mutex g_log_lock;
+std::vector<std::string> g_log;
+// Empties the log and returns how many of its lines report a file that was not saved.
+size_t unsaved_lines(int error) {
+    std::lock_guard lock(g_log_lock);
+    const std::string line = std::string("FS: a file may not be saved: ") + strerror(error);
+    return (size_t)std::ranges::count(std::exchange(g_log, {}), line);
+}
 
 // A process with its own memory. Its threads end as it exits.
 struct Guest {
@@ -183,7 +192,16 @@ extern "C" int fsync(int fd) {
     return -1;
 }
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
-void log_line(const char *, ...) {}
+// The runtime's log, which several threads can write.
+void log_line(const char *format, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(line, sizeof line, format, args);
+    va_end(args);
+    std::lock_guard lock(g_log_lock);
+    g_log.emplace_back(line);
+}
 void fatal(const char *format, ...) {
     va_list args;
     va_start(args, format);
@@ -766,6 +784,18 @@ void test_exit() {
     }
 }
 
+using Names = std::multiset<std::string>;
+Names take_synced() {
+    std::lock_guard lock(g_sync_lock);
+    return std::exchange(g_synced, {});
+}
+void fail_syncs(std::map<std::string, int> errors) {
+    std::lock_guard lock(g_sync_lock);
+    g_synced.clear();
+    g_synced_under_lock = false;
+    g_sync_errors = std::move(errors);
+}
+
 // The host cannot sync a file. Its flush, the quota's and its close say so, whether the worker does them or the
 // caller. The other files are still synced, and the handle has ended.
 void test_failed_sync() {
@@ -787,27 +817,17 @@ void test_failed_sync() {
                 CHECK(got.size() == 1);
                 return got.empty() ? 0 : got[0].result;
             };
-            {
-                std::lock_guard lock(g_sync_lock);
-                g_synced.clear();
-                g_synced_under_lock = false;
-                g_sync_errors = {{"bad", error}, {"ram", error}};
-            }
-            using Names = std::multiset<std::string>;
-            const auto synced = [] {
-                std::lock_guard lock(g_sync_lock);
-                return std::exchange(g_synced, {});
-            };
+            fail_syncs({{"bad", error}, {"ram", error}});
             CHECK(run(kFlushFile, files["bad"]) == result);
             CHECK(run(kFlushFile, files["good1"]) == 0);
-            CHECK((synced() == Names{"bad", "good1"}));
+            CHECK((take_synced() == Names{"bad", "good1"}));
             CHECK(run(kFlushQuota, 0) == result);
-            CHECK((synced() == Names{"bad", "good1", "good2"}));
+            CHECK((take_synced() == Names{"bad", "good1", "good2"}));
             const size_t descriptors = open_descriptors();
             CHECK(run(kCloseFile, files["bad"]) == result);
             CHECK(open_descriptors() == descriptors - 1);
             CHECK(run(kCloseFile, files["bad"]) == kInvalidFileHandle);
-            CHECK((synced() == Names{"bad"}));
+            CHECK((take_synced() == Names{"bad"}));
             CHECK(run(kFlushQuota, 0) == 0);
             files.erase("bad");
             for (const auto &[name, file] : files) CHECK(run(kCloseFile, file) == 0);
@@ -849,6 +869,77 @@ struct SlowFile {
     }
     const fsys::path path;
 };
+
+// A client closes, or its process exits, with files open that the host cannot sync. The log says so, and the close
+// answers success, as coreinit would stop the title. The other files are still synced and all are closed.
+void test_failed_client_close() {
+    enum Way { kCaller, kWorker, kExit };
+    for (const Way way : {kCaller, kWorker, kExit})
+        for (const int error : {EIO, ENOSPC}) {
+            Session session("failed client close");
+            session.guest->process.iosu = way == kCaller;
+            const Block b = core_block(0);
+            const size_t descriptors = open_descriptors();
+            const int32_t client = b.open();
+            for (const char *name : {"good1", "bad", "good2"}) CHECK(b.opened(client, kOpenFile, kVolume + name, "w"));
+            // Only IOSU, whose requests are answered at once, sees the RAM volume.
+            if (way == kCaller) CHECK(b.opened(client, kOpenFile, "/vol/system_ram/ram", "w"));
+            CHECK(b.opened(client, kOpenDir, kVolume + "cwd"));
+            fail_syncs({{"bad", error}, {"ram", error}});
+            unsaved_lines(error);
+            if (way == kExit) {
+                session.guest->exit();
+            } else {
+                // A close behind another request is the worker's, here one that waits for the disk meanwhile.
+                std::optional<SlowFile> slow;
+                std::thread disk;
+                if (way == kWorker) {
+                    slow.emplace("slow");
+                    slow->fd = open(slow->path.c_str(), O_RDWR | O_CLOEXEC);
+                    const uint32_t file = b.opened(client, kOpenFile, kVolume + "slow", "r");
+                    CHECK(file && async_block(0).read_async(client, file, 0, 0) == 0);
+                    disk = std::thread([&] {
+                        settle([] { return false; });
+                        slow->send(1);
+                    });
+                }
+                CHECK(close_handle(client) == 0);
+                if (way == kWorker) disk.join();
+                slow.reset();
+                CHECK(open_descriptors() == descriptors);
+                CHECK(close_handle(client) == ios::kNotFound);
+            }
+            CHECK((take_synced() == Names{"bad", "good1", "good2"}));
+            CHECK(unsaved_lines(error) == 1);
+            fail_syncs({});
+            if (way == kWorker) drain();
+        }
+}
+
+// The files of a process that is not closed can be synced without the runtime lock. They stay open.
+void test_sync_open_files() {
+    Session session("sync open files");
+    session.guest->process.iosu = true;
+    const Block b = core_block(0);
+    const int32_t client = b.open(), other = b.open();
+    write_records(on_host("read"), 1);
+    const uint32_t bad = b.opened(client, kOpenFile, kVolume + "bad", "w");
+    CHECK(bad && b.opened(other, kOpenFile, kVolume + "good", "w"));
+    CHECK(b.opened(client, kOpenFile, kVolume + "read", "r"));
+    CHECK(b.opened(client, kOpenFile, "/vol/system_ram/ram", "w"));
+    fail_syncs({{"bad", EIO}, {"ram", EIO}, {"read", EIO}});
+    const size_t descriptors = open_descriptors();
+    FileSync sync;
+    sched_enter();
+    ios::add_open_files(sync);
+    sched_leave();
+    CHECK(sync.run() == EIO);
+    CHECK((take_synced() == Names{"bad", "good"}));
+    CHECK(open_descriptors() == descriptors);
+    fail_syncs({});
+    CHECK(b.handle(client, kCloseFile, bad) == 0);
+    CHECK(close_handle(client) == 0 && close_handle(other) == 0);
+}
 
 // A core waits for a slow disk, first in an open and then in the middle of a read. Meanwhile the others
 // send requests, and one closes the client that reads.
@@ -976,6 +1067,8 @@ int main() {
     test_async_close();
     test_exit();
     test_failed_sync();
+    test_failed_client_close();
+    test_sync_open_files();
     test_slow_disk();
     test_exit_on_slow_disk();
 

@@ -269,14 +269,15 @@ bool vectors_fit(const Manager &manager, uint32_t in_count, uint32_t out_count) 
 
 // The process each IOSU process is to the host's devices: its memory is IOSU's address space.
 const RecompBundle g_host_bundle{};
+std::array<Process *, kProcessCount> g_host_processes;
 Process *host_process(uint32_t pid) {
-    static std::array<Process *, kProcessCount> processes;
-    if (!processes[pid]) {
-        processes[pid] = new Process(true);
-        processes[pid]->mem = IMEM(0);
-        processes[pid]->bundle = &g_host_bundle;
+    Process *&process = g_host_processes[pid];
+    if (!process) {
+        process = new Process(true);
+        process->mem = IMEM(0);
+        process->bundle = &g_host_bundle;
     }
-    return processes[pid];
+    return process;
 }
 
 // A host device's answer for a request: open, close, ioctl or ioctlv. Runs under the runtime
@@ -940,6 +941,13 @@ void press_home_button(const Process &process) {
             close_kernel_handle(client, handle, value, block);
         });
     });
+}
+
+std::vector<Process *> device_clients() {
+    std::vector<Process *> clients;
+    for (Process *process : g_host_processes)
+        if (process) clients.push_back(process);
+    return clients;
 }
 
 int32_t launch_title(uint32_t upid, uint64_t title_id, TitleMemory &memory) {

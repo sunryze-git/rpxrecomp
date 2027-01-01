@@ -112,7 +112,9 @@ struct Client {
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
     ~Client() {
-        for (auto &[handle, file] : files) fsa_sync_result(file.close()); // only logs: no request asked
+        // A failure is only logged. An error from the close is fatal to the title: FSDelClient does not return it,
+        // whatever errors its caller asked for.
+        for (auto &[handle, file] : files) fsa_sync_result(file.close());
         for (auto &[handle, directory] : directories) closedir(directory.handle);
     }
 };
@@ -674,6 +676,11 @@ const ios::Registration g_fsa("/dev/fsa", std::make_unique<Fsa>());
 const ios::Registration g_ramdisk("/dev/ramdisk_svc", std::make_unique<RamdiskService>());
 
 } // namespace
+
+void ios::add_open_files(FileSync &sync) {
+    for (const auto &[fd, client] : g_clients->clients)
+        for (const auto &[handle, file] : client.files) sync.add(file);
+}
 
 void ios::end_mounts() {
     finish_jobs(*g_clients); // a client that was closing has no handle left to end it

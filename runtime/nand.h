@@ -179,6 +179,24 @@ struct NandFile {
 // Writes what the host still caches of a file to storage. Returns 0 or the errno.
 [[nodiscard]] int sync_descriptor(int descriptor);
 
+// Copies of the descriptors of written files, so that they can be synced without the runtime lock and whatever the
+// guest does with the files meanwhile.
+class FileSync {
+public:
+    // A sync holds `io`, if given, so that a write that has begun finishes first.
+    void add(const NandFile &file, std::shared_ptr<std::mutex> io = nullptr);
+    // A failure does not keep the other files from storage. Returns 0 or the first errno, also that of add.
+    [[nodiscard]] int run();
+
+private:
+    struct Copy {
+        int descriptor;
+        std::shared_ptr<std::mutex> io;
+    };
+    std::vector<Copy> copies_;
+    int error_ = 0;
+};
+
 // What one guest process holds open and where it is. The runtime lock guards it.
 struct FsClientState {
     NandView view;
@@ -195,7 +213,8 @@ struct FsClientState {
     FsClientState() = default;
     FsClientState(const FsClientState &) = delete;
     FsClientState &operator=(const FsClientState &) = delete;
-    ~FsClientState() { close_all(); }
+    ~FsClientState() { (void)close_all(); }
 
-    void close_all();
+    // A failure does not keep the other files open. Returns 0 or the first errno.
+    int close_all();
 };
