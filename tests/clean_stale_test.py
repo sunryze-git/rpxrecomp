@@ -52,7 +52,9 @@ def backdate_worktree(wt_path: Path, mtime: float) -> None:
 
 
 def git(cwd: Path, *args: str) -> str:
-    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True)
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"git {' '.join(args)} exited with {proc.returncode}:\n{proc.stderr}")
     return proc.stdout.strip()
 
 
