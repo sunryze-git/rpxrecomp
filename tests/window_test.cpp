@@ -1719,6 +1719,16 @@ int main(int argc, char **argv) {
     CHECK(!find("Try again") && focused() == "Play" && !session->starting());
     started.resize(2);
 
+    // A game that ends by itself leaves the keys in the library.
+    session->launch(kFirst, "First");
+    guest->show(true);
+    QTest::qWait(300); // until the library has faded out
+    CHECK(guest->hasActiveFocus());
+    end({});
+    toPlay();
+    CHECK(focused() == "Play");
+    started.removeLast();
+
     // A ready game starts from the library while another game compiles in the background.
     hold_build(true);
     nand->rebuildTitle(kFirst, "First");

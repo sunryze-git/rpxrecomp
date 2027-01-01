@@ -6,7 +6,11 @@ Item {
     id: shell
     readonly property bool narrow: width < 900
     // The panel becomes visible on the first frame of its fade-in.
-    onVisibleChanged: if (visible && running) focusResume()
+    onVisibleChanged: {
+        if (visible && running) focusResume()
+        // A title can end while this is still hidden, when nothing in it takes the focus.
+        else if (visible) Qt.callLater(recoverFocus)
+    }
     // It stays visible when the menu opens again while it fades out.
     onActiveFocusChanged: if (activeFocus) Qt.callLater(focusIfEmpty)
     // Controls come and go with the running game, a build or a restart. When the focused one goes, focus stays in Cafe.
@@ -23,6 +27,7 @@ Item {
         // A key binding that listens holds the focus itself.
         if (!visible || !window?.active || Preferences.capturing) return
         const item = window.activeFocusItem
+        if (item === shell) return focusIfEmpty()
         // A page's loader takes the focus of what it held.
         if (!item || item === window.contentItem || !item.visible || (inPage(item) && !item.activeFocusOnTab)) focusHome()
     }
