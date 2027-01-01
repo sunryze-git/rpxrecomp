@@ -50,7 +50,7 @@ With no arguments, `build/recomp/host/cafe` shows a library of titles from `buil
 
 | Case | What happens |
 |---|---|
-| Standalone RPX bundle | Has no installed title ID and starts directly |
+| Standalone RPX bundle | Has no installed title ID and starts directly, without root. Runs without IOSU if there is none, and in the library also if it is outdated |
 | Installed title chosen in the library | Boots `build/recomp/root` on the user's NAND and overrides the initial title |
 | `cafe --boot` or a headless run without a bundle | Boots immediately |
 | `RECOMP_COLDBOOT_TITLE` set | Boots immediately |

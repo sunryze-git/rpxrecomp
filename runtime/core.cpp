@@ -1451,12 +1451,24 @@ kernel::Compiled compile_title(uint64_t title_id) {
 
 void uncompiled_title(uint64_t id);
 
+// Starts IOSU unless it runs. A later launch tries again, as the library can build IOSU in between. A
+// program that the library runs alone goes without one that this host cannot use.
+void start_iosu(bool optional) {
+    static bool running = false;
+    if (running) return;
+    const std::string path = iosu_library();
+    if (optional && !(identify(path) == FileIdentity{})) {
+        if (const std::string problem = iosu::problem(path); !problem.empty())
+            return log_line("iosu: running without it: %s", problem.c_str());
+    }
+    running = iosu::start(path, ios::start_offline_processes);
+}
+
 // Start root with the whole system, or a single bundle.
-void start_console(const RecompBundle *bundle) {
+void start_console(const RecompBundle *bundle, bool from_library = false) {
     static std::once_flag trace_started;
     std::call_once(trace_started, start_import_trace);
-    static std::once_flag iosu_started;
-    std::call_once(iosu_started, [] { iosu::start(iosu_library(), ios::start_offline_processes); });
+    start_iosu(bundle && from_library);
     bool system = bundle == nullptr;
     if (system) {
         static const auto *root_program = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
@@ -1606,7 +1618,7 @@ struct PlaySession {
             }
             iosu::resume();
             if (!program) gx2::prefetch_shaders(display::open_vulkan().device, g_coldboot_choice);
-            start_console(program);
+            start_console(program, true);
             {
                 std::unique_lock guard(mutex);
                 changed.wait(guard, [this] { return stopping; });

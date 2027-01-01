@@ -12,9 +12,9 @@ namespace iosu {
 constexpr uint32_t kMcpPid = 1;
 
 // Loads an iosu.so, starts its processes and returns once MCP has started the PowerPC side. Without
-// the file the runtime has no IOSU processes. Before any process runs, `before_processes` gets the
-// PIDs the bundle has, a bit each; the host stands in for the others.
-void start(const std::string &path, const std::function<void(uint32_t)> &before_processes = {});
+// the file it returns false, and the runtime has no IOSU processes. Before any process runs,
+// `before_processes` gets the PIDs the bundle has, a bit each; the host stands in for the others.
+bool start(const std::string &path, const std::function<void(uint32_t)> &before_processes = {});
 
 // Stop dispatching once outstanding work drains, so the library can edit
 // storage between games. Never release the storage lock on a timeout.

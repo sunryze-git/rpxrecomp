@@ -1043,11 +1043,11 @@ std::string problem(const std::string &path) {
     return error;
 }
 
-void start(const std::string &path, const std::function<void(uint32_t)> &before_processes) {
+bool start(const std::string &path, const std::function<void(uint32_t)> &before_processes) {
     if (access(path.c_str(), F_OK) != 0) {
         log_line("iosu: no IOSU bundle at %s; its processes' devices (/dev/im, /dev/usr_cfg) are missing",
                  path.c_str());
-        return;
+        return false;
     }
     void *library = nullptr;
     std::string error;
@@ -1093,6 +1093,7 @@ void start(const std::string &path, const std::function<void(uint32_t)> &before_
     if (!g_ppc_event.wait_for(lock, std::chrono::seconds(kStartSeconds), [] { return g_ppc_startup.has_value(); }))
         fatal("MCP has not started the PowerPC side after %d seconds", kStartSeconds);
     if (*g_ppc_startup < 0) fatal("MCP refuses the PowerPC kernel's startup: %d", *g_ppc_startup);
+    return true;
 }
 
 void set_ppc_execute(uint8_t value) {

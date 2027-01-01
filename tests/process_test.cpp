@@ -40,7 +40,14 @@ ppc_func_t *kernel::bind_rendezvous(ppc_func_t *wait) {
     assert(wait == rendezvous);
     return wrapped_rendezvous;
 }
-std::string iosu::problem(const std::string &) { return {}; }
+std::string iosu_problem;
+int iosu_starts;
+std::string iosu::problem(const std::string &) { return iosu_problem; }
+bool iosu::start(const std::string &path, const std::function<void(uint32_t)> &) {
+    ++iosu_starts;
+    return std::filesystem::exists(path);
+}
+void ios::start_offline_processes(uint32_t) {}
 bool kernel::runs_coreinit() { return false; }
 void kernel::map_coreinit_memory(uint32_t) { abort(); }
 void kernel::syscall(PPCContext *, uint32_t) { abort(); }
@@ -398,6 +405,30 @@ static void check_bundle_scan() {
     fs::remove_all(root);
 }
 
+// Homebrew can run first, without IOSU. A game later in the same session still gets it.
+static void check_iosu_start() {
+    namespace fs = std::filesystem;
+    char folder[] = "/tmp/recomp-iosu-XXXXXX";
+    assert(mkdtemp(folder));
+    const fs::path library = fs::path(folder) / "iosu.so";
+    setenv("RECOMP_IOSU", library.c_str(), 1);
+    start_iosu(true);
+    assert(iosu_starts == 1);
+    std::ofstream(library) << "outdated";
+    iosu_problem = "outdated";
+    start_iosu(true);
+    assert(iosu_starts == 1);
+    // The library compiled it again before a game starts. Once it runs, it is not started twice.
+    iosu_problem.clear();
+    start_iosu(false);
+    assert(iosu_starts == 2);
+    start_iosu(true);
+    start_iosu(false);
+    assert(iosu_starts == 2);
+    unsetenv("RECOMP_IOSU");
+    fs::remove_all(folder);
+}
+
 // Synthetic swkbd exports exercise the code table used by both OSDynLoad and static imports.
 static void check_keyboard() {
     constexpr uint32_t arg = 0x10000000, text = arg + 0x100, selected = arg + 0x200;
@@ -612,6 +643,7 @@ int main() {
     check_format_limits();
     check_format_race();
     check_bundle_scan();
+    check_iosu_start();
     check_keyboard();
     const RecompFunc functions[] = {{0x02000000, entry}, {0x02000004, screen_flip}, {0x02000008, rendezvous}};
     const RecompModule modules[] = {{"main", 0x02000000}, {"coreinit", 0}};
