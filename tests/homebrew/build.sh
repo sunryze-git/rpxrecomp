@@ -25,3 +25,5 @@ powerpc-eabi-gcc "${flags[@]}" -O2 -Wall -Wextra cafe_behavior.c -lwut -o "$out/
 elf2rpl "$out/cafe_behavior.elf" "$out/cafe_behavior.rpx"
 powerpc-eabi-gcc "${flags[@]}" -O2 -Wall -Wextra gx2_bench.c -lwut -o "$out/gx2_bench.elf"
 elf2rpl "$out/gx2_bench.elf" "$out/gx2_bench.rpx"
+powerpc-eabi-gcc "${flags[@]}" -O2 -Wall rendezvous_end.c -lwut -o "$out/rendezvous_end.elf"
+elf2rpl "$out/rendezvous_end.elf" "$out/rendezvous_end.rpx"

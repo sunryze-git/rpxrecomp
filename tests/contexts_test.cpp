@@ -235,6 +235,8 @@ void test_rendezvous_order(Process &process) {
         own.detached = other.detached = false;
         other.thread = thread;
         other.clock = clock;
+        other.started = 1000;
+        st64(thread + kStartTime, 1000);
         other.cpu_time = clock_ns(clock);
     };
     const auto waited = [&](uint64_t limit) {
@@ -291,6 +293,51 @@ void test_rendezvous_order(Process &process) {
     other.left = 0;
     st32(address, 0);
     assert(released());
+    // An interrupt gave the core to another thread. A detached thread that is ready or running has yet to end.
+    const auto interrupt = [&](bool detached, uint8_t state) {
+        reset();
+        other.detached = detached;
+        st8(thread + 0x324, state);
+        st32(kernel::core_word(1, kernel::kWordThread), thread + 0x1000);
+    };
+    for (const uint8_t state : {1, 2}) {
+        interrupt(true, state);
+        assert(held());
+        interrupt(false, state);
+        assert(released());
+    }
+    for (const uint8_t state : {0, 4, 8}) {
+        interrupt(true, state);
+        assert(released());
+    }
+    // Both can share a host thread, whose CPU time then is no progress of the interrupted one.
+    interrupt(true, 1);
+    other.cpu_time = 1;
+    assert(held());
+    // Nor is it if the other thread came and went unseen. This one gets its whole lead after that.
+    for (const bool detached : {false, true}) {
+        reset();
+        other.detached = detached;
+        other.cpu_time = 1;
+        st64(thread + kStartTime, other.started + 1);
+        assert(held());
+        run = true;
+        run.notify_one();
+        const uint64_t before = clock_ns(clock);
+        assert(released() && clock_ns(clock) - before >= kRendezvousLead);
+        run = false;
+    }
+    // Nor while it has the core again but has yet to start there. A core's first thread has no start time.
+    for (const uint64_t started : {1000, 0}) {
+        reset();
+        other.started = started;
+        st64(thread + kStartTime, 0);
+        run = true;
+        run.notify_one();
+        assert(started ? held() : released());
+        run = false;
+    }
+    st8(thread + 0x324, 0);
     // Its host thread has ended.
     reset();
     stop = run = true;

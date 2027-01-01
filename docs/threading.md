@@ -58,8 +58,10 @@ while another core already reuses its stack. The host can pause that thread, whi
 
 With the recompiled coreinit, [contexts.cpp](../runtime/contexts.cpp) therefore holds the other cores back until the one
 that goes first has had 0.5 ms of CPU time, has switched threads or has gone on to another rendezvous. A detached
-thread goes first, because no other thread can wait for its end. Otherwise the last to arrive does. The wait ends after
-20 ms in any case, for example when the other core waits in the host, so a longer pause can still break such a program.
+thread goes first, because no other thread can wait for its end. Otherwise the last to arrive does. If an interrupt gives
+the core of a detached thread to another thread, the wait goes on, and that thread's CPU time does not count. The wait
+ends after 20 ms in any case, for example when the other core waits in the host, so a longer pause can still break such
+a program.
 
 ## IOSU scheduling
 

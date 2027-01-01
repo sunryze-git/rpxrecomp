@@ -182,11 +182,12 @@ struct Cores {
     };
     std::vector<EventWait> waiters;
     // OSWaitRendezvous (bind_rendezvous): coreinit's function, and per core the last arrival with its
-    // guest thread, and the host thread's CPU clock and its time as the core went on.
+    // guest thread, and as the core went on, when that thread had got the core, the host thread's CPU
+    // clock and its time.
     struct Rendezvous {
         std::atomic<uint64_t> arrival{0}, left{0};
         std::atomic<clockid_t> clock{};
-        std::atomic<uint64_t> cpu_time{0};
+        std::atomic<uint64_t> started{0}, cpu_time{0};
         std::atomic<uint32_t> address{0}, thread{0};
         std::atomic<bool> detached{false};
     };
@@ -1525,6 +1526,16 @@ uint64_t clock_ns(clockid_t clock) {
     return clock_gettime(clock, &t) == 0 ? uint64_t(t.tv_sec) * 1'000'000'000 + t.tv_nsec : UINT64_MAX;
 }
 
+// Whether a thread is ready (1) or running (2). One that another thread interrupted stays so until it ends.
+bool runnable(uint32_t thread) {
+    const uint8_t state = ld8(thread + 0x324);
+    return state == 1 || state == 2;
+}
+
+// When a thread last got its core (load), or 0 once it lost it (account_time). A core's first thread has
+// none until then.
+uint64_t start_time(uint32_t thread) { return thread ? ld64(thread + kStartTime) : 0; }
+
 // Holds a core back after a rendezvous until the others in the mask that go first got ahead. A detached
 // thread goes first, since no other can wait for its end, and among equals the last to arrive.
 void follow_rendezvous(Cores &cores, uint32_t number, uint32_t address, uint32_t mask, uint64_t own_arrival,
@@ -1534,15 +1545,28 @@ void follow_rendezvous(Cores &cores, uint32_t number, uint32_t address, uint32_t
         if (core == number || !(mask >> core & 1)) continue;
         const auto &other = cores.rendezvous[core];
         const uint64_t arrival = other.arrival;
+        uint64_t progress = 0, started = 0, cpu_time = 0;
         for (;;) {
             // The other core went on to another rendezvous, or prepared this one for its next use, which
             // clears the marks.
             if (other.arrival != arrival || other.address != address || !ld32(address + 4 * number)) break;
             if (detached != other.detached ? detached : own_arrival > arrival) break;
             if (other.left == arrival) {
-                if (ld32(core_word(core, kWordThread)) != other.thread) break;
+                if (!cpu_time) {
+                    started = other.started;
+                    cpu_time = other.cpu_time;
+                }
                 // The clock of a host thread that ended normally reads as UINT64_MAX.
-                if (clock_ns(other.clock) - other.cpu_time >= kRendezvousLead) break;
+                const uint64_t next_started = start_time(other.thread), now = clock_ns(other.clock);
+                const bool current = ld32(core_word(core, kWordThread)) == other.thread;
+                if (!current && !(other.detached && runnable(other.thread))) break;
+                // A thread that interrupted the other one can share its host thread, so only time without an
+                // interrupt is progress. The start time shows one that began and ended since the last pass.
+                if (current && start_time(other.thread) == started && (started || !other.started))
+                    progress += now - cpu_time;
+                started = next_started;
+                cpu_time = now;
+                if (progress >= kRendezvousLead) break;
             }
             const uint64_t waited = clock_ns(CLOCK_MONOTONIC) - start;
             if (waited >= limit) return;
@@ -1578,6 +1602,7 @@ void wait_rendezvous(PPCContext *c) {
     clockid_t clock;
     pthread_getcpuclockid(pthread_self(), &clock);
     own.clock = clock;
+    own.started = start_time(thread);
     own.cpu_time = clock_ns(clock);
     own.left = arrival;
 }
