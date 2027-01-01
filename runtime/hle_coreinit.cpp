@@ -79,12 +79,10 @@ std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_registers;
 constexpr uint32_t kSerialBank = 6, kSerialControl = 0xd, kSerialBusy = 1;
 constexpr uint32_t kSerialStatus = 0xe, kSerialNoResponse = 0x08080808;
 
-// Per-handle I/O serialization and deferred close for FSA files while the runtime lock is dropped.
+// Per-handle I/O serialization for FSA files while the runtime lock is dropped. A close waits for what is under way.
 struct FsaFileLock {
     std::mutex io_lock;
     uint32_t active_ops = 0;
-    bool closing = false;
-    NandFile pending_close;
 };
 
 struct FsaIoState {
@@ -99,12 +97,7 @@ std::shared_ptr<FsaFileLock> fsa_file_lock(uint32_t handle) {
 }
 
 void finish_fsa_op(const std::shared_ptr<FsaFileLock> &fl) {
-    if (--fl->active_ops == 0 && fl->closing) {
-        NandFile to_close = std::move(fl->pending_close);
-        sched_leave();
-        to_close.close();
-        sched_enter();
-    }
+    if (--fl->active_ops == 0) sched_notify(fl.get());
 }
 
 } // namespace
@@ -205,9 +198,9 @@ HLE(FSAOpenFile) {
     if (error != kFsaOk) RETURN(error);
     FsClientState &cur = fs_client();
     if (!cur.fsa_clients.count(client_handle)) {
-        NandFile orphan{file, writes, std::move(path.host)};
+        NandFile orphan{file, writes, path.host, nand().is_ephemeral(path.host)};
         sched_leave();
-        orphan.close();
+        fsa_sync_result(orphan.close()); // only logs: the open fails anyway
         sched_enter();
         RETURN(kFsaInvalidClientHandle);
     }
@@ -222,24 +215,21 @@ HLE(FSACloseFile) {
     FsClientState &client = fs_client();
     if (!client.fsa_clients.count(ARG(0))) RETURN(kFsaInvalidClientHandle);
     uint32_t handle = ARG(1);
+    // The file stays the process's while this waits, so that an exit meanwhile closes it.
     auto found = client.fsa_files.find(handle);
+    for (; found != client.fsa_files.end(); found = client.fsa_files.find(handle)) {
+        auto fl = fsa_file_lock(handle);
+        if (fl->active_ops == 0) break;
+        sched_wait(fl.get());
+    }
     if (found == client.fsa_files.end()) RETURN(kFsaInvalidFileHandle);
     NandFile closing = std::move(found->second);
     client.fsa_files.erase(found);
-    std::shared_ptr<FsaFileLock> fl;
-    if (auto it = g_fsa_io->locks.find(handle); it != g_fsa_io->locks.end()) {
-        fl = std::move(it->second);
-        g_fsa_io->locks.erase(it);
-    }
-    if (fl && fl->active_ops > 0) {
-        fl->closing = true;
-        fl->pending_close = std::move(closing);
-        RETURN(kFsaOk);
-    }
+    g_fsa_io->locks.erase(handle);
     sched_leave();
-    closing.close();
+    const int error = closing.close();
     sched_enter();
-    RETURN(kFsaOk);
+    RETURN(fsa_sync_result(error));
 }
 
 // FSAReadFile(client, buffer, size, count, handle, flags): returns the number of elements read.

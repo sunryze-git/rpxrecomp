@@ -10,6 +10,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -856,22 +857,33 @@ bool Nand::remove(const std::string &host) {
     return true;
 }
 
-void NandFile::sync() {
-    if (!file || !writable) return;
-    fflush(file);
-    if (!ephemeral) fsync(fileno(file));
+int sync_descriptor(int descriptor) {
+    while (fsync(descriptor) != 0)
+        if (errno != EINTR) return errno;
+    return 0;
 }
 
-void NandFile::close() {
-    if (!file) return;
-    sync();
-    fclose(file);
-    file = nullptr;
+int NandFile::sync() {
+    if (!file || !writable) return 0;
+    int error = fflush(file) == 0 ? 0 : errno;
+    if (ephemeral) return error;
+    const int synced = sync_descriptor(fileno(file));
+    return error ? error : synced;
+}
+
+int NandFile::close() {
+    if (!file) return 0;
+    int error = sync();
+    // fclose ends the file even when it fails. An interrupted one comes after a sync that worked, and a file
+    // that was only read has nothing to save.
+    if (fclose(std::exchange(file, nullptr)) != 0 && writable && !error && errno != EINTR) error = errno;
+    return error;
 }
 
 void FsClientState::close_all() {
-    for (auto &[handle, file] : files) file.close();
-    for (auto &[handle, file] : fsa_files) file.close();
+    // The process is gone, so there is no caller to tell of a failure.
+    for (auto *open : {&files, &fsa_files})
+        for (auto &[handle, file] : *open) (void)file.close();
     for (auto &[handle, directory] : directories) closedir(directory);
     files.clear();
     fsa_files.clear();

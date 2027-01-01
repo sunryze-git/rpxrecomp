@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <dlfcn.h>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -39,6 +41,29 @@ std::vector<std::string> g_synced;
 bool g_synced_under_lock = false;
 // Set while another guest thread is in a write.
 std::atomic<bool> g_writing = false, g_synced_during_write = false;
+// The errno with which the host's next calls fail, by file name, and the files it closed.
+std::map<std::string, int> g_flush_errors, g_sync_errors, g_close_errors;
+std::vector<std::string> g_closed;
+int g_dup_error = 0;
+bool g_closed_under_lock = false;
+
+std::string descriptor_name(int fd) {
+    std::error_code error;
+    return fsys::read_symlink("/proc/self/fd/" + std::to_string(fd), error).filename();
+}
+bool lock_is_free() {
+    if (!g_lock.try_lock()) return false;
+    g_lock.unlock();
+    return true;
+}
+// Takes the error a call is to fail with.
+bool fails(std::map<std::string, int> &errors, const std::string &name) {
+    auto found = errors.find(name);
+    if (found == errors.end()) return false;
+    errno = found->second;
+    errors.erase(found);
+    return true;
+}
 
 // Guest addresses.
 constexpr uint32_t kSendMessage = 0xF000, kGetPersistentId = 0xF100, kCallback = 0xF200;
@@ -74,6 +99,7 @@ uint8_t *mapped_memory(uint32_t addr, uint32_t size) {
 void log_line(const char *, ...) {}
 HleData::HleData(const char *, void (*)(uint32_t)) {}
 uint64_t os_ticks() { return 0; }
+#include "../runtime/hle_coreinit.cpp"
 #include "../runtime/hle_mcp.cpp"
 #include "../runtime/hle_misc.cpp"
 void fatal(const char *format, ...) { throw std::runtime_error(format); }
@@ -89,12 +115,35 @@ void start_system_thread(const char *, void (*body)(PPCContext *), int, uint32_t
     }).detach();
 }
 extern "C" int fsync(int fd) {
-    if (g_lock.try_lock()) g_lock.unlock();
-    else g_synced_under_lock = true;
+    if (!lock_is_free()) g_synced_under_lock = true;
     if (g_writing) g_synced_during_write = true;
-    g_synced.push_back(fsys::read_symlink("/proc/self/fd/" + std::to_string(fd)).filename());
-    return 0;
+    const std::string name = descriptor_name(fd);
+    g_synced.push_back(name);
+    return fails(g_sync_errors, name) ? -1 : 0;
 }
+extern "C" int fflush(FILE *file) {
+    static const auto real = (int (*)(FILE *))dlsym(RTLD_NEXT, "fflush");
+    return file && fails(g_flush_errors, descriptor_name(fileno(file))) ? EOF : real(file);
+}
+// Ends the file even when it fails, as the host does.
+extern "C" int fclose(FILE *file) {
+    static const auto real = (int (*)(FILE *))dlsym(RTLD_NEXT, "fclose");
+    const std::string name = descriptor_name(fileno(file));
+    if (!lock_is_free()) g_closed_under_lock = true;
+    g_closed.push_back(name);
+    const int result = real(file);
+    return fails(g_close_errors, name) ? EOF : result;
+}
+extern "C" int dup(int fd) noexcept {
+    static const auto real = (int (*)(int))dlsym(RTLD_NEXT, "dup");
+    if (!g_dup_error) return real(fd);
+    errno = std::exchange(g_dup_error, 0);
+    return -1;
+}
+namespace kernel {
+bool log_enabled() { return false; }
+void log(const char *, ...) {}
+} // namespace kernel
 uint32_t hle_address(const char *name) { return strcmp(name, "OSSendMessage") == 0 ? kSendMessage : 0; }
 uint32_t loaded_library_function(const char *library, const char *name) {
     bool act = g_act_loaded && !strcmp(library, "nn_act") && !strcmp(name, "GetPersistentIdEx__Q2_2nn3actFUc");
@@ -354,8 +403,136 @@ void test_flush_quota() {
         CHECK(!g_synced_under_lock);
     }
     for (uint32_t handle : {written, ram, read}) CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
-    for (auto &[handle, file] : client.fsa_files) file.close();
+    for (auto &[handle, file] : client.fsa_files) CHECK(file.close() == 0);
     client.fsa_files.clear();
+}
+
+constexpr int32_t kStorageFull = -12, kAccessError = -9;
+
+// A file that does not reach storage fails the flush, and the other files are still synced.
+void test_failed_flush() {
+    const std::string save = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/";
+    FsClientState &client = fs_client();
+    std::vector<uint32_t> handles;
+    for (const char *name : {"one.dat", "two.dat", "ram.dat"}) handles.push_back(open((save + name).c_str(), "w"));
+    client.files.at(handles[2]).ephemeral = true;
+    const std::string host = g_nand->resolve({}, save + "fsa.dat", NandIntent::Write).host;
+    client.fsa_files[1] = {g_nand->open_file(host, "w"), true, host, false};
+    const std::vector<std::string> all = {"fsa.dat", "one.dat", "two.dat"};
+    const auto descriptors = [] {
+        return std::distance(fsys::directory_iterator("/proc/self/fd"), fsys::directory_iterator());
+    };
+    const auto before = descriptors();
+    for (const char *flush : {"FSFlushQuota", "SAVEFlushQuota"}) {
+        for (const std::string &name : all)
+            for (auto [error, status] :
+                 {std::pair{EIO, kAccessError}, {ENOSPC, kStorageFull}, {EDQUOT, kStorageFull}}) {
+                g_synced.clear();
+                g_synced_under_lock = false;
+                g_sync_errors = {{name, error}};
+                CHECK(call(flush, {1, 2, 0, 0}) == status);
+                std::ranges::sort(g_synced);
+                CHECK(g_synced == all);
+                CHECK(!g_synced_under_lock);
+                CHECK(call(flush, {1, 2, 0, 0}) == 0);
+            }
+        // A file that cannot be reached for the sync is no success either.
+        g_synced.clear();
+        g_dup_error = EMFILE;
+        CHECK(call(flush, {1, 2, 0, 0}) == kAccessError);
+        CHECK(g_synced.size() == all.size() - 1);
+        // An interrupted sync is done again.
+        g_synced.clear();
+        g_sync_errors = {{"one.dat", EINTR}};
+        CHECK(call(flush, {1, 2, 0, 0}) == 0);
+        CHECK(std::ranges::count(g_synced, "one.dat") == 2);
+        // The RAM volume is not synced, so it cannot fail.
+        g_sync_errors = {{"ram.dat", EIO}};
+        CHECK(call(flush, {1, 2, 0, 0}) == 0);
+        g_sync_errors.clear();
+    }
+    CHECK(descriptors() == before);
+    for (uint32_t handle : handles) CHECK(call("FSCloseFile", {1, 2, handle}) == 0);
+    CHECK(client.fsa_files.at(1).close() == 0);
+    client.fsa_files.clear();
+}
+
+// Each step of a close can fail. The file is closed once all the same, and its handle has ended.
+void test_failed_close() {
+    const std::string path = "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/closed.dat";
+    const auto check = [&](int32_t status, const char *mode = "w") {
+        const uint32_t handle = open(path.c_str(), mode);
+        g_closed.clear();
+        g_closed_under_lock = g_synced_under_lock = false;
+        CHECK(call("FSCloseFile", {1, 2, handle}) == status);
+        CHECK((g_closed == std::vector<std::string>{"closed.dat"}));
+        CHECK(!g_closed_under_lock && !g_synced_under_lock);
+        CHECK(call("FSCloseFile", {1, 2, handle}) == -6);
+        CHECK(g_closed.size() == 1);
+    };
+    for (auto *errors : {&g_flush_errors, &g_sync_errors, &g_close_errors})
+        for (auto [error, status] : {std::pair{EIO, kAccessError}, {ENOSPC, kStorageFull}}) {
+            *errors = {{"closed.dat", error}};
+            check(status);
+            CHECK(errors->empty());
+        }
+    // The first failure is the one reported.
+    g_sync_errors = {{"closed.dat", ENOSPC}};
+    g_close_errors = {{"closed.dat", EIO}};
+    check(kStorageFull);
+    // A file that was only read has nothing to lose.
+    g_sync_errors = {{"closed.dat", EIO}};
+    check(0, "r");
+    g_sync_errors.clear();
+}
+
+// FSACloseFile reports a failure too, also when another thread's read holds the close up.
+void test_failed_fsa_close() {
+    constexpr int32_t kFsaStorageFull = -0x3001C;
+    text(kPath, "/vol/storage_mlc01/usr/save/00050010/1004a100/user/common/fsa-closed.dat");
+    const uint32_t owner = call("FSAAddClient", {});
+    const auto open_fsa = [&] {
+        CHECK(call("FSAOpenFile", {owner, kPath, text(kMode, "w+"), kHandle}) == 0);
+        return ld32(kHandle);
+    };
+    for (auto [error, result] : {std::pair<int, int32_t>{EIO, kFsaAccessError}, {ENOSPC, kFsaStorageFull}}) {
+        const uint32_t handle = open_fsa();
+        g_sync_errors = {{"fsa-closed.dat", error}};
+        g_closed.clear();
+        CHECK(call("FSACloseFile", {owner, handle}) == result);
+        CHECK(call("FSACloseFile", {owner, handle}) == kFsaInvalidFileHandle);
+        CHECK((g_closed == std::vector<std::string>{"fsa-closed.dat"}));
+    }
+
+    const uint32_t handle = open_fsa();
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    fclose(std::exchange(fs_client().fsa_files.at(handle).file, fdopen(ends[0], "r")));
+    const std::string name = descriptor_name(ends[0]);
+    g_sync_errors = {{name, EIO}};
+    g_closed.clear();
+    auto run = [process = tls_process](auto body) {
+        return std::async(std::launch::async, [=] {
+            ProcessScope scope(process);
+            return body();
+        });
+    };
+    auto read = run([=] { return call("FSAReadFile", {owner, kBuffer, 1, 2, handle, 0}); });
+    CHECK(write(ends[1], "a", 1) == 1);
+    int left = 1;
+    while (ioctl(ends[1], FIONREAD, &left) == 0 && left) std::this_thread::yield(); // The read is under way.
+    auto close_file = run([=] { return call("FSACloseFile", {owner, handle}); });
+    CHECK(close_file.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+    CHECK(g_closed.empty());
+    sched_enter();
+    CHECK(fs_client().fsa_files.contains(handle)); // An exit of the process would close it.
+    sched_leave();
+    CHECK(write(ends[1], "b", 1) == 1);
+    CHECK(read.get() == 2);
+    CHECK(close_file.get() == kFsaAccessError);
+    CHECK((g_closed == std::vector<std::string>{name}));
+    close(ends[1]);
+    CHECK(call("FSADelClient", {owner}) == 0);
 }
 
 // A flush waits for a write that another thread has begun.
@@ -502,6 +679,9 @@ int main() {
     test_mode_changed_meanwhile();
     test_shared_save_path();
     test_flush_quota();
+    test_failed_flush();
+    test_failed_close();
+    test_failed_fsa_close();
     test_flush_during_write();
     test_fs_status_imports();
     test_sys_config_bounds();

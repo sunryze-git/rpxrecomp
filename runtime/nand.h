@@ -171,9 +171,13 @@ struct NandFile {
     std::string host;
     bool ephemeral = false;
 
-    void sync();
-    void close();
+    // Both return 0, or the errno of the first step that failed.
+    [[nodiscard]] int sync();
+    [[nodiscard]] int close();
 };
+
+// Writes what the host still caches of a file to storage. Returns 0 or the errno.
+[[nodiscard]] int sync_descriptor(int descriptor);
 
 // What one guest process holds open and where it is. The runtime lock guards it.
 struct FsClientState {

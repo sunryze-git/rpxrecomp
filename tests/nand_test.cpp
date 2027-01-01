@@ -996,8 +996,8 @@ static void test_client_state(const fs::path &base) {
     client.close_all();
     CHECK(client.files.empty());
     NandFile closed;
-    closed.close();
-    closed.sync();
+    CHECK(closed.close() == 0);
+    CHECK(closed.sync() == 0);
 }
 
 // A write reaches the host file before it returns, so a stat or another reader sees it.

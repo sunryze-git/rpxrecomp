@@ -112,7 +112,7 @@ struct Client {
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
     ~Client() {
-        for (auto &[handle, file] : files) file.close();
+        for (auto &[handle, file] : files) fsa_sync_result(file.close()); // only logs: no request asked
         for (auto &[handle, directory] : directories) closedir(directory.handle);
     }
 };
@@ -520,8 +520,12 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
     case kGetInfoByQuery: return get_info(client, request, response);
     case kFlushQuota:
         return access_host([&] {
-            for (auto &[handle, file] : client.files) file.sync();
-            return kOk;
+            int error = 0;
+            for (auto &[handle, file] : client.files) {
+                const int failed = file.sync();
+                if (!error) error = failed;
+            }
+            return fsa_sync_result(error);
         });
     // Host directories have no transactional quotas to roll back; MCP calls this in AOC_CloseTitle.
     case kRollbackQuota: return kOk;
@@ -558,11 +562,11 @@ int32_t run(Clients &state, Client &client, uint32_t command, uint32_t request, 
         if (access_host([&] { return fstat(fileno(file->file), &info); }) != 0) return kAccessError;
         write_fs_stat(response + 4, info);
         return kOk;
-    case kFlushFile: return access_host([&] { return file->sync(), kOk; });
+    case kFlushFile: return access_host([&] { return fsa_sync_result(file->sync()); });
     }
     // CloseFile. The handle ends first: if the process exits meanwhile, the requests behind this one still run.
     auto closing = client.files.extract(handle);
-    return access_host([&] { return closing.mapped().close(), kOk; });
+    return access_host([&] { return fsa_sync_result(closing.mapped().close()); });
 }
 
 int32_t run(Clients &state, const Job &job) {

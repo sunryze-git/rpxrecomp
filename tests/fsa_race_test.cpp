@@ -97,6 +97,12 @@ void stop_if_exiting() {
     throw Exited{};
 }
 
+// The files that the host synced, those it cannot sync, and whether it held the runtime lock meanwhile.
+std::mutex g_sync_lock;
+std::multiset<std::string> g_synced;
+std::map<std::string, int> g_sync_errors;
+bool g_synced_under_lock = false;
+
 // A process with its own memory. Its threads end as it exits.
 struct Guest {
     Process process;
@@ -161,6 +167,21 @@ void (*g_on_callback)(uint32_t context, int32_t result);
 constexpr uint32_t kCallback = 0xCB000001;
 } // namespace
 
+extern "C" int fsync(int fd) {
+    std::error_code ec;
+    const std::string name = fsys::read_symlink("/proc/self/fd/" + std::to_string(fd), ec).filename();
+    std::lock_guard lock(g_sync_lock);
+    // Only the test that sets errors has no other core that could hold it.
+    if (!g_sync_errors.empty()) {
+        if (g_lock.try_lock()) g_lock.unlock();
+        else g_synced_under_lock = true;
+    }
+    g_synced.insert(name);
+    auto found = g_sync_errors.find(name);
+    if (found == g_sync_errors.end()) return 0;
+    errno = found->second;
+    return -1;
+}
 HleFunction::HleFunction(const char *name, ppc_func_t *fn) { functions()[name] = fn; }
 void log_line(const char *, ...) {}
 void fatal(const char *format, ...) {
@@ -247,6 +268,7 @@ enum Command : uint32_t {
     kFlushQuota = 0x1E,
 };
 constexpr int32_t kEndOfDir = -0x30004, kEndOfFile = -0x30005, kAlreadyExists = -0x30016, kFsaNotFound = -0x30017;
+constexpr int32_t kStorageFull = -0x3001C, kInvalidFileHandle = -0x30026, kAccessError = -0x30019;
 constexpr uint32_t kPathSize = 0x280, kQueryStat = 5, kEntryName = 0x64, kWithPosition = 1;
 constexpr uint32_t kSlots = 96;
 constexpr uint32_t kRecord = 0x100;
@@ -312,6 +334,11 @@ struct Block {
         prepare(command, file, count, position);
         const uint32_t in = command == kWriteFile ? 2 : 1;
         return call("IOS_Ioctlv", {(uint32_t)client, command, in, 3 - in, vectors()});
+    }
+    int32_t handle_async(int32_t client, uint32_t command, uint32_t file, uint32_t context) const {
+        st32(request() + 4, file);
+        return call("IOS_IoctlAsync",
+                    {(uint32_t)client, command, request(), 0x520, response(), 0x293, kCallback, context});
     }
     int32_t read_async(int32_t client, uint32_t file, int32_t position, uint32_t context) const {
         prepare(kReadFile, file, 1, position);
@@ -739,6 +766,58 @@ void test_exit() {
     }
 }
 
+// The host cannot sync a file. Its flush, the quota's and its close say so, whether the worker does them or the
+// caller. The other files are still synced, and the handle has ended.
+void test_failed_sync() {
+    for (const bool async : {false, true})
+        for (auto [error, result] : {std::pair{EIO, kAccessError}, {ENOSPC, kStorageFull}}) {
+            Session session("failed sync");
+            session.guest->process.iosu = !async;
+            const Block b = core_block(0);
+            const int32_t client = b.open();
+            std::map<std::string, uint32_t> files;
+            for (const char *name : {"good1", "bad", "good2"})
+                CHECK(files[name] = b.opened(client, kOpenFile, kVolume + name, "w"));
+            // Only IOSU, whose requests are answered at once, sees the RAM volume.
+            if (!async) CHECK(files["ram"] = b.opened(client, kOpenFile, "/vol/system_ram/ram", "w"));
+            const auto run = [&](uint32_t command, uint32_t file) {
+                if (!async) return b.handle(client, command, file);
+                CHECK(b.handle_async(client, command, file, 1) == 0);
+                const std::vector<Delivery> got = drain();
+                CHECK(got.size() == 1);
+                return got.empty() ? 0 : got[0].result;
+            };
+            {
+                std::lock_guard lock(g_sync_lock);
+                g_synced.clear();
+                g_synced_under_lock = false;
+                g_sync_errors = {{"bad", error}, {"ram", error}};
+            }
+            using Names = std::multiset<std::string>;
+            const auto synced = [] {
+                std::lock_guard lock(g_sync_lock);
+                return std::exchange(g_synced, {});
+            };
+            CHECK(run(kFlushFile, files["bad"]) == result);
+            CHECK(run(kFlushFile, files["good1"]) == 0);
+            CHECK((synced() == Names{"bad", "good1"}));
+            CHECK(run(kFlushQuota, 0) == result);
+            CHECK((synced() == Names{"bad", "good1", "good2"}));
+            const size_t descriptors = open_descriptors();
+            CHECK(run(kCloseFile, files["bad"]) == result);
+            CHECK(open_descriptors() == descriptors - 1);
+            CHECK(run(kCloseFile, files["bad"]) == kInvalidFileHandle);
+            CHECK((synced() == Names{"bad"}));
+            CHECK(run(kFlushQuota, 0) == 0);
+            files.erase("bad");
+            for (const auto &[name, file] : files) CHECK(run(kCloseFile, file) == 0);
+            CHECK(close_handle(client) == 0);
+            std::lock_guard lock(g_sync_lock);
+            CHECK(!async || !g_synced_under_lock);
+            g_sync_errors.clear();
+        }
+}
+
 // The write end of a FIFO that the guest reads.
 struct SlowFile {
     int fd = -1;
@@ -896,6 +975,7 @@ int main() {
     test_close_and_quota();
     test_async_close();
     test_exit();
+    test_failed_sync();
     test_slow_disk();
     test_exit_on_slow_disk();
 

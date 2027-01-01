@@ -1,6 +1,7 @@
 // coreinit filesystem client, backed by the virtual NAND (nand.h).
 #include "fs.h"
 #include "runtime.h"
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -375,9 +376,9 @@ HLE(FSCloseFile) {
         gate->waiters--;
     }
     sched_leave();
-    nf.close();
+    const int error = nf.close();
     sched_enter();
-    RETURN(kOk);
+    RETURN(fs_sync_result(error));
 }
 
 HLE(FSReadFile) {
@@ -606,32 +607,39 @@ Target save_target(PPCContext *c, uint32_t slot, const std::string &rel, NandInt
 
 // Writes what the process has open to storage. Writable files are unbuffered (Nand::open_file), so
 // only the host's own cache is left. The copies stay valid if the guest closes a file meanwhile, and
-// the gate lets a write that has begun finish first.
-void sync_open_files() {
+// the gate lets a write that has begun finish first. A failure does not keep the other files from storage.
+// Returns 0 or the first errno.
+int sync_open_files() {
     struct Copy {
         int descriptor;
         std::shared_ptr<FileGate> gate;
     };
     const FsClientState &client = fs_client();
     std::vector<Copy> copies;
+    int error = 0;
     for (const auto *files : {&client.files, &client.fsa_files})
         for (const auto &[handle, open] : *files) {
             if (!open.file || !open.writable || open.ephemeral) continue;
             int copy = dup(fileno(open.file));
-            if (copy < 0) continue;
+            if (copy < 0) {
+                if (!error) error = errno;
+                continue;
+            }
             // Files opened through FSA have no gate.
             auto gate = files == &client.files ? g_file_gates->at(handle) : nullptr;
             copies.push_back({copy, std::move(gate)});
         }
-    if (copies.empty()) return;
+    if (copies.empty()) return error;
     sched_leave();
     for (const Copy &copy : copies) {
         std::unique_lock<std::mutex> io;
         if (copy.gate) io = std::unique_lock(copy.gate->io_lock);
-        fsync(copy.descriptor);
+        const int failed = sync_descriptor(copy.descriptor);
+        if (!error) error = failed;
         close(copy.descriptor);
     }
     sched_enter();
+    return error;
 }
 
 } // namespace
@@ -642,15 +650,8 @@ HLE(SAVEInitSaveDir) {
     RETURN(path.status);
 }
 
-HLE(FSFlushQuota) {
-    sync_open_files();
-    RETURN(kOk);
-}
-
-HLE(SAVEFlushQuota) {
-    sync_open_files();
-    RETURN(kOk);
-}
+HLE(FSFlushQuota) { RETURN(fs_sync_result(sync_open_files())); }
+HLE(SAVEFlushQuota) { RETURN(fs_sync_result(sync_open_files())); }
 
 // (client, block, slot, free_space_out, error_mask)
 HLE(SAVEGetFreeSpaceSize) {
