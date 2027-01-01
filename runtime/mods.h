@@ -30,8 +30,12 @@ struct Mod {
 };
 bool parse_manifest(const std::string &path, const std::string &dir, Mod &out, std::string &error);
 std::string default_mods_dir(const std::string &nand_root);
-std::vector<Mod> discover_all_mods(const std::string &mods_root, std::vector<std::string> *warnings = nullptr);
-std::vector<Mod> discover_mods(const std::string &mods_root, uint64_t title_id, const std::string &program_sha256);
+// A missing folder holds no mods. Any other folder that cannot be read gives none and sets problem, a sentence
+// without its full stop.
+std::vector<Mod> discover_all_mods(const std::string &mods_root, std::string &problem,
+                                   std::vector<std::string> *warnings = nullptr);
+std::vector<Mod> discover_mods(const std::string &mods_root, uint64_t title_id, const std::string &program_sha256,
+                               std::string &problem);
 
 bool range_in_sections(const RecompSection *sections, uint32_t count, uint32_t addr, uint32_t len);
 size_t apply_data_patches(const std::vector<Mod> &mods, const RecompBundle &bundle, uint8_t *mem,

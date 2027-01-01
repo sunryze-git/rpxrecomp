@@ -258,37 +258,51 @@ std::string default_mods_dir(const std::string &nand_root) {
     if (p && *p) return p;
     return nand_root.empty() ? std::string() : nand_root + "/mods";
 }
-std::vector<Mod> discover_all_mods(const std::string &root, std::vector<std::string> *warnings) {
+std::vector<Mod> discover_all_mods(const std::string &root, std::string &problem, std::vector<std::string> *warnings) {
+    problem.clear();
     std::vector<Mod> out;
-    std::error_code ec;
-    for (fs::directory_iterator i(root, ec), end; i != end && !ec; i.increment(ec)) {
-        if (!i->is_directory(ec)) continue;
+    std::error_code ec, ignored;
+    fs::directory_iterator i(root, ec), end;
+    if (ec == std::errc::no_such_file_or_directory) return out;
+    // A folder can be listed without the permission to open what is in it.
+    if (!ec) (void)fs::status(root + "/.", ec);
+    for (; !ec && i != end; i.increment(ec)) {
         auto d = i->path();
         auto mf = d / "mod.toml";
-        if (!fs::is_regular_file(mf, ec)) {
-            ec.clear();
-            continue;
-        }
-        Mod m;
+        std::error_code unreachable;
+        const auto manifest = fs::status(mf, unreachable);
         std::string error;
-        if (!parse_manifest(mf.string(), d.string(), m, error)) {
+        if (unreachable) {
+            if (unreachable == std::errc::no_such_file_or_directory || unreachable == std::errc::not_a_directory)
+                continue;
+            error = unreachable.message();
+        } else if (!fs::is_regular_file(manifest)) continue;
+        Mod m;
+        if (!error.empty() || !parse_manifest(mf.string(), d.string(), m, error)) {
             auto message = "mods: skipping " + mf.string() + ": " + error;
             if (warnings) warnings->push_back(message);
             else std::fprintf(stderr, "%s\n", message.c_str());
             continue;
         }
         auto content = d / "content";
-        if (fs::is_directory(content, ec)) m.content_dir = content.string();
-        ec.clear();
+        if (fs::is_directory(content, ignored)) m.content_dir = content.string();
         out.push_back(std::move(m));
+    }
+    if (ec) {
+        // Keep in sync with src/mods.rs, which says the same of a build.
+        problem = "The mods folder " + root + " cannot be read because " +
+                  (ec == std::errc::permission_denied ? "its permissions are wrong"
+                                                      : "of the error \"" + ec.message() + "\"");
+        return {};
     }
     std::sort(out.begin(), out.end(),
               [](auto &a, auto &b) { return a.priority != b.priority ? a.priority < b.priority : a.id < b.id; });
     return out;
 }
 
-std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id, const std::string &program_sha256) {
-    auto out = discover_all_mods(root);
+std::vector<Mod> discover_mods(const std::string &root, uint64_t title_id, const std::string &program_sha256,
+                               std::string &problem) {
+    auto out = discover_all_mods(root, problem);
     std::erase_if(out, [title_id](const Mod &m) {
         return !m.enabled ||
                (title_id && std::find(m.title_ids.begin(), m.title_ids.end(), title_id) == m.title_ids.end());

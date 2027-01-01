@@ -10,6 +10,8 @@ class ModStore : public QObject {
     Q_PROPERTY(QString status READ status NOTIFY changed)
     Q_PROPERTY(bool succeeded READ succeeded NOTIFY changed)
     Q_PROPERTY(QStringList warnings READ warnings NOTIFY changed)
+    // Why the mods folder cannot be read, or empty. The mods in it are not known then.
+    Q_PROPERTY(QString folderProblem READ folderProblem NOTIFY changed)
 
 public:
     explicit ModStore(QObject *parent = nullptr);
@@ -18,6 +20,7 @@ public:
     QString status() const { return outcome; }
     bool succeeded() const { return success; }
     QStringList warnings() const { return problems; }
+    QString folderProblem() const { return folder_problem; }
 
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void clearStatus();
@@ -55,7 +58,7 @@ private:
     // Call before a change to a code mod of these titles.
     void keepBuilt(const QStringList &titleIds);
 
-    QString root, outcome, last_imported;
+    QString root, folder_problem, outcome, last_imported;
     QStringList problems;
     QList<QVariantMap> entries;
     QMap<QString, QString> built; // fallback for bundles without a record of their code mods

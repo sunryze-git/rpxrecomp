@@ -351,11 +351,13 @@ void ModStore::read() {
     root = QString::fromStdString(mods::default_mods_dir(NandStore::location().toStdString()));
     entries.clear();
     problems.clear();
+    std::string problem;
     std::vector<std::string> warnings;
-    for (const auto &mod : mods::discover_all_mods(root.toStdString(), &warnings)) {
+    for (const auto &mod : mods::discover_all_mods(root.toStdString(), problem, &warnings)) {
         entries << inspect(mod);
         if (mod.title_ids.empty()) warnings.push_back(mod.dir + "/mod.toml: no title_ids, so it applies to no game");
     }
+    folder_problem = QString::fromStdString(problem);
     for (const auto &warning : warnings) problems << QString::fromStdString(warning);
 }
 
@@ -378,6 +380,7 @@ QVariantList ModStore::modsForTitle(const QString &titleId) const {
 }
 
 bool ModStore::titleNeedsRebuild(const QString &titleId) const {
+    if (!folder_problem.isEmpty()) return false;
     if (const auto compiled = NandStore::compiledMods(titleId)) return *compiled != codeMods(titleId);
     const auto last = built.constFind(titleId.toLower());
     return last != built.cend() && *last != codeMods(titleId);
@@ -595,6 +598,7 @@ bool ModStore::importMod(const QString &location, const QString &fallbackTitleId
         return finish("This mod's mod.toml does not say which game it is for (title_ids)");
 
     read(); // Another open Cafe can have changed the mods.
+    if (!folder_problem.isEmpty()) return finish(folder_problem);
     if (root.isEmpty() || !QDir().mkpath(root)) return finish("Could not create the mods folder");
     const QString parent = QFileInfo(root).canonicalFilePath();
     const QString relative = QDir(source).relativeFilePath(parent);

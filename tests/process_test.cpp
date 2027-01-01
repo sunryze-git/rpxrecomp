@@ -4,6 +4,7 @@
 #include <csetjmp>
 #include <fstream>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <thread>
 
 namespace {
@@ -549,6 +550,52 @@ static void check_keyboard() {
     assert(munmap(process->mem, 1ull << 32) == 0);
 }
 
+// A title whose mods cannot be read gets no process. `running` is a title that starts one.
+static void check_unreadable_mods(const RecompBundle &bundle, Process &running) {
+    const std::string mods = getenv("RECOMP_MODS_DIR"), file = mods + "/file";
+    std::ofstream(file) << "";
+    setenv("RECOMP_MODS_DIR", file.c_str(), 1);
+    const std::string cause = "The mods folder " + file + " cannot be read because of the error \"" +
+                              std::make_error_code(std::errc::not_a_directory).message() + "\".";
+    const auto count = processes().size();
+
+    // What a start from the library checks first. The storage is free again for the next start.
+    assert(open_session_storage(nullptr) == cause);
+    std::string error;
+    const auto other = Nand::open(getenv("RECOMP_NAND"), error);
+    assert(other && error.empty());
+
+    // From a running title.
+    {
+        ProcessScope scope(&running);
+        static std::string reason;
+        static Process *ended;
+        kernel::crash_process = [](const char *message, const char *) { reason = message, ended = tls_process; };
+        assert(!create_program(&bundle) && reason == cause && ended == &running && processes().size() == count);
+        kernel::crash_process = nullptr;
+    }
+
+    // Without the library, as from the command line, the error ends the program.
+    int output[2];
+    assert(!pipe(output));
+    const pid_t child = fork();
+    if (!child) {
+        dup2(output[1], STDERR_FILENO);
+        create_program(&bundle);
+        _exit(0);
+    }
+    close(output[1]);
+    char text[1024];
+    const ssize_t size = read(output[0], text, sizeof text);
+    close(output[0]);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    assert(size > 0 && std::string(text, size_t(size)) == cause + "\n");
+
+    setenv("RECOMP_MODS_DIR", mods.c_str(), 1);
+    std::filesystem::remove(file);
+}
+
 int main() {
     check_internal_names();
     check_format_limits();
@@ -681,6 +728,7 @@ int main() {
     assert(munmap(last->mem, 1ull << 32) == 0);
     delete last;
     assert(live_locals == 1 && processes().size() == 1);
+    check_unreadable_mods(bundles[0], home);
     std::filesystem::remove_all(root);
     check_stub_limits();
     puts("process_test: ok");

@@ -104,6 +104,19 @@ int main(int argc, char **argv) {
     assert(store.setEnabled("Native", false) && store.titleNeedsRebuild(game));
     // A restart of Cafe remembers it, and that a build ended it.
     assert(ModStore().titleNeedsRebuild(game) && ModStore().titlesNeedingRebuild() == (QStringList{other, game}));
+    // Without the mods folder nothing is known of what the titles need, and a mod is not added to it.
+    {
+        assert(QFile::rename(root, root + "-away"));
+        write(root, "a file");
+        ModStore unread;
+        assert(unread.folderProblem().startsWith("The mods folder " + root + " cannot be read because") &&
+               unread.warnings().isEmpty());
+        assert(!unread.titleNeedsRebuild(game) && unread.titlesNeedingRebuild().isEmpty());
+        assert(!unread.importMod(native) && unread.status() == unread.folderProblem());
+        assert(QFile::remove(root) && QFile::rename(root + "-away", root));
+        unread.refresh();
+        assert(unread.folderProblem().isEmpty() && unread.titleNeedsRebuild(game));
+    }
     // Another open Cafe sees it when it looks again, before a game starts, and keeps what this one recorded.
     {
         ModStore second;

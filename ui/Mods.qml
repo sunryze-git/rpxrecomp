@@ -50,6 +50,8 @@ Column {
     readonly property int enabledCount: items.filter(item => item.enabled && !item.otherVersion).length
     readonly property bool needsRebuild: revision >= 0 && titleId.length > 0 && ModStore.titleNeedsRebuild(titleId)
     onTitleIdChanged: confirmingId = ""
+    // Another program can have changed the mods folder.
+    Component.onCompleted: ModStore.refresh()
     // How adding or removing a mod went is for this visit.
     Component.onDestruction: ModStore.clearStatus()
     Keys.onPressed: event => {
@@ -65,7 +67,7 @@ Column {
         ControlLabel {
             width: Math.max(0, tools.x - Theme.s3)
             anchors.verticalCenter: parent.verticalCenter
-            text: page.items.length === 0 ? "No mods" : page.enabledCount + " of " + page.items.length + " enabled"
+            text: ModStore.folderProblem ? "" : page.items.length === 0 ? "No mods" : page.enabledCount + " of " + page.items.length + " enabled"
             color: Theme.muted
             font.pixelSize: Theme.tBody
             font.features: { "tnum": 1 }
@@ -247,7 +249,8 @@ Column {
     Item {
         readonly property bool toggleEcho: ModStore.succeeded
             && (ModStore.status.startsWith("Enabled ") || ModStore.status.startsWith("Disabled "))
-        visible: ModStore.status.length > 0 && !toggleEcho
+        // The card below says what is wrong with the mods folder.
+        visible: ModStore.status.length > 0 && !toggleEcho && ModStore.status !== ModStore.folderProblem
         width: parent.width
         implicitHeight: visible ? statusCard.implicitHeight + Theme.s3 : 0
 
@@ -259,7 +262,7 @@ Column {
     }
 
     BodyText {
-        visible: page.items.length === 0 && !page.locked
+        visible: page.items.length === 0 && !page.locked && !ModStore.folderProblem
         topPadding: Theme.s3
         text: "Find mods on the internet, or add a mod folder or a Cemu graphic pack. You can also drop one on this window."
     }
@@ -486,9 +489,9 @@ Column {
         text: "Changes apply the next time you start this game."
     }
 
-    // Styled invalid-manifest warning callout.
+    // What is wrong with the mods folder, or with the manifests in it.
     Item {
-        visible: ModStore.warnings.length > 0
+        visible: ModStore.folderProblem.length > 0 || ModStore.warnings.length > 0
         width: parent.width
         implicitHeight: visible ? warningCard.implicitHeight + Theme.s5 : 0
 
@@ -512,7 +515,9 @@ Column {
 
                 Text {
                     width: parent.width
-                    text: "Cafe skipped these folders in the mods folder. Fix the line named here, or remove the folder."
+                    text: ModStore.folderProblem ? ModStore.folderProblem + "."
+                        : "Cafe skipped these folders in the mods folder. Fix the line named here, or remove the folder."
+                    textFormat: Text.PlainText
                     color: Theme.danger
                     font.pixelSize: Theme.tBody
                     font.weight: Font.DemiBold

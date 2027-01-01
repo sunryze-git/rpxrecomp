@@ -707,6 +707,27 @@ int main(int argc, char **argv) {
     press(Qt::Key_Return);
     CHECK(modFolders() == QStringList({"Faster", "Slower"}) && !find("Extra") && find("Faster"));
 
+    // A mods folder that cannot be read is named in place of the mods, until it can be read again.
+    {
+        const QString folder = base + "/nand/mods";
+        open(0);
+        CHECK(QFile::rename(folder, folder + "-away"));
+        write(folder, "a file");
+        settings(kFirst);
+        CHECK(find("The mods folder " + folder + " cannot be read because of the error \"Not a directory\"."));
+        CHECK(!find("No mods") && !find("Faster") && find("Find mods"));
+        // Adding a mod fails for the same cause, which is not shown twice.
+        auto *store = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
+        CHECK(!store->importMod(folder + "-away/Faster") && store->status() == store->folderProblem());
+        QTest::qWait(50);
+        CHECK(!find(store->status()) && find(store->folderProblem() + "."));
+        press(Qt::Key_Escape);
+        CHECK(!find("Find mods"));
+        CHECK(QFile::remove(folder) && QFile::rename(folder + "-away", folder));
+        settings(kFirst);
+        CHECK(find("Faster") && find("1 of 1 enabled"));
+    }
+
     // The log and its buttons are reached and scrolled with the arrow keys alone.
     auto *logs = window.engine()->singletonInstance<LogModel *>("Cafe.Ui", "LogModel");
     const auto print = [](int lines) {
@@ -1680,6 +1701,20 @@ int main(int argc, char **argv) {
           !find("Copy"));
     press(Qt::Key_Return);
     CHECK(!find("Close") && started.size() == 2);
+
+    // Nor can a game start without its mods when their folder cannot be read. Trying again starts it.
+    const QString unreadable = "The mods folder /games/mods cannot be read because its permissions are wrong.";
+    session->launch(kFirst, "First");
+    session->returned(unreadable);
+    QTest::qWait(50);
+    CHECK(find("First could not start") && find(unreadable) && focused() == "Try again");
+    press(Qt::Key_Return);
+    CHECK(!find("Try again") && session->starting() && started.size() == 4 && started.last() == kFirst);
+    session->returned(unreadable);
+    CHECK(find(unreadable) && focused() == "Try again");
+    press(Qt::Key_Escape);
+    CHECK(!find("Try again") && focused() == "Play" && !session->starting());
+    started.resize(2);
 
     // A ready game starts from the library while another game compiles in the background.
     hold_build(true);

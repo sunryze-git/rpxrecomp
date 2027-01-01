@@ -1073,8 +1073,48 @@ std::vector<VerifiedRpx> load_sources(const RecompBundle &bundle) {
     return sources;
 }
 
+// Loads the mods of a new process's title. Returns why they cannot be read, or nothing.
+std::string load_mods(Process &process) {
+    const RecompBundle &bundle = *process.bundle;
+    if (!bundle.title_id) return {};
+    const auto root = mods::default_mods_dir(nand().root_directory());
+    if (root.empty()) return {};
+    const char *program = bundle.module_count ? bundle.modules[0].sha256 : nullptr;
+    std::string problem;
+    auto enabled = mods::discover_mods(root, bundle.title_id, program ? program : "", problem);
+    if (!problem.empty()) return problem + ".";
+    if (enabled.empty()) return {};
+    std::vector<std::string> overlays;
+    for (const auto &mod : enabled)
+        if (!mod.content_dir.empty()) overlays.push_back(mod.content_dir);
+    if (!overlays.empty()) nand().set_content_overlays(bundle.title_id, std::move(overlays));
+    process.mods = std::make_shared<mods::Session>();
+    process.exiting.on_exit = shutdown_mods;
+    process.mods->activate_for_bundle(bundle, process.mem, process.code_table, process.code_base, process.code_size,
+                                      std::move(enabled));
+    static const int cleanup = std::atexit([] {
+        for (auto *p : processes()) shutdown_mods(*p);
+    });
+    (void)cleanup;
+    return {};
+}
+
+// Opens the storage for a run from the library, if the mods in it can be read. Returns what went wrong, or
+// nothing. A game that another one starts is checked in create_program.
+std::string open_session_storage(const RecompBundle *program) {
+    if (auto error = acquire_console_storage(bundle_file(program)); !error.empty()) return error;
+    if (program && !program->title_id) return {};
+    std::string problem;
+    std::vector<std::string> ignored; // load_mods prints them
+    mods::discover_all_mods(mods::default_mods_dir(nand().root_directory()), problem, &ignored);
+    if (problem.empty()) return {};
+    storage->release_storage();
+    return problem + ".";
+}
+
 // A process for a recompiled program, mapped and bound but not started. Needs the runtime lock
-// once other processes run.
+// once other processes run. Null while an ended process in its slot still stops, or when its mods cannot be
+// read, which ends the run.
 Process *create_program(const RecompBundle *bundle) {
     // A new process takes the address space of an ended one in its slot. Wait until its threads
     // and contexts have stopped and release its renderer state before unmapping.
@@ -1098,7 +1138,7 @@ Process *create_program(const RecompBundle *bundle) {
     process->recoverable = kernel::crash_process != nullptr;
     process->sources = std::move(sources);
     process->mem = reserve_guest_memory(bundle->mem_base);
-    ProcessScope scope(process);
+    std::optional<ProcessScope> scope(std::in_place, process);
     map_sections(*bundle);
     build_code_table(*process);
     *bundle->gather_pipes = process->gather;
@@ -1110,26 +1150,15 @@ Process *create_program(const RecompBundle *bundle) {
     if (kernel::runs_coreinit()) kernel::map_coreinit_memory(data_start);
     else memory_init(data_start);
     bind_imports(*process);
-    if (bundle->title_id) {
-        auto root = mods::default_mods_dir(nand().root_directory());
-        if (root.empty()) return process;
-        const char *program = bundle->module_count ? bundle->modules[0].sha256 : nullptr;
-        auto enabled = mods::discover_mods(root, bundle->title_id, program ? program : "");
-        if (enabled.empty()) return process;
-        std::vector<std::string> overlays;
-        for (const auto &mod : enabled)
-            if (!mod.content_dir.empty()) overlays.push_back(mod.content_dir);
-        if (!overlays.empty()) nand().set_content_overlays(bundle->title_id, std::move(overlays));
-        process->mods = std::make_shared<mods::Session>();
-        process->exiting.on_exit = shutdown_mods;
-        process->mods->activate_for_bundle(*bundle, process->mem, process->code_table, process->code_base,
-                                           process->code_size, std::move(enabled));
-        static const int cleanup = std::atexit([] {
-            for (auto *p : processes()) shutdown_mods(*p);
-        });
-        (void)cleanup;
-    }
-    return process;
+    const std::string problem = load_mods(*process);
+    if (problem.empty()) return process;
+    scope.reset();
+    platform::unmap(process->mem, 1ull << 32);
+    delete process;
+    // crash_process ends the running process, of which a run that only starts has none.
+    if (!tls_process || !kernel::crash_process) fatal("%s", problem.c_str());
+    kernel::crash_process(problem.c_str(), "");
+    return nullptr;
 }
 
 // The whole system: root, the OS title's supervisor, and the recompiled titles it starts.
@@ -1555,10 +1584,9 @@ struct PlaySession {
         report.clear();
         g_coldboot_choice = program ? 0 : id;
         worker = std::thread([this, program] {
-            const std::string path = bundle_file(program);
-            auto problem = isolate_title(path, true);
+            auto problem = isolate_title(bundle_file(program), true);
             if (problem.empty() && !parked && !iosu::park()) problem = "The console is still busy. Try again.";
-            if (problem.empty()) problem = acquire_console_storage(path);
+            if (problem.empty()) problem = open_session_storage(program);
             if (!problem.empty()) {
                 g_coldboot_choice = 0;
                 active = false;

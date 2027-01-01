@@ -107,7 +107,9 @@ void recomp_mod_shutdown(void) {
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 #include <thread>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 static int failures;
@@ -123,6 +125,40 @@ static void write(const fs::path &p, const std::string &s) {
     fs::create_directories(p.parent_path());
     std::ofstream f(p);
     f << s;
+}
+
+// Only a missing folder holds no mods. Any other one that cannot be read is named with the cause.
+static void test_unreadable_folder(const fs::path &root) {
+    const fs::path folder = root / "mods";
+    std::string problem = "left from before";
+    const auto found = [&] { return mods::discover_all_mods(folder.string(), problem).size(); };
+    CHECK(!found() && problem.empty());
+    write(folder, "");
+    const auto cause = std::make_error_code(std::errc::not_a_directory).message();
+    CHECK(!found() &&
+          problem == "The mods folder " + folder.string() + " cannot be read because of the error \"" + cause + "\"");
+    fs::remove(folder);
+    write(folder / "one/mod.toml", "[mod]\n");
+    write(folder / "two/mod.toml", "[mod]\n");
+    CHECK(found() == 2 && problem.empty());
+    if (geteuid() != 0) { // root reads them all
+        // Without the first, the folder cannot be listed. Without the second, nothing in it can be opened.
+        for (const int mode : {0300, 0400, 0}) {
+            fs::permissions(folder, fs::perms(mode));
+            CHECK(!found() && problem == "The mods folder " + folder.string() +
+                                             " cannot be read because its permissions are wrong");
+            CHECK(mods::discover_mods(folder.string(), 0, "", problem).empty() && !problem.empty());
+        }
+        fs::permissions(folder, fs::perms::owner_all);
+        // One mod that cannot be reached is named, and the others stay.
+        fs::permissions(folder / "one", fs::perms::none);
+        std::vector<std::string> warnings;
+        CHECK(mods::discover_all_mods(folder.string(), problem, &warnings).size() == 1 && problem.empty());
+        CHECK(warnings == std::vector{"mods: skipping " + (folder / "one/mod.toml").string() + ": " +
+                                      std::make_error_code(std::errc::permission_denied).message()});
+        fs::permissions(folder / "one", fs::perms::owner_all);
+    }
+    fs::remove_all(folder);
 }
 
 static void set_mods_dir(const char *value) {
@@ -384,16 +420,17 @@ code_hooks = ["0x02002000", "02001000"]
     write(root / "gamma" / "mod.toml", "[mod]\npriority = 1\n");
     write(root / "disabled" / "mod.toml", "[mod]\nenabled = false\n");
     fs::create_directories(root / "disabled/content");
+    std::string problem;
     std::vector<std::string> warnings;
-    auto all = mods::discover_all_mods(root.string(), &warnings);
+    auto all = mods::discover_all_mods(root.string(), problem, &warnings);
     CHECK(warnings.size() == 2);
     CHECK(all.size() == 4 && all[0].id == "alpha" && all[1].id == "beta" && all[2].id == "disabled" &&
           !all[2].enabled && all[2].content_dir == (root / "disabled/content").string() && all[3].id == "gamma");
-    auto found = mods::discover_mods(root.string(), 0x0005000012345678ULL, program);
+    auto found = mods::discover_mods(root.string(), 0x0005000012345678ULL, program, problem);
     CHECK(found.size() == 2 && found[0].id == "alpha" && found[1].id == "beta");
     // Another version of the title leaves out the mod that names its program.
     for (const char *other : {"", "00"}) {
-        found = mods::discover_mods(root.string(), 0x0005000012345678ULL, other);
+        found = mods::discover_mods(root.string(), 0x0005000012345678ULL, other, problem);
         CHECK(found.size() == 1 && found[0].id == "beta");
     }
     CHECK(mods::default_mods_dir("/nand") == "/nand/mods");
@@ -401,6 +438,7 @@ code_hooks = ["0x02002000", "02001000"]
     set_mods_dir("/custom/mods");
     CHECK(mods::default_mods_dir("/nand") == "/custom/mods");
     set_mods_dir("");
+    test_unreadable_folder(root / "unreadable");
     if (failures) return 1;
     fs::remove_all(root, ec);
     std::puts("mods_test: all checks passed");
