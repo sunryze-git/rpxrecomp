@@ -701,7 +701,10 @@ build/recomp/host/cafe build/recomp/bundles/demo
 ```
 
 Opening Cafe without arguments also lists these bundles by RPX name. Each starts directly
-without a NAND title installation. List extra RPLs after the RPX as described in
+without a NAND title installation, root or IOSU. Without IOSU, a program cannot read console settings
+such as the language, or turn off screen dimming and auto power-down.
+
+List extra RPLs after the RPX as described in
 [Libraries loaded at run time](#libraries-loaded-at-run-time).
 
 #### Homebrew tests

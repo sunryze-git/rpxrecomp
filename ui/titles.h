@@ -43,6 +43,8 @@ public:
     static bool contains(uint64_t id);
     // Whether the host can start the title now.
     static bool ready(uint64_t id);
+    // Whether the title is a program of its own, without a title ID in the NAND.
+    static bool standalone(uint64_t id);
     // Whether the NAND holds the title.
     static bool installed(uint64_t id);
     // The title's iconTex.tga as an image, or a null image.

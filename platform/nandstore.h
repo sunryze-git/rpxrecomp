@@ -260,6 +260,8 @@ public:
     static inline std::function<void()> onTitlesBuilt;
     // Whether the library can start a title (id in hex) as it is. Set by the interface.
     static inline std::function<bool(const QString &)> isReady;
+    // Whether a title (id in hex) is a standalone program, which runs without IOSU and root. Set by the interface.
+    static inline std::function<bool(const QString &)> isStandalone;
     // A title's name from the library or its meta.xml, or empty. Set by the interface.
     static inline std::function<QString(const QString &)> nameOf;
     // The environment to prepare a game's shaders in (id in hex), or nothing to leave them out. Set by the interface.
@@ -404,6 +406,8 @@ private:
     void buildParts(const QString &job, const QStringList &parts, const QString &failed, std::function<void()> then);
     // The parts every title needs that cannot run yet, and why setup.sh cannot build parts, or empty.
     QStringList missingCore() const;
+    // Those that a title lacks. A standalone program needs none.
+    QStringList missingFor(const QString &id) const;
     // place: where the page that shows this has the dump and the firmware.
     QString partsBlocked(const QStringList &parts, const QString &place = "on the Storage page") const;
     // Ends building system apps: well only when all of `parts` can run.

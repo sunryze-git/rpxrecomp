@@ -113,6 +113,12 @@ int main() {
     write(games + "50505050/code/game.rpx", "rpx");
     TitleLibrary::reload();
     assert(TitleLibrary::ready(0x0005000050505050ULL));
+    // A program of its own can start without being in the NAND.
+    static const CafeUiTitle alone[] = {{0x0005000010101d00ULL, metaABytes.constData(), ""}, {UINT64_MAX, "", "demo"}};
+    host.rescan = [](void *, const CafeUiTitle **titles, uint32_t *count) { *titles = alone, *count = 2; };
+    TitleLibrary::reload();
+    assert(TitleLibrary::ready(UINT64_MAX) && TitleLibrary::standalone(UINT64_MAX));
+    assert(!TitleLibrary::standalone(0x0005000010101d00ULL) && !TitleLibrary::standalone(0x0005000050505050ULL));
     // Without the NAND nothing is left to start, so the library shows the setup guide.
     assert(QDir(nand).removeRecursively());
     static const CafeUiTitle compiled[] = {{0x0005000010101d00ULL, "", ""}, {0x0005000050505050ULL, "", ""}};

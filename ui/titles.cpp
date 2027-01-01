@@ -174,6 +174,10 @@ bool TitleLibrary::ready(uint64_t id) {
                                [id](const Entry &entry) { return entry.id == id && entry.state == State::Ready; });
 }
 
+bool TitleLibrary::standalone(uint64_t id) {
+    return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id && entry.standalone; });
+}
+
 bool TitleLibrary::contains(uint64_t id) {
     return std::ranges::any_of(entries(), [id](const Entry &entry) { return entry.id == id; });
 }

@@ -552,6 +552,10 @@ QStringList NandStore::missingCore() const {
     return missing;
 }
 
+QStringList NandStore::missingFor(const QString &id) const {
+    return isStandalone && isStandalone(id) ? QStringList() : missingCore();
+}
+
 QString NandStore::partsBlocked(const QStringList &parts, const QString &place) const {
     if (setup.isEmpty()) return "scripts/setup.sh was not found in " + repo;
     if (parts.contains("root") && !dump_builds && !QFileInfo(root + "/slc/" + root_program).isFile())
@@ -1785,7 +1789,7 @@ void NandStore::tryLaunchReady() {
     if (job.kind != "play" || job.outdated || job.id == jobs.active.id) return;
     if (!command.subject && !(command.system_apps_only && job.id.startsWith("00050000"))) return;
     recheck();
-    if ((isReady && !isReady(job.id)) || !missingCore().isEmpty()) return;
+    if ((isReady && !isReady(job.id)) || !missingFor(job.id).isEmpty()) return;
     jobs.remove(job.key);
     jobs.launch = 0;
     emit changed();
@@ -1805,7 +1809,7 @@ void NandStore::startPlay(const JobManager::Job &job) {
                           ". Cafe's system files changed while a title runs. Stop it, then press Play.",
                       false);
     const auto launch = [this, name] { finish(name + " is ready to play.", true); };
-    if (ready && missingCore().isEmpty()) {
+    if (ready && missingFor(id).isEmpty()) {
         if (for_running) return launch();
         const bool requested = jobs.launch == job.key;
         if (requested) jobs.launch = 0;

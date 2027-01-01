@@ -1920,6 +1920,33 @@ int main(int argc, char **argv) {
     assert(!importer.busy() && !importer.succeeded() &&
            message.startsWith("Cafe's system files need compiling first."));
 
+    // A standalone program runs without the system files, whether they are missing or outdated. A console
+    // title that is compiled still needs them.
+    const QString homebrew = "ffffffffffffffff";
+    NandStore::isStandalone = [&](const QString &id) { return id == homebrew; };
+    compiled = true;
+    logged.readAll();
+    launched.clear();
+    for (const bool outdated : {false, true}) {
+        if (outdated)
+            bundles = {{CAFE_UI_BUNDLE_IOSU, "/iosu/iosu.so", "old"}, {CAFE_UI_BUNDLE_ROOT, "/root/app.so", "old"}};
+        importer.play(homebrew, "demo");
+        assert(!importer.busy() && launched == QStringList(homebrew));
+        importer.play(gambit, "Gambit");
+        assert(!importer.busy() && !importer.succeeded() && launched == QStringList(homebrew) &&
+               message.startsWith("Cafe's system files need compiling first."));
+        // Nor does it wait for a game that compiles.
+        importer.rebuildTitle(gambit, "Gambit");
+        importer.play(homebrew, "demo");
+        assert(importer.busy() && launched == QStringList({homebrew, homebrew}));
+        waiting.exec();
+        assert(launched.size() == 2 && logged.readAll().count("title build ") == 1);
+        launched.clear();
+    }
+    bundles.clear();
+    launched = {gambit, gambit};
+    NandStore::isStandalone = {};
+
     // The parts that cannot run are the only ones setup.sh builds, before the title.
     write(scratch.path() + "/repo/scripts/system-titles.txt",
           "# comment\nmenu:00050010/10040?00::Wii U Menu\nset:00050010/10047100::System Settings\n"
