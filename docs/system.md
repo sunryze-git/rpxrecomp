@@ -131,6 +131,10 @@ original arguments.
 - **Missing programs.** A stand-in takes the foreground for the HOME Menu or an applet without a recompiled
   program and returns it to the title that asked. It keeps the foreground of a game or the Wii U Menu for 100 ms,
   since coreinit's memory driver does not survive an acquire that follows its release at once.
+- **What the HOME Menu was to open.** Most sysapp calls that open an app switch to the HOME Menu and leave the
+  request at the end of the copy data: `switch_app` with an applet's name, or `sys:launch_title` with a title ID,
+  then `mode`. Without a HOME Menu the kernel reads it, so that Cafe can name the app. The tags were recorded by
+  calling the exports of sysapp (SDK 21211) and reading the bytes they append.
 
 #### Menu and titles
 

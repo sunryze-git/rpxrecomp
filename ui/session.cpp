@@ -21,16 +21,28 @@ QString name_of(uint64_t id) {
     return name.isEmpty() ? catalog::titleId(id) : name;
 }
 
-// Why a title without a program did not open, and how to get it.
-QString uncompiled_cause(uint64_t id) {
-    const QString name = name_of(id);
-    if (!TitleLibrary::installed(id)) return name + QStringLiteral(" is not in the console storage.");
+// What is wrong with a title without a program, and how to get it. Empty for one that Cafe cannot run.
+QString uncompiled_problem(uint64_t id) {
+    if (!TitleLibrary::installed(id)) return QStringLiteral("is not in the console storage.");
     for (const auto &title : NandStore::systemTitles()) {
         if (title.id.toULongLong(nullptr, 16) != id) continue;
-        if (!title.installed) return name + " is missing " + NandStore::missingSystemProgram(title.id) + ".";
-        return name + QStringLiteral(" is not compiled. Build it on the Storage page.");
+        if (!title.installed) return "is missing " + NandStore::missingSystemProgram(title.id) + ".";
+        return QStringLiteral("is not compiled. Build it on the Storage page.");
     }
-    return QStringLiteral("Cafe cannot run %1.").arg(name);
+    return {};
+}
+
+// Why a title without a program did not open.
+QString uncompiled_cause(uint64_t id) {
+    const QString problem = uncompiled_problem(id);
+    return problem.isEmpty() ? QStringLiteral("Cafe cannot run %1.").arg(name_of(id)) : name_of(id) + " " + problem;
+}
+
+// Why an app that HOME Menu opens did not open. wanted is 0 when it is not known.
+QString needs_home_menu(uint64_t wanted, uint64_t home_menu) {
+    const QString problem = uncompiled_problem(home_menu);
+    return (wanted ? name_of(wanted) : QStringLiteral("This")) + " needs " + name_of(home_menu) +
+           (problem.isEmpty() ? QStringLiteral(".") : ", which " + problem);
 }
 } // namespace
 
@@ -96,13 +108,11 @@ void Session::returned(const QString &error, const QString &report, const QStrin
     emit returnedToLibrary(error);
 }
 
-void Session::missing(uint64_t id, bool homePressed) {
+void Session::missing(uint64_t id, bool homePressed, uint64_t wanted) {
     if (homePressed) emit menuRequested();
     if (!id) return;
-    // The Wii U Menu asks for HOME Menu first when the player opens some apps. Which app is not known here.
-    const bool wanted_by_title = !homePressed && is_home_menu(id);
-    emit notice((wanted_by_title ? QStringLiteral("Opening this needs HOME Menu. ") : QString()) +
-                uncompiled_cause(id));
+    // The Wii U Menu asks for HOME Menu first when the player opens some apps.
+    emit notice(!homePressed && is_home_menu(id) ? needs_home_menu(wanted, id) : uncompiled_cause(id));
 }
 
 void Session::compile(uint64_t id) {

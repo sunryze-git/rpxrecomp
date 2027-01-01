@@ -20,7 +20,7 @@ bool kernel::has_home_menu() { return g_home_menu; }
 uint64_t kernel::home_menu_title() { return kHomeMenuTitle; }
 bool kernel::system_mode() { return g_system; }
 void iosu::press_home_button(const Process &) { g_home_presses++; }
-void display::missing_title(uint64_t title, bool home_pressed) { g_missing.push_back({title, home_pressed}); }
+void display::missing_title(uint64_t title, bool home_pressed, uint64_t) { g_missing.push_back({title, home_pressed}); }
 void log_line(const char *, ...) {}
 void sched_enter() {}
 void sched_leave() {}

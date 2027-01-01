@@ -15,7 +15,8 @@ void cafe_ui_quit();
 void cafe_ui_frame_ready();
 // Any thread. A title that has no recompiled program was to open. home_pressed: the player pressed HOME for
 // it, which opens the menu. Otherwise the running title asked for it. An id of 0 names none.
-void cafe_ui_missing_title(uint64_t id, bool home_pressed);
+// wanted: the app that the title asked the HOME Menu to open, or 0.
+void cafe_ui_missing_title(uint64_t id, bool home_pressed, uint64_t wanted);
 // Any thread. Asks the window to compile a title that the running one starts, which CafeUiHost::compiled
 // answers. False if the window has closed.
 bool cafe_ui_compile_title(uint64_t id);

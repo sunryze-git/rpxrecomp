@@ -176,7 +176,7 @@ struct CafeFrontend {
     void (*frame_ready)();
     int (*input_target)();
     void (*key)(int, bool, bool);
-    void (*missing_title)(uint64_t, bool);
+    void (*missing_title)(uint64_t, bool, uint64_t);
     bool (*compile_title)(uint64_t);
     void (*returned)(const char *message, const char *report);
 };

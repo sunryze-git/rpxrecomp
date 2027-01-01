@@ -61,7 +61,8 @@ public:
     void returned(const QString &error, const QString &report = {}, const QString &crashed = {});
     Q_INVOKABLE void stop();
     // A title that is not compiled was to open (cafe_ui_missing_title). The running one goes on without it.
-    void missing(uint64_t id, bool homePressed);
+    // wanted is the app that needs it when it is HOME Menu, or 0.
+    void missing(uint64_t id, bool homePressed, uint64_t wanted = 0);
     // The running title starts one that is not compiled and waits for it (cafe_ui_compile_title).
     void compile(uint64_t id);
     // How compiling it ended. The running title goes on. Nothing when none waits.

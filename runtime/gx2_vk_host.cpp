@@ -569,9 +569,9 @@ void returned(const char *message, const char *report) {
     if (!loop.quit && loop.ui && loop.ui->returned) loop.ui->returned(message, report);
 }
 
-void missing_title(uint64_t title, bool home_pressed) {
+void missing_title(uint64_t title, bool home_pressed, uint64_t wanted) {
     std::lock_guard guard(loop.mutex);
-    if (loop.ui) loop.ui->missing_title(title, home_pressed);
+    if (loop.ui) loop.ui->missing_title(title, home_pressed, wanted);
 }
 
 kernel::Compiled compile_title(uint64_t title) {

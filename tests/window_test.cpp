@@ -1432,9 +1432,12 @@ int main(int argc, char **argv) {
         session->missing(id, false);
         QTest::qWait(50);
         CHECK(!find("Resume") &&
-              find(qPrintable(QString("Opening this needs HOME Menu. %1 is not in the console storage.")
-                                  .arg(id, 16, 16, QChar('0')))));
+              find(qPrintable(
+                  QString("This needs %1, which is not in the console storage.").arg(id, 16, 16, QChar('0')))));
     }
+    session->missing(0x000500301001010A, false, 0x000500301001210A);
+    QTest::qWait(50);
+    CHECK(!find("Resume") && find("000500301001210a needs 000500301001010a, which is not in the console storage."));
 
     // The running title starts a game that is not compiled. It is compiled at once, over the held picture, and
     // the running title hears how that went. No new run starts.

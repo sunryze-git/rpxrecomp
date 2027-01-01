@@ -1452,9 +1452,10 @@ void start_console(const RecompBundle *bundle) {
         static const auto *root_program = load_program(program_path(system_directory("RECOMP_ROOT", "root")));
         bundle = root_program;
         find_titles(true);
-        kernel::boot_system({load_title, start_program, coldboot_title, show_process, has_title, default_title,
-                             [](uint64_t title_id) { display::missing_title(title_id, false); }, display::leave,
-                             compile_title, uncompiled_title});
+        kernel::boot_system(
+            {load_title, start_program, coldboot_title, show_process, has_title, default_title,
+             [](uint64_t title_id, uint64_t wanted) { display::missing_title(title_id, false, wanted); },
+             display::leave, compile_title, uncompiled_title});
     }
     // IOSU and the timer can already be running on subsequent launches.
     sched_enter();

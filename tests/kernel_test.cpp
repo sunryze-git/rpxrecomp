@@ -559,6 +559,7 @@ bool started(Process &process) { return std::find(g_started.begin(), g_started.e
 // opened, and how often the run was asked to end.
 uint64_t g_shown_title;
 std::vector<uint64_t> g_missing;
+uint64_t g_wanted; // the app that a missing HOME Menu was to open
 int g_leaves = 0;
 uint64_t g_uncompiled;
 // How the loader answers a launch that needs a compile, which it is asked without the runtime lock.
@@ -723,7 +724,11 @@ void test_launch() {
     sched_enter();
     kernel::boot_system({load, start, [] { return kSettingsTitle; },
                          [](Process *) { g_shown_title = kernel::master_title(); }, has_title,
-                         [] { return kMenuTitle; }, [](uint64_t title) { g_missing.push_back(title); },
+                         [] { return kMenuTitle; },
+                         [](uint64_t title, uint64_t wanted) {
+                             g_missing.push_back(title);
+                             g_wanted = wanted;
+                         },
                          [] { g_leaves++; }, compile, [](uint64_t id) { g_uncompiled = id; }});
     CHECK(kernel::has_home_menu());
     sched_leave();
@@ -831,18 +836,58 @@ void test_launch() {
     }
 }
 
-// The title asks for a HOME Menu that has no program. The interface hears of it, and the title goes on.
-void test_home_menu_missing() {
-    g_home_menu_available = false;
-    CHECK(!kernel::has_home_menu() && g_missing.empty());
+// The running title asks for a HOME Menu that has no program, with this copy data. The interface hears of it
+// and of the app it was to open, and the title goes on.
+void check_home_menu_missing(std::string_view request, uint64_t wanted) {
+    {
+        ProcessScope scope(&g_settings);
+        constexpr uint32_t kCopyData = kernel::kBucketBase + kernel::kBucketFreeAreaSize;
+        st32(kCopyData, request.size());
+        memcpy(MEM(kCopyData + 4), request.data(), request.size());
+    }
+    g_missing.clear();
+    g_wanted = ~0ull;
     CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0);
-    CHECK(g_missing == std::vector<uint64_t>{kHomeMenuTitle});
+    CHECK(g_missing == std::vector<uint64_t>{kHomeMenuTitle} && g_wanted == wanted);
     CHECK(message(g_settings) == kernel::kRelease);
     release_on_three_cores(g_settings);
     g_workers.back().join();
     CHECK(message(g_settings) == kernel::kAcquire && message(g_settings) == kernel::kNoMessage);
     CHECK(result(g_settings, 0x6A) == 0);
     CHECK(!g_settings.exiting && !g_leaves);
+}
+
+void test_home_menu_missing() {
+    using namespace std::string_literals;
+    g_home_menu_available = false;
+    CHECK(!kernel::has_home_menu() && g_missing.empty());
+    // What sysapp sends: the caller's own arguments, then the request.
+    const std::string caller = "\0\x05\0\x10\x10\x04\x01\0<sys:caller_id size=8><sys:pack size=29>"s;
+    const std::string overlay = "\0\0\0\2<mode size=4>"s;
+    check_home_menu_missing(caller + "Browser<switch_app size=7>" + overlay, kBrowserTitle);
+    check_home_menu_missing(caller + "DownloadMgr<switch_app size=11>" + overlay, kDownloadManagementTitle);
+    check_home_menu_missing(caller + "\0\x05\0\x10\x10\x04\x71\0<sys:launch_title size=8>\0\0\0\7<mode size=4>"s,
+                            kSettingsTitle);
+    check_home_menu_missing(caller + "\0\0\0\x0b<mode size=4>"s, 0x000500101004D200);
+    // Requests that open no app, or name none that is known.
+    check_home_menu_missing("", 0);
+    check_home_menu_missing(caller + "\0\0\0\4<mode size=4>"s, 0);
+    check_home_menu_missing(caller + "Other<switch_app size=5>" + overlay, 0);
+    // An earlier request among the caller's arguments is not this one.
+    check_home_menu_missing("Browser<switch_app size=7>" + overlay + caller + "\0\0\0\4<mode size=4>"s, 0);
+    // A title can write anything there.
+    for (const std::string &bad :
+         {"Browser<switch_app size=7>"s, "<mode size=4>"s, "Browser<switch_app size=7><mode size=0>"s,
+          "Browser<switch_app size=99>" + overlay, "Browser<switch_app size=-7>" + overlay,
+          "Browser<switch_app size=7x>" + overlay, "Browser<switch_app>" + overlay,
+          "\x05<sys:launch_title size=1>" + overlay, "mode size=4>"s, ">"s})
+        check_home_menu_missing(bad, 0);
+    {
+        ProcessScope scope(&g_settings);
+        st32(kernel::kBucketBase + kernel::kBucketFreeAreaSize, 0xFFFFFFFF);
+    }
+    g_wanted = ~0ull;
+    CHECK(result(g_settings, 0x2A, {kernel::kTargetHomeMenu, 0, 0}) == 0 && g_wanted == 0);
 }
 
 // A sysapp launch from the master (B-root 11.3): the master switches to the HOME Menu, which the

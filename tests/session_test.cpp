@@ -21,7 +21,8 @@ int main(int argc, char **argv) {
     write(data.path() + "/repo/scripts/system-titles.txt",
           "menu:00050010/10040?00::Wii U Menu\nfrd:00050030/1001510a:--slot overlay:Friend List\n"
           "set:00050010/10047?00::System Settings\n"
-          "hbm:00050030/1001010a:--slot hbm:HOME Menu\nmanual:00050030/1001710a:--slot overlay:Manual\n");
+          "hbm:00050030/1001010a:--slot hbm:HOME Menu\nmanual:00050030/1001710a:--slot overlay:Manual\n"
+          "browser:00050030/10012?0a:--slot overlay:Internet Browser\n");
     const auto install = [&](const char *title) {
         write(data.path() + "/nand/mlc/sys/title/" + title + "/code/app.rpx", "rpx");
     };
@@ -148,15 +149,20 @@ int main(int argc, char **argv) {
         session.missing(home, true);
         assert(std::exchange(menus, 0) == 1 && !notices.takeFirst().isEmpty());
         session.missing(home, false);
-        assert(!menus && notices.takeFirst().startsWith("Opening this needs HOME Menu. "));
+        const QString name = home == 0x000500301001010A ? "HOME Menu" : catalog::titleId(home);
+        assert(!menus && notices.takeFirst() == "This needs " + name + ", which is not in the console storage.");
     }
     install("00050030/1001010a");
     session.missing(0x000500301001010A, true);
     assert(std::exchange(menus, 0) == 1 &&
            notices.takeFirst() == "HOME Menu is not compiled. Build it on the Storage page.");
     session.missing(0x000500301001010A, false);
+    assert(!menus &&
+           notices.takeFirst() == "This needs HOME Menu, which is not compiled. Build it on the Storage page.");
+    // The app that the player chose is named, whether it is compiled or not.
+    session.missing(0x000500301001010A, false, 0x000500301001210A);
     assert(!menus && notices.takeFirst() ==
-                         "Opening this needs HOME Menu. HOME Menu is not compiled. Build it on the Storage page.");
+                         "Internet Browser needs HOME Menu, which is not compiled. Build it on the Storage page.");
     session.missing(0, true);
     assert(menus == 1 && notices.isEmpty());
     const QString code = data.path() + "/nand/mlc/sys/title/00050030/1001010a/code/";

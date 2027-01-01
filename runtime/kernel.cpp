@@ -8,6 +8,7 @@
 #include "runtime.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kernel {
@@ -31,13 +33,17 @@ constexpr uint64_t kErrorDisplayTitle = 0x000500301001110Aull;
 // (a stand-in returns the foreground for one without a program):
 // title 00050030-1001N10A by the UPID sysapp gives it (SYSGetUPIDFromTitleID, table of UPIDs by N at
 // sysapp.rpl 0x1000052B). Among them are the Internet Browser (8), Miiverse (9), Nintendo eShop
-// (10), Friend List (11) and Download Management (12).
+// (10), Friend List (11) and Download Management (12). name is what _SYSSwitchTo calls it in its
+// request to the HOME Menu (requested_app).
 constexpr struct {
     uint32_t upid;
     uint64_t title;
-} kApplets[] = {{3, 0x000500301001310Aull},  {4, 0x000500301001710Aull}, {7, 0x000500301001910Aull},
-                {8, 0x000500301001210Aull},  {9, 0x000500301001610Aull}, {10, 0x000500301001410Aull},
-                {11, 0x000500301001510Aull}, {12, 0x000500301001810Aull}};
+    std::string_view name;
+} kApplets[] = {{3, 0x000500301001310Aull, "Vino"},         {4, 0x000500301001710Aull, "EManual"},
+                {7, 0x000500301001910Aull, "MiniMiiverse"}, {8, 0x000500301001210Aull, "Browser"},
+                {9, 0x000500301001610Aull, "Miiverse"},     {10, 0x000500301001410Aull, "EShop"},
+                {11, 0x000500301001510Aull, "FriendList"},  {12, 0x000500301001810Aull, "DownloadMgr"}};
+constexpr uint64_t kNotificationsTitle = 0x000500101004D100ull;
 // __KernelGetInfo(2): the boot information root reads (0x40C bytes, root 0x02002F14) and coreinit
 // keeps as __OSPlatformInfo (0x100607B0). Bit 0x20000000 of the word at +8 marks a cold boot (root
 // 0x0200206C); +0xC is the console type (OSGetConsoleType, 0x02003088).
@@ -370,7 +376,7 @@ int32_t prepare(KProcess &caller, uint64_t title, std::string args) {
         } else if ((outcome != Compiled::NotOffered || system_app) && menu != title && has_program(menu)) {
             log("%016llX was not compiled: starting %016llX", (unsigned long long)title, (unsigned long long)menu);
             // The window already reported a failed or canceled compile.
-            if (outcome != Compiled::No && loader.missing) loader.missing(title);
+            if (outcome != Compiled::No && loader.missing) loader.missing(title, 0);
             title = menu;
             args.clear();
         } else {
@@ -643,6 +649,48 @@ void sc_get_foreground_bucket(PPCContext *c, KProcess &p) {
     c->r[4] = size;
 }
 
+// Takes the last argument off sysapp's copy data: its bytes, then "<name size=N>". False when there is none.
+bool take_argument(std::string_view &data, std::string_view &name, std::string_view &value) {
+    constexpr std::string_view kSize = " size=";
+    const size_t open = data.rfind('<');
+    if (!data.ends_with('>') || open == data.npos) return false;
+    const std::string_view tag = data.substr(open + 1, data.size() - open - 2);
+    const size_t space = tag.find(kSize);
+    if (space == tag.npos) return false;
+    size_t size = 0;
+    const char *end = tag.data() + tag.size();
+    const auto [rest, error] = std::from_chars(tag.data() + space + kSize.size(), end, size);
+    if (error != std::errc() || rest != end || size > open) return false;
+    name = tag.substr(0, space);
+    value = data.substr(open - size, size);
+    data.remove_suffix(data.size() - (open - size));
+    return true;
+}
+
+// The app that a title asks the HOME Menu to open, or 0. sysapp (SDK 21211) ends the copy data with the request:
+// an applet's name as switch_app or a title's ID as sys:launch_title, then a mode. Mode 11 alone opens
+// Notifications. Before it come the caller's own arguments.
+uint64_t requested_app(KProcess &p) {
+    if (&p != g_state.foreground) return 0;
+    ProcessScope scope(p.process);
+    constexpr uint32_t kCopyData = kBucketBase + kBucketFreeAreaSize, kCapacity = 0x400000 - 4;
+    const uint32_t used = ld32(kCopyData);
+    if (used > kCapacity) return 0;
+    std::string_view data((const char *)MEM(kCopyData + 4), used), name, value;
+    if (!take_argument(data, name, value) || name != "mode" || value.size() != 4) return 0;
+    if (value == std::string_view("\0\0\0\x0b", 4)) return regional(kNotificationsTitle);
+    if (!take_argument(data, name, value)) return 0;
+    if (name == "switch_app") {
+        for (const auto &applet : kApplets)
+            if (applet.name == value) return regional(applet.title);
+    } else if (name == "sys:launch_title" && value.size() == 8) {
+        uint64_t title = 0;
+        for (const char byte : value) title = title << 8 | uint8_t(byte);
+        return title;
+    }
+    return 0;
+}
+
 constexpr uint32_t kMaxCallArgs = 0x100;
 
 // The target gets the arguments as its call arguments. args is null when they are not all mapped.
@@ -667,7 +715,7 @@ int32_t request_switch(KProcess &p, int32_t target, const uint8_t *args, uint32_
     // Root itself starts the HOME Menu at boot, which nobody asked to see.
     if (!to && title && title != regional(kErrorDisplayTitle) && p.upid != kUpidRoot && g_state.loader.missing) {
         log("cannot open %016llX: no recompiled program", (unsigned long long)title);
-        g_state.loader.missing(title);
+        g_state.loader.missing(title, target == kTargetHomeMenu ? requested_app(p) : 0);
     }
     post(*g_state.foreground, shutdown || g_state.power_off ? kReleaseShutdown : kRelease);
     return kSwitchAccepted;

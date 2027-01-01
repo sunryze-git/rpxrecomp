@@ -426,13 +426,13 @@ extern "C" void cafe_ui_frame_ready() {
     GuestView::frameReady();
 }
 
-extern "C" void cafe_ui_missing_title(uint64_t id, bool home_pressed) {
+extern "C" void cafe_ui_missing_title(uint64_t id, bool home_pressed, uint64_t wanted) {
     std::lock_guard guard(app_lock);
     if (!running_app) return;
     QMetaObject::invokeMethod(
         running_app,
-        [id, home_pressed] {
-            if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id, home_pressed);
+        [id, home_pressed, wanted] {
+            if (main_view) main_view->rootObject()->findChild<Session *>()->missing(id, home_pressed, wanted);
         },
         Qt::QueuedConnection);
 }
