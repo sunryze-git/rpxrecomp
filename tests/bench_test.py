@@ -1069,6 +1069,18 @@ class BenchTest(unittest.TestCase):
         with self.proc(files):
             self.assertEqual(bench.gpu_clients(), {"5": ("game", 4.0), "6": ("game", 4.0)})
 
+    def test_a_thread_that_ends_hides_no_other(self):
+        pid = os.getpid()
+        stat = "1 (worker) S" + " 0" * 10 + " 7 5 0 0"
+        files = {f"{pid}/task/{task}/stat": stat for task in (1, 3)}
+        files |= {f"{pid}/task/{task}/schedstat": "0 2000000000 0" for task in (1, 3)}
+        files[f"{pid}/task/2/gone"] = ""  # Listed, but it ended before its files were read.
+        files |= {"stat": "", f"{pid}/stat": stat}
+        with self.proc(files), unittest.mock.patch.object(bench, "members", lambda job: {pid}):
+            used = bench.usage("job", [0], unittest.mock.Mock(read=dict))
+        self.assertEqual(used["threads"], {"worker/1": 12, "worker/3": 12})
+        self.assertEqual(used["delay"], {"1": 2.0, "3": 2.0})
+
     def test_cpu_time_is_finer_than_a_tick(self):
         proc = subprocess.Popen(
             ["sleep", "61"], env=os.environ | {bench.TAG: self.dir.name, bench.OWNER: str(self.state)}

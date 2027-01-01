@@ -685,12 +685,16 @@ def usage(job_id, cpus, counters):
     for pid in title:
         try:
             own += time.clock_gettime(~pid << 3 | 2)  # Its CPU clock in clock_getcpuclockid(). /proc rounds to ticks.
-            for task in Path(f"/proc/{pid}/task").iterdir():
+            tasks = list(Path(f"/proc/{pid}/task").iterdir())
+        except OSError:
+            continue  # It has ended.
+        for task in tasks:
+            try:
                 name, fields = (task / "stat").read_text().split("(", 1)[1].rsplit(")", 1)
                 threads[f"{name}/{task.name}"] = sum(map(int, fields.split()[11:13]))
                 delay[task.name] = int((task / "schedstat").read_text().split()[1]) / 1e9
-        except OSError:
-            continue  # It has ended.
+            except OSError:
+                continue  # Only this thread has ended.
     return dict(
         at=at,
         own=own,
