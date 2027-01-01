@@ -1292,7 +1292,10 @@ void wave_core(Process &process, ppc_func_t *wait, uint32_t core) {
             usleep(100 + rng() % 200);
         }
         waves.ended[core] = wave + 1;
-        // A core that got through stays busy, so that the others see it get CPU time.
+        // A core that got through stays busy, so that the others see it get CPU time. Yielding in
+        // spin_until gives a busy host's CPU away before that adds up.
+        const uint64_t lead = clock_ns(CLOCK_THREAD_CPUTIME_ID) + kRendezvousLead;
+        while (clock_ns(CLOCK_THREAD_CPUTIME_ID) < lead) {}
         waves.finished[wave]++;
         spin_until([&] { return waves.finished[wave] == 3; });
     }
@@ -1315,7 +1318,8 @@ void test_rendezvous_waves() {
     for (auto &thread : cores) thread.join();
     // At least one non-stall wait must finish inside kRendezvousLimit so ordering is verified (under heavy host
     // load many waves can exceed the 20 ms limit), and the stalled waves must hit the limit.
-    CHECK(waves.ordered > 0 && waves.stalled);
+    CHECK(waves.ordered > 0);
+    CHECK(waves.stalled > 0);
     munmap(process.mem, 1ull << 32);
 }
 
