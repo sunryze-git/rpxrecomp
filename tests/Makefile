@@ -702,9 +702,8 @@ check-conformance-tools:
 check-compare-vtx: ; python3 compare_vtx_test.py
 check-clean-stale: ; python3 clean_stale_test.py
 check-spike: ; python3 spike_test.py
-check-bench:
-	python3 bench_test.py
-	python3 bench_monitor_test.py
+check-bench: # Both run, also if the first fails.
+	python3 bench_test.py; first=$$?; python3 bench_monitor_test.py && exit $$first
 check-guard-tool: ; python3 guard_tool_test.py
 check-behavior: ; python3 behavior/compare_test.py
 check-skip-host: ; python3 skip_host_test.py
