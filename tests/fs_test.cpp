@@ -683,6 +683,176 @@ void test_sync_at_exit() {
     delete saving.process;
 }
 
+// What the player is told: each call of the listener, and what is left at the end of the run.
+using Told = std::vector<std::pair<uint64_t, int>>;
+Told g_told;
+Told left_unsaved() {
+    Told left;
+    for (const auto &failure : unsaved_files().left()) left.push_back({failure.title, failure.error});
+    return left;
+}
+constexpr uint64_t kSaver = 0x000500101004a100;
+
+// The player hears once of saves that may be lost, whatever failed and however often, and at the end of the run
+// only of those that were not written again.
+void test_unsaved_warning() {
+    unsaved_files().listen([](uint64_t title, int error) {
+        CHECK(!std::async(std::launch::async, [] { return unsaved_files().left().empty(); }).get());
+        g_told.push_back({title, error});
+    });
+    const auto reset = [] {
+        unsaved_files().clear();
+        g_told.clear();
+    };
+    const auto save = [](const std::string &name, const char *mode = "w") {
+        const uint32_t handle = open((kSaves + name).c_str(), mode);
+        call("FSWriteFile", {1, 2, kBuffer, 1, 4, handle});
+        return call("FSCloseFile", {1, 2, handle});
+    };
+    reset();
+    CHECK(save("slot1.dat") == 0 && g_told.empty() && left_unsaved().empty());
+
+    for (const int error : {ENOSPC, EIO}) {
+        // While the game runs, at each step of a close.
+        for (auto *errors : {&g_flush_errors, &g_sync_errors, &g_close_errors}) {
+            reset();
+            *errors = {{"slot1.dat", error}};
+            CHECK(save("slot1.dat") != 0);
+            CHECK((g_told == Told{{kSaver, error}} && left_unsaved() == g_told));
+        }
+        // More failures, of this file and of others, say nothing new.
+        for (const char *name : {"slot1.dat", "slot2.dat", "slot3.dat"}) {
+            g_sync_errors = {{name, EROFS}};
+            CHECK(save(name) != 0);
+        }
+        CHECK((g_told == Told{{kSaver, error}} && left_unsaved() == g_told));
+        // Written again in full, all of them, they are safe.
+        for (const char *name : {"slot1.dat", "slot2.dat"}) CHECK(save(name) == 0);
+        CHECK((left_unsaved() == Told{{kSaver, EROFS}}));
+        CHECK(save("slot3.dat") == 0 && left_unsaved().empty() && g_told.size() == 1);
+        // The next failure is news.
+        g_sync_errors = {{"slot1.dat", error}};
+        CHECK(save("slot1.dat") != 0 && g_told.size() == 2);
+
+        // As its process ends, with nobody left to tell.
+        reset();
+        Process *process = Saving().process;
+        g_sync_errors = {{"exit-one.dat", error}, {"exit-two.dat", error}, {"exit-fsa.dat", error}};
+        delete process;
+        CHECK((g_told == Told{{kSaver, error}} && left_unsaved() == g_told));
+        // As the host program ends.
+        reset();
+        Saving saving;
+        g_processes = {saving.process};
+        g_sync_errors = {{"exit-two.dat", error}};
+        sched_enter();
+        sync_files_at_exit();
+        sched_leave();
+        CHECK((g_told == Told{{kSaver, error}}));
+        g_processes.clear();
+        delete saving.process;
+        // That the files were synced and closed after all does not bring back what was lost.
+        CHECK(!left_unsaved().empty());
+    }
+
+    // A flush that works after one that failed, or a change to a part of the file, saves only what was written since.
+    reset();
+    const uint32_t handle = open((kSaves + "slot1.dat").c_str(), "w");
+    g_sync_errors = {{"slot1.dat", EIO}};
+    CHECK(call("FSFlushQuota", {1, 2, 0, 0}) != 0 && g_told.size() == 1);
+    CHECK(call("FSFlushQuota", {1, 2, 0, 0}) == 0 && call("FSCloseFile", {1, 2, handle}) == 0);
+    CHECK(left_unsaved().size() == 1);
+    CHECK(save("slot1.dat", "r+") == 0 && left_unsaved().size() == 1);
+    // The file keeps its name here when the game moves it into place.
+    const auto at = [](const char *name) { return g_nand->resolve({}, kSaves + name, NandIntent::Write).host; };
+    CHECK(g_nand->rename(at("slot1.dat"), at("moved.dat")));
+    CHECK(save("slot1.dat") == 0 && left_unsaved().size() == 1);
+    CHECK(save("moved.dat") == 0 && left_unsaved().empty());
+
+    // Nor does an older file that the game moves over it, such as a backup. A new one written whole does.
+    reset();
+    CHECK(save("old.dat") == 0);
+    for (const char *fresh : {"old.dat", "new.tmp"}) {
+        g_sync_errors = {{"slot1.dat", EIO}};
+        if (left_unsaved().empty()) CHECK(save("slot1.dat") != 0);
+        g_sync_errors.clear();
+        const bool whole = !strcmp(fresh, "new.tmp");
+        if (whole) CHECK(save(fresh) == 0 && left_unsaved().size() == 1);
+        CHECK(g_nand->rename(at(fresh), at("slot1.dat")) && left_unsaved().empty() == whole);
+    }
+    const auto fail = [&](const char *name) {
+        const char *folder = strrchr(name, '/');
+        g_sync_errors = {{folder ? folder + 1 : name, EIO}};
+        CHECK(save(name) != 0);
+        g_sync_errors.clear();
+    };
+    const auto move = [&](const char *from, const char *to) { CHECK(g_nand->rename(at(from), at(to))); };
+    // One written before the failure does not, even when another failed file moved there since.
+    fail("slot1.dat");
+    CHECK(save("new.tmp") == 0);
+    fail("slot2.dat");
+    move("slot1.dat", "slot2.dat");
+    move("new.tmp", "slot2.dat");
+    CHECK(left_unsaved().size() == 1);
+    // Nor does another file under the name of a whole one that is gone.
+    reset();
+    fail("slot1.dat");
+    CHECK(save("new.tmp") == 0 && g_nand->remove(at("new.tmp")) && save("new.tmp", "a") == 0);
+    move("new.tmp", "slot1.dat");
+    CHECK(left_unsaved().size() == 1);
+    // A folder takes its files along.
+    reset();
+    CHECK(g_nand->make_dirs(at("one")));
+    fail("one/slot.dat");
+    move("one", "two");
+    CHECK(g_nand->make_dirs(at("one")) && save("one/slot.dat") == 0 && left_unsaved().size() == 1);
+    CHECK(save("two/slot.dat") == 0 && left_unsaved().empty());
+    fail("two/slot.dat");
+    CHECK(save("one/slot.dat") == 0 && g_nand->remove(at("two/slot.dat")) && g_nand->remove(at("two")));
+    move("one", "two");
+    CHECK(left_unsaved().empty());
+    // Names ignore case, also on a host whose files do.
+    NandFile other{};
+    other.save = kSaver;
+    other.emptied = other.writable = true;
+    other.host = at("slot1.dat");
+    unsaved_files().failed(other, EIO);
+    other.failures_before = unsaved_files().count();
+    std::ranges::replace(other.host, 's', 'S');
+    unsaved_files().saved(other);
+    CHECK(left_unsaved().empty());
+    // Another handle's write fails while this one is being opened.
+    const uint64_t before = unsaved_files().count();
+    FILE *opening = g_nand->open_file(at("slot1.dat"), "w");
+    unsaved_files().failed(other, EIO);
+    CHECK(g_nand->opened(opening, "w", at("slot1.dat"), before).close() == 0 && left_unsaved().size() == 1);
+
+    // A write that the full disk refuses, though the sync after it works.
+    reset();
+    const uint32_t full = open((kSaves + "slot1.dat").c_str(), "w");
+    FILE *refuses = fopen("/dev/full", "w");
+    setvbuf(refuses, nullptr, _IONBF, 0);
+    fclose(std::exchange(fs_client().files.at(full).file, refuses));
+    CHECK(call("FSWriteFile", {1, 2, kBuffer, 1, 4, full}) == 0);
+    CHECK((g_told == Told{{kSaver, ENOSPC}}));
+    CHECK(call("FSCloseFile", {1, 2, full}) == 0 && left_unsaved() == g_told);
+
+    // Other files are not saves, and one that was only read has nothing to lose.
+    reset();
+    const std::string tree = "/vol/storage_mlc01/";
+    for (const char *other : {"usr/save/system/act", "usr/save/00050010/1004a100/meta", "usr/tmp"}) {
+        CHECK(g_nand->make_dirs(g_nand->resolve({}, tree + other, NandIntent::Write).host));
+        const uint32_t file = open((tree + other + "/other.dat").c_str(), "w");
+        g_sync_errors = {{"other.dat", ENOSPC}};
+        CHECK(call("FSCloseFile", {1, 2, file}) != 0);
+    }
+    g_sync_errors = {{"slot1.dat", EIO}};
+    CHECK(save("slot1.dat", "r") == 0);
+    g_sync_errors.clear();
+    CHECK(g_told.empty() && left_unsaved().empty());
+    unsaved_files().listen(nullptr);
+}
+
 void exit_process(Process *process) {
     sched_enter();
     process->exiting = true;
@@ -913,6 +1083,7 @@ int main() {
     test_failed_fsa_close();
     test_failed_process_end();
     test_sync_at_exit();
+    test_unsaved_warning();
     test_exit_before_close();
     test_exit_during_close();
     test_flush_during_write();

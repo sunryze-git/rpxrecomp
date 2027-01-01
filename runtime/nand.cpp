@@ -1,6 +1,7 @@
 #include "nand.h"
 #include "inline_vector.h"
 #include "platform.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -826,6 +827,26 @@ FILE *Nand::open_file(const std::string &host, const char *mode) {
     return file;
 }
 
+NandFile Nand::opened(FILE *file, const char *mode, const std::string &host, uint64_t failures) const {
+    NandFile result{file, nand_writes(mode), host, is_ephemeral(host)};
+    if (!result.writable) return result;
+    result.save = save_title(host);
+    result.emptied = mode[0] == 'w';
+    result.failures_before = failures;
+    return result;
+}
+
+std::optional<uint64_t> Nand::save_title(const std::string &host) const {
+    const std::string tree = root_.empty() ? vol_ + "/storage_mlc01" : root_ + "/mlc";
+    if (!in_tree(host, tree)) return {};
+    PartList parts;
+    if (!split_path_views(std::string_view(host).substr(tree.size()), parts) || parts.size() < 7) return {};
+    if (!same_name(parts[0], "usr") || !same_name(parts[1], "save") || !is_hex8(parts[2]) || !is_hex8(parts[3]) ||
+        !same_name(parts[4], "user") || !is_save_user(parts[5]))
+        return {};
+    return strtoull((std::string(parts[2]) + std::string(parts[3])).c_str(), nullptr, 16);
+}
+
 bool Nand::make_dirs(const std::string &host) {
     for (size_t pos = 1; pos <= host.size(); pos++) {
         if (pos != host.size() && host[pos] != '/') continue;
@@ -841,6 +862,7 @@ bool Nand::rename(const std::string &from, const std::string &to) {
         return false;
     }
     if (!platform::replace_file(from.c_str(), to.c_str())) return false;
+    unsaved_files().renamed(from, to);
     changed(from);
     changed(to);
     if (!is_ephemeral(from)) sync_parent(from);
@@ -854,6 +876,7 @@ bool Nand::remove(const std::string &host) {
         return false;
     }
     if (!platform::remove_path(host.c_str())) return false;
+    unsaved_files().removed(host);
     changed(host);
     return true;
 }
@@ -864,12 +887,119 @@ int sync_descriptor(int descriptor) {
     return 0;
 }
 
+UnsavedFiles &unsaved_files() {
+    static UnsavedFiles &files = *new UnsavedFiles; // Files are still closed as the host program exits.
+    return files;
+}
+
+void UnsavedFiles::listen(Listener listener) {
+    std::lock_guard lock(lock_);
+    listener_ = listener;
+}
+
+void UnsavedFiles::failed(const NandFile &file, int error) {
+    if (!file.save) return;
+    const uint64_t title = *file.save;
+    Listener listener = nullptr;
+    {
+        std::lock_guard lock(lock_);
+        if (std::ranges::none_of(files_, [&](const auto &entry) { return entry.second.failure.title == title; }))
+            listener = listener_;
+        const std::string name = lower(file.host);
+        files_.try_emplace(name, Entry{{title, error}, 0}).first->second.last = ++count_;
+        whole_.erase(name);
+    }
+    if (listener) listener(title, error);
+}
+
+void UnsavedFiles::saved(const NandFile &file) {
+    if (!file.save || !file.emptied) return;
+    std::lock_guard lock(lock_);
+    const std::string name = lower(file.host);
+    const auto found = files_.find(name);
+    if (found != files_.end()) {
+        if (found->second.last > file.failures_before) return;
+        files_.erase(found);
+    }
+    if (files_.empty()) whole_.clear();
+    else whole_[name] = file.failures_before;
+}
+
+void UnsavedFiles::renamed(const std::string &from, const std::string &to) {
+    std::lock_guard lock(lock_);
+    if (files_.empty()) return;
+    const std::string source = lower(from), target = lower(to);
+    if (source == target) return;
+    // The file itself, or what lies in the folder.
+    const auto take = [&](auto &entries) {
+        std::vector<typename std::remove_reference_t<decltype(entries)>::node_type> moved;
+        for (auto entry = entries.begin(); entry != entries.end();) {
+            const auto next = std::next(entry);
+            if (entry->first == source || entry->first.starts_with(source + "/")) {
+                moved.push_back(entries.extract(entry));
+                moved.back().key().replace(0, source.size(), target);
+            }
+            entry = next;
+        }
+        return moved;
+    };
+    auto failures = take(files_);
+    auto wholes = take(whole_);
+    whole_.erase(target);
+    for (auto &failure : failures) {
+        // Both are lost until a file that is newer than either takes the place.
+        if (const auto replaced = files_.extract(failure.key()))
+            failure.mapped().last = std::max(failure.mapped().last, replaced.mapped().last);
+        files_.insert(std::move(failure));
+    }
+    for (auto &whole : wholes) {
+        const auto lost = files_.find(whole.key());
+        if (lost != files_.end() && lost->second.last <= whole.mapped()) files_.erase(lost);
+        whole_.insert(std::move(whole));
+    }
+}
+
+void UnsavedFiles::removed(const std::string &host) {
+    std::lock_guard lock(lock_);
+    whole_.erase(lower(host));
+}
+
+uint64_t UnsavedFiles::count() const {
+    std::lock_guard lock(lock_);
+    return count_;
+}
+
+std::vector<UnsavedFiles::Failure> UnsavedFiles::left() const {
+    std::lock_guard lock(lock_);
+    std::vector<Entry> first;
+    for (const auto &[host, entry] : files_) first.push_back(entry);
+    std::ranges::sort(first, {}, &Entry::last);
+    std::vector<Failure> result;
+    for (const Entry &entry : first)
+        if (std::ranges::find(result, entry.failure.title, &Failure::title) == result.end())
+            result.push_back(entry.failure);
+    return result;
+}
+
+void UnsavedFiles::clear() {
+    std::lock_guard lock(lock_);
+    files_.clear();
+    whole_.clear();
+}
+
+void NandFile::write_failed(int error) const {
+    // A guest's bad address is not the disk's failure.
+    if (writable && !ephemeral && error != EFAULT) unsaved_files().failed(*this, error);
+}
+
 int NandFile::sync() {
     if (!file || !writable) return 0;
     int error = fflush(file) == 0 ? 0 : errno;
     if (ephemeral) return error;
     const int synced = sync_descriptor(fileno(file));
-    return error ? error : synced;
+    if (!error) error = synced;
+    if (error) unsaved_files().failed(*this, error);
+    return error;
 }
 
 int NandFile::close() {
@@ -881,15 +1011,26 @@ int NandFile::close() {
 int NandFile::close_synced() {
     // fclose ends the file even when it fails. An interrupted one has nothing left to save after the sync, and
     // neither has a file that was only read.
-    if (!file || fclose(std::exchange(file, nullptr)) == 0 || !writable || errno == EINTR) return 0;
-    return errno;
+    if (!file) return 0;
+    if (fclose(std::exchange(file, nullptr)) != 0 && writable && errno != EINTR) {
+        const int error = errno;
+        if (!ephemeral) unsaved_files().failed(*this, error);
+        return error;
+    }
+    unsaved_files().saved(*this);
+    return 0;
 }
 
 void FileSync::add(const NandFile &file, std::shared_ptr<std::mutex> io) {
     if (!file.file || !file.writable || file.ephemeral) return;
     const int copy = dup(fileno(file.file));
-    if (copy >= 0) copies_.push_back({copy, std::move(io)});
-    else if (!error_) error_ = errno;
+    if (copy >= 0) {
+        copies_.push_back({copy, file, std::move(io)});
+        return;
+    }
+    const int error = errno;
+    unsaved_files().failed(file, error);
+    if (!error_) error_ = error;
 }
 
 int FileSync::run() {
@@ -897,6 +1038,7 @@ int FileSync::run() {
         std::unique_lock<std::mutex> io;
         if (copy.io) io = std::unique_lock(*copy.io);
         const int failed = sync_descriptor(copy.descriptor);
+        if (failed) unsaved_files().failed(copy.file, failed);
         if (!error_) error_ = failed;
         ::close(copy.descriptor);
     }

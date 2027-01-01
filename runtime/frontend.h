@@ -167,7 +167,7 @@ enum CafeUiInput { CAFE_UI_INPUT_NONE, CAFE_UI_INPUT_MENU, CAFE_UI_INPUT_GUEST }
 }
 
 // The runtime calls environment once before startup. It can call quit, frame_ready, input_target,
-// missing_title and compile_title from guest threads. The table must outlive runtime_main.
+// missing_title, compile_title and save_failed from guest threads. The table must outlive runtime_main.
 struct CafeFrontend {
     void (*environment)(void (*set)(const char *name, const char *value));
     const char *const *(*extensions)(uint32_t *);
@@ -179,6 +179,8 @@ struct CafeFrontend {
     void (*missing_title)(uint64_t, bool, uint64_t);
     bool (*compile_title)(uint64_t);
     void (*returned)(const char *message, const char *report);
+    // display::save_failed
+    void (*save_failed)(uint64_t title, int error, bool over);
 };
 
 // Called once on the main thread. Headless runs skip the Cafe callbacks.

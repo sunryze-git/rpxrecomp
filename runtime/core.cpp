@@ -354,10 +354,20 @@ std::string nand_root() {
     return !user.empty() && stat(user.c_str(), &info) == 0 && S_ISDIR(info.st_mode) ? user : std::string();
 }
 
+// The line is all that a program started from a terminal gives.
+static void report_unsaved(uint64_t title, int error) {
+    char name[32] = "The program";
+    if (title) snprintf(name, sizeof name, "Title %016llX", (unsigned long long)title);
+    log_line("%s may not have saved: %s", name, error == ENOSPC ? "the disk is full" : strerror(error));
+    display::save_failed(title, error, false);
+}
+
 // Desktop sessions acquire storage before letting IOSU run. Command-line
 // boots open it lazily and hold it until exit.
 static auto &storage = *new std::unique_ptr<Nand>;
 static std::string acquire_console_storage(const std::string &program) {
+    unsaved_files().clear();
+    unsaved_files().listen(report_unsaved);
     std::string error;
     if (storage && !storage->root_directory().empty()) {
         if (!storage->acquire_storage(error)) return "Cannot open console storage: " + error;
@@ -1620,6 +1630,7 @@ struct PlaySession {
                 storage->release_storage();
             } else log_line("IOSU is still busy, keeping the console storage locked");
             active = false;
+            for (const auto &failure : unsaved_files().left()) display::save_failed(failure.title, failure.error, true);
             display::returned(error.c_str(), report.c_str());
         });
     }

@@ -3,6 +3,7 @@
 #include "cafe_ui.h"
 #include "discord.h"
 #include "titlecatalog.h"
+#include <QList>
 #include <QObject>
 #include <QQmlEngine>
 
@@ -30,6 +31,11 @@ class Session : public QObject {
     // Whether to offer that title's start again. Not HOME Menu, which has no entry in the library, nor one
     // that the console software just refused or that is not compiled.
     Q_PROPERTY(bool canRestartFailed READ canRestartFailed NOTIFY titleChanged)
+    // The saves of the last run that may not have reached the disk: a heading, the cause, and both in one text.
+    // Empty if there are none. Set before returnedToLibrary.
+    Q_PROPERTY(QString unsavedHeading READ unsavedHeading NOTIFY titleChanged)
+    Q_PROPERTY(QString unsavedCause READ unsavedCause NOTIFY titleChanged)
+    Q_PROPERTY(QString unsavedNotice READ unsavedNotice NOTIFY titleChanged)
 
 public:
     static void setHost(const CafeUiHost *host);
@@ -47,6 +53,9 @@ public:
     bool failedToStart() const { return failed_start; }
     bool failedUncompiled() const;
     bool canRestartFailed() const;
+    QString unsavedHeading() const;
+    QString unsavedCause() const;
+    QString unsavedNotice() const;
     // The failure as text for a bug report, with the settings it ran under (the Preferences values).
     Q_INVOKABLE QString failureReport(const QVariantMap &settings) const;
 
@@ -63,6 +72,8 @@ public:
     // A title that is not compiled was to open (cafe_ui_missing_title). The running one goes on without it.
     // wanted is the app that needs it when it is HOME Menu, or 0.
     void missing(uint64_t id, bool homePressed, uint64_t wanted = 0);
+    // A title's save may not have reached the disk (CafeFrontend::save_failed).
+    void saveFailed(uint64_t id, int error, bool over);
     // The running title starts one that is not compiled and waits for it (cafe_ui_compile_title).
     void compile(uint64_t id);
     // How compiling it ended. The running title goes on. Nothing when none waits.
@@ -80,9 +91,15 @@ signals:
     void titleChanged();
 
 private:
+    struct Unsaved {
+        QString name;
+        int error;
+    };
+    static QString unsaved_text(const Unsaved &save);
     void forgetCompile();
     bool waiting = false, ending = false, failed_start = false;
     QString launched, shown_name, failed_title, failed_id, failure, failure_file;
     uint64_t shown = 0, launched_id = 0, compiling_id = 0;
+    QList<Unsaved> ending_unsaved, unsaved; // of the run that is ending, and of the last one
     DiscordPresence discord;
 };

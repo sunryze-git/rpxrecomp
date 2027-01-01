@@ -4,6 +4,8 @@
 #include <QGuiApplication>
 #include <QTemporaryDir>
 #include <cassert>
+#include <cerrno>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -219,6 +221,41 @@ int main(int argc, char **argv) {
         changes = 0;
         requests.clear();
     }
+
+    // A save that may not have reached the disk is told at once, and again when the run is over.
+    notices.clear();
+    const QString broken = QString::fromLocal8Bit(strerror(EIO));
+    session.launch("0005000010000005", "Five");
+    session.saveFailed(kFive, ENOSPC, false);
+    session.saveFailed(kSeven, EIO, false);
+    assert(notices == QStringList({"Five may not have saved: the disk is full.",
+                                   "Seven may not have saved because of the error \"" + broken + "\"."}));
+    assert(session.unsavedHeading().isEmpty());
+    session.saveFailed(kFive, ENOSPC, true);
+    assert(session.unsavedHeading().isEmpty() && notices.size() == 2);
+    session.returned({});
+    assert(session.unsavedHeading() == "Five may not have saved" && session.unsavedCause() == "The disk is full.");
+    // The next run has its own.
+    session.launch("0005000010000005", "Five");
+    session.saveFailed(kFive, EIO, true);
+    session.returned({});
+    assert(session.unsavedCause() == "The error was \"" + broken + "\".");
+    session.launch("0005000010000005", "Five");
+    for (const uint64_t id : {kFive, kSeven}) session.saveFailed(id, ENOSPC, true);
+    session.returned({});
+    assert(session.unsavedHeading() == "Some saves may be lost");
+    assert(session.unsavedCause() ==
+           "Five may not have saved: the disk is full.\nSeven may not have saved: the disk is full.");
+    session.launch("0005000010000005", "Five");
+    session.returned({});
+    assert(session.unsavedHeading().isEmpty() && session.unsavedNotice().isEmpty());
+    // A program without an ID is the one that runs, and an applet's save folder leaves out the end of its ID.
+    notices.clear();
+    session.launch("ffffffffffffffff", "Homebrew");
+    session.saveFailed(0, ENOSPC, false);
+    session.saveFailed(0x0005003010015100, ENOSPC, false);
+    assert(notices.size() == 2 && notices[0].startsWith("Homebrew may") && notices[1].startsWith("Friend List may"));
+    session.returned({});
 
     // A title that ends normally leaves the last failure in place, since the dialog may still show it.
     session.launch("0005000010000006", "Six");

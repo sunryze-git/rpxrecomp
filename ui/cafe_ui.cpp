@@ -464,6 +464,17 @@ static void title_returned(const char *message, const char *path) {
         Qt::QueuedConnection);
 }
 
+static void save_failed(uint64_t id, int error, bool over) {
+    std::lock_guard guard(app_lock);
+    if (!running_app) return;
+    QMetaObject::invokeMethod(
+        running_app,
+        [id, error, over] {
+            if (main_view) main_view->rootObject()->findChild<Session *>()->saveFailed(id, error, over);
+        },
+        Qt::QueuedConnection);
+}
+
 extern "C" int cafe_ui_input_target() {
     if (Controllers::capturing()) return CAFE_UI_INPUT_NONE;
     if (GuestView::hasInput()) return CAFE_UI_INPUT_GUEST;
@@ -503,9 +514,16 @@ extern "C" void cafe_ui_key(int key, bool down, bool repeat) {
 }
 
 int main(int argc, char **argv) {
-    const CafeFrontend frontend{cafe_ui_environment, cafe_ui_instance_extensions, cafe_ui_run,
-                                cafe_ui_quit,        cafe_ui_frame_ready,         cafe_ui_input_target,
-                                cafe_ui_key,         cafe_ui_missing_title,       cafe_ui_compile_title,
-                                title_returned};
+    const CafeFrontend frontend{cafe_ui_environment,
+                                cafe_ui_instance_extensions,
+                                cafe_ui_run,
+                                cafe_ui_quit,
+                                cafe_ui_frame_ready,
+                                cafe_ui_input_target,
+                                cafe_ui_key,
+                                cafe_ui_missing_title,
+                                cafe_ui_compile_title,
+                                title_returned,
+                                save_failed};
     return runtime_main(argc, argv, frontend);
 }

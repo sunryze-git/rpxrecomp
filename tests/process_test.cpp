@@ -75,6 +75,8 @@ void gx2::reset_renderer() {
     ++resets;
 }
 void display::set_owner(Process *owner, uint64_t title) { assert(!owner && !title); }
+static std::vector<std::tuple<uint64_t, int, bool>> save_failures;
+void display::save_failed(uint64_t title, int error, bool over) { save_failures.push_back({title, error, over}); }
 
 static void check_mapped_ranges(Process &title) {
     ProcessScope scope(&title);
@@ -561,6 +563,15 @@ static void check_unreadable_mods(const RecompBundle &bundle, Process &running) 
 
     // What a start from the library checks first. The storage is free again for the next start.
     assert(open_session_storage(nullptr) == cause);
+    // From a start on, the window hears of a save that failed, without the failures of the last run.
+    NandFile save{};
+    save.host = "/save";
+    save.save = 0x0005000010101000;
+    unsaved_files().failed(save, ENOSPC);
+    assert((save_failures == std::vector{std::tuple{uint64_t(0x0005000010101000), ENOSPC, false}}));
+    assert(open_session_storage(nullptr) == cause);
+    assert(unsaved_files().left().empty());
+
     std::string error;
     const auto other = Nand::open(getenv("RECOMP_NAND"), error);
     assert(other && error.empty());

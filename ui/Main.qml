@@ -13,14 +13,12 @@ Item {
         id: session
         onReturnedToLibrary: error => {
             root.launchedId = ""
-            if (!error && root.pendingLaunchId.length > 0) {
-                const id = root.pendingLaunchId
-                const name = root.pendingLaunchName
-                root.pendingLaunchId = ""
-                root.pendingLaunchName = ""
-                root.start(id, name)
+            toast.dropRepeated(session.unsavedNotice)
+            if (!error && session.unsavedHeading) {
+                saveWarning.open()
                 return
             }
+            if (!error && root.startPending()) return
             root.pendingLaunchId = ""
             root.pendingLaunchName = ""
             if (error) {
@@ -77,6 +75,15 @@ Item {
         NandStore.play(id, name, false, true)
         if (session.compilingId && !NandStore.held) toast.show(name + " is queued and will start when it is ready.")
     }
+    // Starts the title that was chosen while another ran, if any.
+    function startPending() {
+        const id = pendingLaunchId
+        const name = pendingLaunchName
+        pendingLaunchId = ""
+        pendingLaunchName = ""
+        if (id) start(id, name)
+        return !!id
+    }
     function launch(id, name) {
         if (!mayLaunch(name)) return
         launchedId = id
@@ -94,7 +101,7 @@ Item {
     function noteInput() { controllerLaunch = Preferences.controllerInput }
 
     // A dialog keeps the focus when the guest's last frame goes after it opened.
-    readonly property bool dialogOpen: runtimeError.visible || compile.visible || updateNotice.visible || quitQuestion.visible || gameQuestion.visible
+    readonly property bool dialogOpen: runtimeError.visible || saveWarning.visible || compile.visible || updateNotice.visible || quitQuestion.visible || gameQuestion.visible
     function focusShell() { if (!dialogOpen) shell.forceActiveFocus() }
 
     property bool menuOpen: false
@@ -449,6 +456,12 @@ Item {
                 maximumLineCount: 3
                 elide: Text.ElideRight
             }
+            BodyText {
+                visible: text
+                text: session.unsavedNotice
+                maximumLineCount: 4
+                elide: Text.ElideRight
+            }
             CafeButton {
                 id: detailsButton
                 // No log says more about a title without a program.
@@ -463,7 +476,7 @@ Item {
             Flickable {
                 visible: runtimeError.details
                 width: parent.width
-                height: Math.min(180, reportText.implicitHeight)
+                height: Math.min(session.unsavedNotice ? 80 : 180, reportText.implicitHeight)
                 contentWidth: width
                 contentHeight: reportText.implicitHeight
                 clip: true
@@ -518,6 +531,28 @@ Item {
                     }
                 }
             }
+        }
+    }
+
+    // Shown when a run ended and a save in it may not have reached the disk. After an error, runtimeError says it.
+    QuestionDialog {
+        id: saveWarning
+        onOpened: saveWarningClose.forceActiveFocus()
+        // The title chosen while the other one ran waits until this was read.
+        onClosed: {
+            if (!root.shellShown) guest.forceActiveFocus()
+            else if (!root.dialogOpen) shell.focusResult()
+            root.startPending()
+        }
+        heading: session.unsavedHeading
+        headingLines: 3
+        body: session.unsavedCause
+        bodyLines: 8
+        CafeButton {
+            id: saveWarningClose
+            text: root.pendingLaunchId ? "Continue" : "Close"
+            primary: true
+            onClicked: saveWarning.close()
         }
     }
 
@@ -588,6 +623,8 @@ Item {
             fade.enabled = true
         }
         function dropHint() { if (hint) opacity = 0 }
+        // A dialog says it now.
+        function dropRepeated(text) { if (text.includes(toastText.text)) opacity = 0 }
         function show(message) {
             readyId = ""
             hint = result = false

@@ -916,6 +916,43 @@ void test_failed_client_close() {
         }
 }
 
+// The same with a save, and with a disk that refuses a write or more room: what is left to warn of names the title.
+void test_unsaved() {
+    const std::string saves = "usr/save/00050000/10101000/user/80000001/";
+    fsys::create_directories(on_host(saves));
+    fsys::create_symlink("/dev/full", on_host(saves + "full"));
+    const auto left = [](int error) {
+        const auto failures = unsaved_files().left();
+        unsaved_files().clear();
+        return failures.size() == 1 && failures[0].title == 0x0005000010101000 && failures[0].error == error;
+    };
+    for (const bool exits : {false, true}) {
+        Session session("unsaved");
+        session.guest->process.iosu = !exits;
+        const Block b = core_block(0);
+        unsaved_files().clear();
+        const int32_t client = b.open();
+        const uint32_t full = b.opened(client, kOpenFile, kVolume + saves + "full", "w");
+        CHECK(full && b.transfer(client, kWriteFile, full, 1) < 0);
+        CHECK(left(ENOSPC));
+        st32(b.request() + 4, 1);
+        st32(b.request() + 8, 16);
+        st32(b.request() + 0xC, full);
+        CHECK(b.send(client, 0x19) < 0 && left(EINVAL)); // AppendFile, which a device refuses
+        for (const int error : {ENOSPC, EIO}) {
+            const int32_t closing = exits && error == EIO ? client : b.open();
+            CHECK(b.opened(closing, kOpenFile, kVolume + saves + "save", "w"));
+            fail_syncs({{"save", error}});
+            if (closing == client) session.guest->exit();
+            else CHECK(close_handle(closing) == 0);
+            CHECK(left(error));
+        }
+        fail_syncs({});
+        take_synced();
+        unsaved_lines(ENOSPC);
+    }
+}
+
 // The files of a process that is not closed can be synced without the runtime lock. They stay open.
 void test_sync_open_files() {
     Session session("sync open files");
@@ -1068,6 +1105,7 @@ int main() {
     test_exit();
     test_failed_sync();
     test_failed_client_close();
+    test_unsaved();
     test_sync_open_files();
     test_slow_disk();
     test_exit_on_slow_disk();

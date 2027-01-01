@@ -1727,7 +1727,137 @@ int main(int argc, char **argv) {
     end({});
     toPlay();
     CHECK(focused() == "Play");
-    started.removeLast();
+
+    // A save that may not have reached the disk: a short message at once, over the game or in the library, and a
+    // dialog when the run is over. Nothing of it after a run without failures.
+    const QString pictures = qEnvironmentVariable("CAFE_TEST_PICTURES");
+    const auto picture = [&](const QString &name) {
+        if (pictures.isEmpty()) return;
+        QTest::qWait(400); // until what fades is there
+        CHECK(window.grabWindow().save(pictures + "/" + name + ".png"));
+    };
+    const uint64_t first = QString(kFirst).toULongLong(nullptr, 16);
+    const auto run = [&] {
+        session->launch(kFirst, "First");
+        guest->show(true);
+        QTest::qWait(50);
+        CHECK(!find("Resume") && !find("Close"));
+    };
+    for (const int error : {ENOSPC, EIO}) {
+        const bool full = error == ENOSPC;
+        const QString name = full ? "disk-full" : "other-error", text = QString::fromLocal8Bit(strerror(EIO));
+        const QString message = full ? QString("First may not have saved: the disk is full.")
+                                     : "First may not have saved because of the error \"" + text + "\".";
+        const QString cause = full ? QString("The disk is full.") : "The error was \"" + text + "\".";
+        for (const QSize size : {QSize(1280, 720), QSize(760, 480)}) {
+            const QString suffix = name + "-" + QString::number(size.width());
+            window.resize(size);
+            // While the game runs, which keeps the window and the keys.
+            run();
+            for (int i = 0; i < 5; ++i) session->saveFailed(first, error, false);
+            QTest::qWait(50);
+            CHECK(find(message) && !find("Close") && !find("Resume") && guest->hasActiveFocus());
+            picture("toast-in-game-" + suffix);
+            session->saveFailed(first, error, true);
+            end({});
+            CHECK(find("First may not have saved") && find(cause) && focused() == "Close" && !find("Restart game") &&
+                  !find(message));
+            picture("dialog-" + suffix);
+            QTest::qWait(300);
+            CHECK(focused() == "Close");
+            size.width() == 1280 ? press(Qt::Key_Return) : press(Qt::Key_Back, true);
+            CHECK(!find("Close") && !find(cause) && focused() == "Play");
+            picture("back-in-library-" + suffix);
+            // As it closes its files: the message comes when the game is gone.
+            run();
+            guest->show(false);
+            session->saveFailed(first, error, false);
+            QTest::qWait(50);
+            CHECK(find(message) && !find("Close"));
+            picture("toast-in-library-" + suffix);
+            session->saveFailed(first, error, true);
+            session->returned({});
+            QTest::qWait(50);
+            CHECK(find("First may not have saved") && focused() == "Close");
+            press(Qt::Key_Escape);
+            CHECK(!find("Close") && focused() == "Play");
+            // A game that saved after all was only told of once.
+            run();
+            session->saveFailed(first, error, false);
+            end({});
+            CHECK(!find("Close") && !find("First may not have saved"));
+            // With an error, one dialog says both.
+            run();
+            session->saveFailed(first, error, true);
+            end("The runtime crashed.");
+            CHECK(find("First stopped") && find(message) && focused() == "Restart game" &&
+                  !find("First may not have saved"));
+            picture("dialog-after-crash-" + suffix);
+            press(Qt::Key_Escape);
+            CHECK(!find("Restart game") && !find("Close") && focused() == "Play");
+        }
+    }
+    window.resize(1280, 720);
+    // A game chosen meanwhile starts when the dialog was closed.
+    run();
+    started.clear();
+    QMetaObject::invokeMethod(window.rootObject(), "endTitle", QVariant(QString(kSecond)), QVariant("Second"));
+    session->saveFailed(first, ENOSPC, true);
+    end({});
+    CHECK(find("First may not have saved") && focused() == "Continue" && started.isEmpty());
+    picture("dialog-before-next-game");
+    // Pressing it twice does not cancel that game.
+    press(Qt::Key_Return);
+    press(Qt::Key_Return);
+    QTest::qWait(50);
+    CHECK(!find("Continue") && started == QStringList(kSecond) && session->starting() && !session->stopping());
+    guest->show(true);
+    QTest::qWait(50);
+    end({});
+    CHECK(!find("Close") && !find("Continue"));
+    // A run without failures shows nothing.
+    run();
+    end({});
+    CHECK(!find("Close") && !find("Continue") && !find("First may not have saved: the disk is full."));
+    toPlay();
+    CHECK(focused() == "Play");
+    picture("clean-run");
+    // Long names, several games and the details leave the buttons in a small window.
+    {
+        const QByteArray folder = (base + "/meta/long").toUtf8();
+        write(folder + "/meta.xml",
+              "<menu><longname_en>" + QByteArray("Long name ").repeated(50) + "</longname_en></menu>");
+        const CafeUiTitle longer[] = {{0x0005000010000001, folder.constData(), ""},
+                                      {0x0005000010000002, folder.constData(), ""}};
+        TitleLibrary::setTitles(longer, 2);
+        window.resize(760, 480);
+        const auto inside = [&](const char *button) {
+            const QQuickItem *item = find(button);
+            return QRectF(0, 0, 760, 480).contains(item->mapRectToScene(QRectF(0, 0, item->width(), item->height())));
+        };
+        for (const bool crashed : {false, true}) {
+            session->launch(kFirst, "First");
+            guest->show(true);
+            QTest::qWait(50);
+            for (const uint64_t id : {first, first + 1}) session->saveFailed(id, EIO, true);
+            end(crashed ? "The runtime crashed." : "");
+            if (crashed) {
+                CHECK(find("Show details"));
+                click(find("Show details"));
+                QTest::qWait(50);
+            }
+            picture(crashed ? "long-names-after-crash" : "long-names");
+            CHECK(inside("Close") && (!crashed || inside("Hide details")));
+            const QQuickItem *text = find(crashed ? session->unsavedNotice() : session->unsavedCause());
+            CHECK(text && !text->property("truncated").toBool());
+            press(Qt::Key_Escape);
+            CHECK(!find("Close"));
+        }
+        TitleLibrary::setTitles(titles, 2);
+        window.resize(1280, 720);
+    }
+    QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
+    started = {kFirst, kFirst};
 
     // A ready game starts from the library while another game compiles in the background.
     hold_build(true);

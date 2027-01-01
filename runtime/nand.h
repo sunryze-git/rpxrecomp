@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -37,6 +38,8 @@ struct NandPath {
     // Host path; for an Ok status the last component need not exist.
     std::string host;
 };
+
+struct NandFile;
 
 class Nand {
 public:
@@ -96,6 +99,12 @@ public:
     // stats and other readers see it, as on the console. The mode must be one of the console's
     // (errno EINVAL).
     FILE *open_file(const std::string &host, const char *mode);
+    // What a process keeps of a file that open_file opened. failures: unsaved_files().count() from before that, as
+    // another handle's write can fail meanwhile.
+    NandFile opened(FILE *file, const char *mode, const std::string &host, uint64_t failures) const;
+    // The title whose save data a host path lies in, which is a user's folder or the common one below
+    // usr/save/<title ID>/user of the MLC.
+    std::optional<uint64_t> save_title(const std::string &host) const;
     bool make_dirs(const std::string &host);
     // Atomic: a reader sees the old or the new target, never neither. Both directories are synced
     // to storage afterwards. Neither this nor remove moves a directory with a read-only one below
@@ -163,6 +172,46 @@ bool nand_windows_name(std::string_view part);
 // Whether a fopen mode can change the file.
 bool nand_writes(const char *mode);
 
+// The saves that may not have reached the host's disk since the last clear(). Thread-safe, and needs no other lock.
+class UnsavedFiles {
+public:
+    struct Failure {
+        uint64_t title;
+        int error;
+    };
+    // Called with the first failure of a title, and again only after all its files were saved. Any thread, perhaps
+    // under the runtime lock.
+    using Listener = void (*)(uint64_t title, int error);
+    void listen(Listener listener);
+    void failed(const NandFile &file, int error);
+    // A file reached the disk and was closed. Only one that was emptied when it was opened, after the failure, is
+    // known to be whole: the host reports a lost write once, and a later sync succeeds without it.
+    void saved(const NandFile &file);
+    // A file or folder moved, maybe over a file. A whole one written since saves what that file lost.
+    void renamed(const std::string &from, const std::string &to);
+    // A file is gone, so its name says nothing of the next one. What it lost stays lost.
+    void removed(const std::string &host);
+    // How many failures there were so far.
+    uint64_t count() const;
+    // One failure of each title that has any left.
+    std::vector<Failure> left() const;
+    void clear();
+
+private:
+    struct Entry {
+        Failure failure;
+        uint64_t last; // the count with its last failure
+    };
+    mutable std::mutex lock_;
+    // By host path in lower case, as the guest's names ignore case.
+    std::unordered_map<std::string, Entry> files_;
+    // The files written whole while others had failed, with the count when they were opened.
+    std::unordered_map<std::string, uint64_t> whole_;
+    uint64_t count_ = 0;
+    Listener listener_ = nullptr;
+};
+UnsavedFiles &unsaved_files();
+
 // An open host file. Writable ones are flushed to storage when closed (unless ephemeral).
 struct NandFile {
     FILE *file = nullptr;
@@ -172,7 +221,14 @@ struct NandFile {
     bool ephemeral = false;
     // A close is under way, and nothing else may begin to use the file.
     bool closing = false;
+    // The title whose save it is, if it is one that can be written.
+    std::optional<uint64_t> save = {};
+    // Whether opening it emptied it, and unsaved_files().count() just before.
+    bool emptied = false;
+    uint64_t failures_before = 0;
 
+    // A write or a change of size failed with this errno.
+    void write_failed(int error) const;
     // All return 0, or the errno of the first step that failed.
     [[nodiscard]] int sync();
     [[nodiscard]] int close();
@@ -195,6 +251,7 @@ public:
 private:
     struct Copy {
         int descriptor;
+        NandFile file; // what it is, not to be used
         std::shared_ptr<std::mutex> io;
     };
     std::vector<Copy> copies_;

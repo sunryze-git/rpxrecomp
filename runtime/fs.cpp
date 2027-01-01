@@ -102,10 +102,10 @@ struct FileGate {
 ProcessLocal<std::unordered_map<uint32_t, std::shared_ptr<FileGate>>> g_file_gates;
 
 // Registers an open file or directory under the next handle, which FS and SAVE calls share.
-uint32_t add_file(FILE *file, const char *mode, const std::string &host) {
+uint32_t add_file(FILE *file, const char *mode, const std::string &host, uint64_t failures) {
     FsClientState &client = fs_client();
     uint32_t handle = client.next_handle++;
-    client.files[handle] = {file, nand_writes(mode), host, nand().is_ephemeral(host)};
+    client.files[handle] = nand().opened(file, mode, host, failures);
     (*g_file_gates)[handle] = std::make_shared<FileGate>();
     return handle;
 }
@@ -356,12 +356,13 @@ HLE(FSOpenFile) {
     struct stat info;
     bool exists = stat(path.host.c_str(), &info) == 0;
     if (exists && S_ISDIR(info.st_mode)) RETURN(kNotFile);
+    const uint64_t failures = unsaved_files().count();
     FILE *file = nand().open_file(path.host, mode.c_str());
     if (!file) {
         log_line("FSOpenFile: %s (%s) not found", name.c_str(), mode.c_str());
         RETURN(exists ? kAccessError : kNotFound);
     }
-    st32(ARG(4), add_file(file, mode.c_str(), path.host));
+    st32(ARG(4), add_file(file, mode.c_str(), path.host, failures));
     RETURN(kOk);
 }
 
@@ -436,6 +437,7 @@ HLE(FSWriteFile) {
     FILE *fp = nullptr;
     auto gate = pin_file(c->r[8], fp);
     if (!gate) RETURN(kNotFound);
+    const NandFile file = *find_file(c->r[8]);
     const void *buf = MEM(ARG(2));
     uint32_t size = ARG(3), count = ARG(4);
     sched_leave();
@@ -443,6 +445,7 @@ HLE(FSWriteFile) {
     {
         std::lock_guard io(gate->io_lock);
         result = fwrite(buf, size, count, fp);
+        if (size && result < count) file.write_failed(errno);
     }
     sched_enter();
     unpin_file(gate);
@@ -695,9 +698,10 @@ HLE(SAVEOpenFile) {
     struct stat info;
     bool exists = stat(path.host.c_str(), &info) == 0;
     if (exists && S_ISDIR(info.st_mode)) RETURN(kNotFile);
+    const uint64_t failures = unsaved_files().count();
     FILE *file = nand().open_file(path.host, mode.c_str());
     if (!file) RETURN(exists ? kAccessError : kNotFound);
-    st32(handle_out, add_file(file, mode.c_str(), path.host));
+    st32(handle_out, add_file(file, mode.c_str(), path.host, failures));
     RETURN(kOk);
 }
 

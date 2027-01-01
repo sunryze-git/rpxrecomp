@@ -307,6 +307,7 @@ int32_t open_file(Clients &state, Client &client, uint32_t request, uint32_t res
     NandPath target = resolve(client, path, nand_writes(mode) ? NandIntent::Write : NandIntent::Read);
     if (target.status != NandStatus::Ok) return error_for(target.status);
     bool exists = false, directory = false;
+    const uint64_t failures = unsaved_files().count();
     std::unique_ptr<FILE, int (*)(FILE *)> file(nullptr, fclose);
     auto open = [&] {
         struct stat info;
@@ -323,8 +324,7 @@ int32_t open_file(Clients &state, Client &client, uint32_t request, uint32_t res
         log_line("fsa: OpenFile %s (%s) %s", path.c_str(), mode, exists ? "refused" : "not found");
         return exists ? kAccessError : kNotFound;
     }
-    client.files[state.next_handle] = {file.release(), nand_writes(mode), target.host,
-                                       nand().is_ephemeral(target.host)};
+    client.files[state.next_handle] = nand().opened(file.release(), mode, target.host, failures);
     st32(response + 4, state.next_handle++);
     return kOk;
 }
@@ -342,6 +342,7 @@ int32_t transfer(Client &client, uint32_t request, ios::Buffer data, bool write)
         if (write) platform::prepare_access(MEM(data.addr), (uint64_t)size * count);
         size_t moved = write ? fwrite(MEM(data.addr), size, count, file->file)
                              : platform::fread_staged(MEM(data.addr), size, count, file->file);
+        if (write && size && moved < count) file->write_failed(errno);
         if (moved == 0 && ferror(file->file)) return kAccessError;
         return (int32_t)moved;
     });
@@ -356,8 +357,10 @@ int32_t append(Client &client, uint32_t request) {
     return access_host([&]() -> int32_t {
         struct stat info;
         if (!file->writable || fflush(file->file) != 0 || fstat(fileno(file->file), &info) != 0 ||
-            ftruncate(fileno(file->file), info.st_size + (off_t)size * count) != 0)
+            ftruncate(fileno(file->file), info.st_size + (off_t)size * count) != 0) {
+            file->write_failed(errno);
             return kAccessError;
+        }
         return (int32_t)count;
     });
 }

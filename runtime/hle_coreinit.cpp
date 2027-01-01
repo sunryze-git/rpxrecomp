@@ -179,6 +179,7 @@ HLE(FSAOpenFile) {
     sched_leave();
     NandPath path = nand().resolve(view, guest_path, writes ? NandIntent::Write : NandIntent::Read);
     int32_t error = kFsaOk;
+    const uint64_t failures = unsaved_files().count();
     FILE *file = nullptr;
     if (path.status == NandStatus::PermissionDenied) {
         error = kFsaPermissionError;
@@ -198,14 +199,14 @@ HLE(FSAOpenFile) {
     if (error != kFsaOk) RETURN(error);
     FsClientState &cur = fs_client();
     if (!cur.fsa_clients.count(client_handle)) {
-        NandFile orphan{file, writes, path.host, nand().is_ephemeral(path.host)};
+        NandFile orphan = nand().opened(file, mode.c_str(), path.host, failures);
         sched_leave();
         fsa_sync_result(orphan.close()); // only logs: the open fails anyway
         sched_enter();
         RETURN(kFsaInvalidClientHandle);
     }
     uint32_t handle = cur.next_fsa_file++;
-    cur.fsa_files[handle] = {file, writes, path.host, nand().is_ephemeral(path.host)};
+    cur.fsa_files[handle] = nand().opened(file, mode.c_str(), path.host, failures);
     g_fsa_io->locks[handle] = std::make_shared<FsaFileLock>();
     st32(out_handle, handle);
     RETURN(kFsaOk);

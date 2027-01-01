@@ -574,6 +574,11 @@ void missing_title(uint64_t title, bool home_pressed, uint64_t wanted) {
     if (loop.ui) loop.ui->missing_title(title, home_pressed, wanted);
 }
 
+void save_failed(uint64_t title, int error, bool over) {
+    std::lock_guard guard(loop.mutex);
+    if (!loop.quit && loop.ui && loop.ui->save_failed) loop.ui->save_failed(title, error, over);
+}
+
 kernel::Compiled compile_title(uint64_t title) {
     std::unique_lock guard(loop.mutex);
     if (loop.quit || loop.stopping) return kernel::Compiled::Stopped;

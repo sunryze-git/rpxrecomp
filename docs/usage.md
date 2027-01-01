@@ -220,6 +220,7 @@ firmware body and the game tickets.
 | Save backups | `.tar.gz` archives of `usr/save` in `backups/`, next to the console storage |
 | Backing up one game's saves | Game settings, under Save data |
 | Restoring a game's saves | Game settings, under Save data, lists the backups that hold saves of that game, also those of every game. **Restore…** replaces all saves of the game, for every user. Cafe first makes a backup of the current ones, which is then in the list too. Stop the running game first. If a restore is interrupted, the game has either its old saves or the restored ones, complete |
+| A save that may not have reached the disk | Cafe says so over the game and again when the game has ended, with the cause. A game started from the command line gives a line in the terminal |
 | Tool and dump | The release build of `rpxrecomp`, and the dump folder chosen under Console files ([default](#inputs)) |
 | `CAFE_DUMPS` | Use a different dump directory when Cafe starts |
 | `CAFE_REPO` | Set to the repository root if you built outside the default output tree, so Cafe can find the tool and dump |

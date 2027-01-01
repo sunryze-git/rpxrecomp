@@ -3,6 +3,8 @@
 #include "nandstore.h"
 #include "titles.h"
 #include <QDir>
+#include <cerrno>
+#include <cstring>
 #include <utility>
 
 namespace {
@@ -19,6 +21,19 @@ QString name_of(uint64_t id) {
     QString name = TitleLibrary::name(id);
     if (name.isEmpty()) name = NandStore::systemName(id);
     return name.isEmpty() ? catalog::titleId(id) : name;
+}
+
+// The title whose save folder has this ID.
+QString name_of_save(uint64_t id, const QString &running) {
+    // A longer name would push what happened out of the dialogs.
+    constexpr int kLongest = 60;
+    const auto shortened = [](const QString &name) {
+        return name.size() > kLongest ? name.left(kLongest - 1).trimmed() + u'…' : name;
+    };
+    if (!id) return shortened(running);
+    // An applet's folder has zeros for the end of its ID.
+    if (id >> 32 == 0x00050030 && !(id & 0xFF)) id |= 0x0A;
+    return shortened(name_of(id));
 }
 
 // What is wrong with a title without a program, and how to get it. Empty for one that Cafe cannot run.
@@ -79,6 +94,7 @@ void Session::returned(const QString &error, const QString &report, const QStrin
         emit notice(uncompiled_cause(wanted));
         return;
     }
+    unsaved = std::exchange(ending_unsaved, {});
     if (!uncompiled.isEmpty()) {
         failed_id = uncompiled;
         failed_title = name_of(wanted);
@@ -113,6 +129,37 @@ void Session::missing(uint64_t id, bool homePressed, uint64_t wanted) {
     if (!id) return;
     // The Wii U Menu asks for HOME Menu first when the player opens some apps.
     emit notice(!homePressed && is_home_menu(id) ? needs_home_menu(wanted, id) : uncompiled_cause(id));
+}
+
+void Session::saveFailed(uint64_t id, int error, bool over) {
+    const Unsaved save{name_of_save(id, title()), error};
+    if (over) ending_unsaved << save;
+    else emit notice(unsaved_text(save));
+}
+
+QString Session::unsaved_text(const Unsaved &save) {
+    return save.name + " may not have saved" +
+           (save.error == ENOSPC
+                ? QStringLiteral(": the disk is full.")
+                : QStringLiteral(" because of the error \"%1\".").arg(QString::fromLocal8Bit(strerror(save.error))));
+}
+
+QString Session::unsavedHeading() const {
+    if (unsaved.isEmpty()) return {};
+    return unsaved.size() == 1 ? unsaved[0].name + " may not have saved" : QStringLiteral("Some saves may be lost");
+}
+
+QString Session::unsavedCause() const {
+    if (unsaved.size() != 1) return unsavedNotice();
+    return unsaved[0].error == ENOSPC
+               ? QStringLiteral("The disk is full.")
+               : QStringLiteral("The error was \"%1\".").arg(QString::fromLocal8Bit(strerror(unsaved[0].error)));
+}
+
+QString Session::unsavedNotice() const {
+    QStringList lines;
+    for (const Unsaved &save : unsaved) lines << unsaved_text(save);
+    return lines.join('\n');
 }
 
 void Session::compile(uint64_t id) {

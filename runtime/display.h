@@ -107,5 +107,8 @@ kernel::Compiled compile_title(uint64_t title);
 // Ends the run as the interface's stop does, so that a title still running can save first. Any thread.
 void leave();
 void returned(const char *message, const char *report);
+// Tells the interface that a title's save may not have reached the disk, with the errno. Title 0 is a program without
+// an ID. over: the run has ended, and the title did not save again since. That comes just before returned. Any thread.
+void save_failed(uint64_t title, int error, bool over);
 
 } // namespace display
