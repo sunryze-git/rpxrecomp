@@ -11,6 +11,9 @@ These are the extra rules for coding agents.
   then `wait`. Never write a runner, benchmark script or lock of your own. If the bench cannot do
   something, use its `debug --reason` command and report the gap. Wrap other long builds and tests in
   `scripts/bench.py run --`.
+- Write Rust by the numbered rules in [docs/rust.md](docs/rust.md). Before final review of a Rust change, have
+  a fresh agent check it with each brief in [docs/rust-review.md](docs/rust-review.md) that fits, and fix
+  or answer every finding that blocks.
 - Before calling a feature or fix done, check each place it applies: Cafe and the command line; Linux
   x86-64, ARM64 and Windows; desktop and Steam Frame GPU drivers. In the PR, say which you tested, which
   don't apply and which are missing.

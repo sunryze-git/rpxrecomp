@@ -77,10 +77,11 @@ out of the review.
 
 ## First checks
 
-On Linux x86_64 and ARM64, pull request CI runs formatting, core tests and a host build:
+On Linux x86_64 and ARM64, pull request CI runs formatting, the Rust lints, core tests and a host build:
 
 ```sh
 scripts/format.sh --check
+make lint
 make test-core
 make host
 ```
@@ -94,7 +95,7 @@ make -C tests check-vulkan          # on lavapipe, Mesa's CPU driver
 
 `make test-core` uses the tools on your PATH and needs no GPU, Qt installation or console dump.
 
-- **Needs:** current stable Rust with Cargo (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3 and Pillow.
+- **Needs:** current stable Rust with Cargo and Clippy (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3 and Pillow.
 - **Compilers:** the Rust tests compile the generated LLVM IR with `clang` and what runs it with `c++`.
 - **Nix:** run `make shell` first.
 - **Not needed:** console files, a Vulkan driver or a display.
@@ -153,7 +154,7 @@ below run from the repository root. Use `make shell` for host and graphics tests
 
 | Change | Focused check |
 | --- | --- |
-| RPX loader, analysis, code generation or command line | `cargo test --locked` |
+| RPX loader, analysis, code generation or command line | `make lint` and `cargo test --locked` |
 | PowerPC instructions or helpers | `make -C tests check-ppc-helpers check-ppc-diff` |
 | Texture hashing | `make -C tests check-hash` |
 | Image comparisons or renderer test scripts | `make -C tests check-shot-diff check-conformance-tools` |
@@ -204,6 +205,7 @@ a source file, rebuild with `RECOMP_NO_CACHE=1` set before entering the shell.
 - Open separate PRs for unrelated changes.
 - Run `scripts/shell.sh scripts/format.sh` before committing. It formats C, C++, Rust and Python, and CI checks the result.
   In QML, match the surrounding code.
+- Write Rust by the rules in [Writing Rust here](docs/rust.md).
 - Keep comments short and limited to constraints the code cannot show.
 
 Review the commits and files that will appear in the PR, then push your branch to your fork
