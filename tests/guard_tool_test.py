@@ -213,6 +213,9 @@ class GuardToolTest(unittest.TestCase):
             "user.email=t@example.invalid",
             "-c",
             "commit.gpgsign=false",
+            # Maintenance left running by `git commit` can delete a worktree that is being added.
+            "-c",
+            "maintenance.auto=false",
         ]
         subprocess.run(["git", "init", "-q", "-b", "main", main], check=True)
         (main / ".agents/hooks").mkdir(parents=True)
