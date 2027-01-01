@@ -1008,6 +1008,20 @@ VkFormat Resources::depth_format(uint32_t guest_format) {
     }
 }
 
+VkFormat Resources::target_depth_format(const Target *target, const Surface &s, uint32_t layer, bool discard) {
+    const VkFormat native = depth_format(s.format);
+    if (!target || !target->image || target->image->format == native) return native;
+    const auto &held = target->layout;
+    if (held.width != s.width || held.height != s.height || held.aa != s.aa) return native;
+    if (discard && target->image->info.layers == 1 && s.depth == 1 && !layer) return native;
+    const uint32_t from = held.format & 63, to = s.format & 63;
+    if (from == to) return target->image->format;
+    if ((from != 0x11 && from != 0x12) || (to != 0x11 && to != 0x12) || !target->revision || !same_coverage(held, s) ||
+        depth_transcode(*target, s, native))
+        return native;
+    return target->image->format;
+}
+
 bool Resources::supports_depth_comparison(VkFormat format) { return device.depth_comparison(format); }
 
 BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*consume_fn)(void *), void *consume_ctx,
@@ -1017,7 +1031,8 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     if (mru.target && mru.addr_raw == s.image.raw) {
         Target &t = *mru.target;
         if (t.image && !t.reload && (matches(t.layout, s) || (layer < s.depth && array_prefix(t.layout, s))) &&
-            layer < t.image->info.layers) {
+            layer < t.image->info.layers &&
+            (!discard_reload || t.image->format == target_depth_format(&t, s, layer, true))) {
             const VkImageSubresourceRange sub{t.image->info.aspects, 0, 1, layer, 1};
             const auto format = t.image->format;
             return {
@@ -1029,7 +1044,7 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
     if (!has_depth_plane(s, layer)) throw std::invalid_argument("GX2 depth view outside its surface");
     const Consume consume{consume_fn, consume_ctx};
     auto &t = depths[s.image];
-    const VkFormat host_format = depth_format(s.format);
+    const VkFormat host_format = target_depth_format(&t, s, layer, discard_reload);
     bool compatible = t.image && t.layout.width == s.width && t.layout.height == s.height && t.layout.aa == s.aa &&
                       t.image->format == host_format;
     const bool replaced = discard_reload && compatible && t.image->info.layers == 1 && s.depth == 1 && !layer;
@@ -1120,6 +1135,10 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             depth_index.replace(t, s, watch);
             t.guest = std::move(watch);
             invalidate_target_coverage(s);
+        } else if (t.layout.format.raw != s.format.raw) {
+            // Attachments cached for the old format would draw without changing the layout back.
+            bump_rt_samples();
+            ++target_version_epoch;
         }
         t.layout = s;
     }
@@ -1131,29 +1150,36 @@ BorrowedView Resources::depth_fast(const Surface &s, uint32_t layer, void (*cons
             format, &t};
 }
 
-bool Resources::transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, Consume consume) {
+std::optional<Resources::DepthTranscode> Resources::depth_transcode(const Target &from, const Surface &s,
+                                                                    VkFormat format) const {
     const auto &image = from.image;
-    if (!gpu_detile() || !from.revision || from.reload || image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
-        to->info.samples != VK_SAMPLE_COUNT_1_BIT || !same_coverage(from.layout, s))
-        return false;
+    if (!gpu_detile() || !from.revision || from.reload || image->info.samples != VK_SAMPLE_COUNT_1_BIT || s.aa ||
+        !same_coverage(from.layout, s))
+        return std::nullopt;
     const auto from_level = TexelLevel::of(from.layout, 0, true), to_level = TexelLevel::of(s, 0, true);
-    if (!from_level || !to_level || !TexelPipe::tiles_depth(image->format, from_level->format)) return false;
-    const auto conversion = TexelPipe::conversion(*to_level, to->format, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (!from_level || !to_level || !TexelPipe::tiles_depth(image->format, from_level->format)) return std::nullopt;
+    const auto conversion = TexelPipe::conversion(*to_level, format, VK_IMAGE_ASPECT_DEPTH_BIT);
     // Every layer it tiles must still own its bytes, or the tile would hide the CPU's.
     uint64_t layers = 0;
     for (uint32_t layer = 0; layer < std::min({image->info.layers, from_level->slices, 64u}); ++layer) {
         if (!from.planes.contains({0, layer})) continue;
-        if (!from.owned.contains(target_span(from.layout, 0, layer))) return false;
+        if (!from.owned.contains(target_span(from.layout, 0, layer))) return std::nullopt;
         layers |= 1ull << layer;
     }
     const uint64_t bytes = std::max(uint64_t(from_level->slices) * from_level->slice_bytes,
                                     uint64_t(to_level->slices) * to_level->slice_bytes);
     const auto *guest = bytes <= UINT32_MAX ? mapped_memory(s.image, uint32_t(bytes)) : nullptr;
-    if (!conversion || !layers || !guest) return false;
+    if (!conversion || !layers || !guest) return std::nullopt;
+    return DepthTranscode{*from_level, *to_level, *conversion, layers, std::span(guest, size_t(bytes))};
+}
+
+bool Resources::transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, Consume consume) {
+    const auto plan = depth_transcode(from, s, to->format);
+    if (!plan) return false;
     if (consume) consume();
     if (!texels) texels = std::make_unique<TexelPipe>(device, recorder);
-    return texels->transcode(image, *from_level, layers, to, *to_level, *conversion, VK_IMAGE_ASPECT_DEPTH_BIT,
-                             to->info.layers, std::span(guest, size_t(bytes)));
+    return texels->transcode(from.image, plan->from, plan->layers, to, plan->to, plan->conversion,
+                             VK_IMAGE_ASPECT_DEPTH_BIT, to->info.layers, plan->guest);
 }
 
 TextureView Resources::depth(const Surface &s, uint32_t layer, const std::function<void()> &consume,
@@ -1746,7 +1772,8 @@ bool Resources::copy_depth(const Surface &from, uint32_t src_layer, const Surfac
         const bool current = existing && existing->image && !existing->reload && existing->revision &&
                              matches(existing->layout, to) && dst_layer < existing->image->info.layers &&
                              existing->owned.contains(destination);
-        if ((current || (full && (to.depth == 1 || same_array))) && image->format == depth_format(to.format)) {
+        if ((current || (full && (to.depth == 1 || same_array))) &&
+            image->format == target_depth_format(existing, to, dst_layer, full)) {
             auto dest = depth(to, dst_layer, {}, full);
             if (same_array) image = found->image;
             const VkImageAspectFlags aspects =

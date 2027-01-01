@@ -326,6 +326,7 @@ check-vulkan-raster: $(BUILD)/gx2_vk_raster_test
 	python3 run_cases.py $(VULKAN_JOBS) VULKAN_RASTER_CASES
 define RASTER_CASES
 	RECOMP_VK_READBACK_STRICT=0 $< | RECOMP_VK_DISABLE_OPTIONAL=1 | RECOMP_LATTE_RENDER_SCALE=2
+	    | RECOMP_VK_GPU_DETILE=0
 	$< cpu-target-rebind | RECOMP_LATTE_RENDER_SCALE=2
 	$< render-scale | RECOMP_LATTE_RENDER_SCALE=2 | RECOMP_LATTE_RENDER_SCALE=0.5
 	$< anisotropy
@@ -421,6 +422,8 @@ define RASTER_CASES
 	$< tiling-parity
 	$< texel-pipe-parity
 	$< depth-transcode
+	RECOMP_VK_READBACK_STRICT=0 $< depth-format-change | RECOMP_VK_GPU_DETILE=0 | RECOMP_VK_GPU_DETILE=1
+	    | RECOMP_VK_HIDE=VK_FORMAT_D24_UNORM_S8_UINT
 	$< strict-readback
 	$< color-resolve
 	$< msaa-depth-readback

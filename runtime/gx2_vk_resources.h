@@ -758,6 +758,14 @@ private:
     // none, its own texels elsewhere, so no store and readback precede the reload. False leaves it to
     // the store.
     bool merge_reconciled(Target &, bool depth);
+    struct DepthTranscode {
+        TexelLevel from, to;
+        TexelConversion conversion;
+        uint64_t layers;
+        std::span<const uint8_t> guest;
+    };
+    // How transcode_depth would load a depth target into an image of this format for layout s, if it can.
+    std::optional<DepthTranscode> depth_transcode(const Target &from, const Surface &s, VkFormat format) const;
     // Loads a depth target's drawn layers into to, a new image for layout s at the same coverage, on
     // the GPU through the guest bytes they store. False, with nothing recorded, when not covered.
     bool transcode_depth(const Target &from, const Surface &s, const ImagePtr &to, Consume consume);
@@ -992,6 +1000,9 @@ public:
     // The host format of a depth target of guest format: D16 for 0x05, D24S8 for 0x11 where the device
     // samples and copies it, and D32F_S8 otherwise.
     VkFormat depth_format(uint32_t guest_format);
+    // The host format depth() gives s. A target that changes between 0x11 and 0x12 keeps its image if the
+    // GPU cannot convert it, as with multisampling, because a new image would lose the contents.
+    VkFormat target_depth_format(const Target *target, const Surface &s, uint32_t layer, bool discard);
     // The image format that holds a packed guest format in its own layout when the device samples and copies
     // it, else RGBA32F for channels that RGBA8 cannot hold exactly, else `fallback`.
     VkFormat native_packed_format(uint32_t format, VkFormat fallback) const;

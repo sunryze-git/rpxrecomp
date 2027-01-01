@@ -22603,22 +22603,44 @@ void rectangle(latte::Processor &cp) {
     assert(latte::unpack_depth24_float(0xE80000) == 0.75f);
     assert(latte::pack_depth24_float(-1.f) == 0 && latte::pack_depth24_float(NAN) == 0);
     assert(latte::pack_depth24_float(INFINITY) == 0xF00000);
-    for (uint32_t ref : {0x51u, 0x52u}) {
-        commands.clear();
-        reg(0x280A0, 0x1A << 2);
-        reg(0x28238, 15);
-        reg(0x28808, 0x00CC0000);
-        reg(0x28D0C, 0);
-        reg(0x28800, (2 << 8) | (1 << 4) | 3);
-        reg(0x28430, 0xFFFF00 | ref);
-        for (unsigned i = 0; i < 4; ++i) reg(0x31008 + 16 * i, std::bit_cast<uint32_t>(0.5f));
-        uint32_t channels = ref == 0x51 ? 5 | (4 << 3) : 4 | (5 << 3);
-        instruction(ps, 0, (0x28u << 23) | (1u << 21) | channels | (4 << 6) | (5 << 9));
-        commands.insert(commands.end(), {0xC0012D00, 4, 2});
+    // The stencil survives a change to 8_24_FLOAT and back. Its depth bits mean other values there.
+    for (uint32_t info : {5u, 3u})
+        for (uint32_t ref : {0x51u, 0x52u}) {
+            commands.clear();
+            reg(0x28010, info);
+            reg(0x280A0, 0x1A << 2);
+            reg(0x28238, 15);
+            reg(0x28808, 0x00CC0000);
+            reg(0x28D0C, 0);
+            reg(0x28800, (2 << 8) | 1 | (info == 3 ? (1 << 4) | 2 : 0));
+            reg(0x28430, 0xFFFF00 | ref);
+            for (unsigned i = 0; i < 4; ++i) reg(0x31008 + 16 * i, std::bit_cast<uint32_t>(0.5f));
+            uint32_t channels = ref == 0x51 ? 5 | (4 << 3) : 4 | (5 << 3);
+            instruction(ps, 0, (0x28u << 23) | (1u << 21) | channels | (4 << 6) | (5 << 9));
+            commands.insert(commands.end(), {0xC0012D00, 4, 2});
+            submit(cp, commands);
+            pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+            for (unsigned i = 0; i < pixels.size(); i += 4)
+                assert(pixels[i] == 255 && pixels[i + 1] == 0 && pixels[i + 2] == 0 && pixels[i + 3] == 255);
+        }
+    // A clear through the other format between two equal draws does not leave the buffer in that format.
+    {
+        auto &db = *host<gx2::DepthBuffer>(0x8100);
+        db = {};
+        db.surface = fixture_surface(0x14000, 0x12);
+        db.surface.use = 4;
+        db.surface.tile_mode = 16;
+        gx2::calc_surface(db.surface);
+        assert(db.surface.pitch == 32 && db.surface.image_size == 4096);
+        const std::vector<uint32_t> draw{0x28800 / 4, (7 << 8) | (7 << 4) | 7, 0xC0012D00, 4, 2};
+        submit(cp, draw);
+        gx2::renderer().clear_depth(0x8100, 0, 0x33, 2);
+        submit(cp, draw);
+        gx2::renderer().store_surfaces(0x14000, db.surface.image_size);
+        uint32_t word;
+        memcpy(&word, ram + 0x14000, 4);
+        assert(word >> 24 == 0x33 && std::abs(int(word & 0xffffff) - 0x800000) <= 1);
         submit(cp, commands);
-        pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
-        for (unsigned i = 0; i < pixels.size(); i += 4)
-            assert(pixels[i] == 255 && pixels[i + 1] == 0 && pixels[i + 2] == 0 && pixels[i + 3] == 255);
     }
     // Compare two references against the saved 0.75 depth, with depth writes disabled.
     instruction(ps, 2, 1u << 23);
@@ -22971,6 +22993,96 @@ void depth_transcode_matrix() {
                     ++cases;
                 }
     std::printf("depth-transcode: %u cases passed\n", cases);
+}
+
+// A depth buffer keeps its contents when it changes between 8_24 and 8_24_FLOAT, whether or not both have the
+// same host format, and keeps what was drawn in the other format when it changes back.
+void depth_format_change() {
+    using namespace gx2::vk;
+    auto &device = display::open_vulkan().device;
+    Recorder recorder(device);
+    auto surface = [](uint32_t address, uint32_t format, uint32_t aa, uint32_t mode) {
+        auto s = fixture_surface(address, format, aa);
+        s.tile_mode = mode;
+        s.use = 4;
+        gx2::calc_surface(s);
+        return s;
+    };
+    auto clear = [&](Resources &resources, const gx2::Surface &s, VkImageAspectFlags aspects, uint32_t stencil) {
+        const auto view = resources.depth(s, 0, {}, aspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+        recorder.image_access(view.image, view.range, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearDepthStencilValue value{0.75f, stencil};
+        const VkImageSubresourceRange range{aspects, 0, 1, 0, 1};
+        vkCmdClearDepthStencilImage(recorder.commands(), view.image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    &value, 1, &range);
+        resources.written(s, 0, 0, true);
+    };
+    constexpr VkImageAspectFlags both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    uint32_t cases = 0, failed = 0;
+    for (uint32_t aa : {0u, 2u})
+        for (uint32_t mode : {2u, 4u})
+            for (auto [first, second] : {std::pair{0x11u, 0x12u}, std::pair{0x12u, 0x11u}}) {
+                Resources resources(device, recorder);
+                const auto from = surface(0x30000, first, aa, mode), other = surface(0x30000, second, aa, mode);
+                const auto to = fixture_surface(0x20000, first);
+                std::fill_n(MEM(from.image), uint32_t(from.image_size), uint8_t(0));
+                const uint32_t depth = first == 0x11 ? 0xbfffff : 0xe80000;
+                auto expect = [&](const char *step, const gx2::Surface &s, uint32_t stencil) {
+                    resources.depth(s);
+                    assert(resources.copy_depth(s, 0, to, 0, 12, {0, 0, 32, 32}));
+                    uint32_t width, height, word;
+                    const auto rows = gx2::read_level(to, 0, 0, width, height);
+                    std::memcpy(&word, rows.data() + (5 * width + 7) * 4, 4);
+                    const bool good = word == (stencil << 24 | depth);
+                    if (!good)
+                        std::printf("depth-format-change: %ux mode %u from %#x, %s: %08x\n", 1u << aa, mode, first,
+                                    step, word);
+                    ++cases;
+                    failed += !good;
+                };
+                clear(resources, from, both, 0x51);
+                resources.depth(other);
+                expect("changed and back", from, 0x51);
+                clear(resources, other, VK_IMAGE_ASPECT_STENCIL_BIT, 0xa4);
+                expect("stencil written in the other format", from, 0xa4);
+                if (!aa) {
+                    // The CPU's bytes join the GPU's although the format changed before the target took them.
+                    const uint32_t patch = 0x33000000 | depth;
+                    for (uint32_t n = 0; n < 64; n += 4) std::memcpy(MEM(from.image + n), &patch, 4);
+                    resources.guest_changed(from.image, 64, 0, 0, true);
+                    resources.depth(other);
+                    expect("CPU write before the change", from, 0xa4);
+                    resources.store_surface(from);
+                    uint32_t word;
+                    std::memcpy(&word, MEM(from.image), 4);
+                    ++cases;
+                    failed += word != patch;
+                }
+                recorder.finish(true);
+            }
+    // A copy from a target with its own host format replaces one that kept the other format's image.
+    {
+        Resources resources(device, recorder);
+        const auto source = surface(0x28000, 0x12, 0, 4), dest = surface(0x30000, 0x12, 0, 4);
+        const auto to = fixture_surface(0x20000, 0x12);
+        clear(resources, surface(0x30000, 0x11, 0, 4), both, 0x51);
+        resources.depth(dest);
+        clear(resources, source, both, 0x77);
+        for (auto [from, into] : {std::pair{&source, &dest}, std::pair{&dest, &to}}) {
+            resources.depth(*from);
+            assert(resources.copy_depth(*from, 0, *into, 0, 12, {0, 0, 32, 32}));
+        }
+        uint32_t width, height, word;
+        const auto rows = gx2::read_level(to, 0, 0, width, height);
+        std::memcpy(&word, rows.data(), 4);
+        ++cases;
+        failed += word != 0x77e80000;
+        recorder.finish(true);
+    }
+    std::printf("depth-format-change: %u of %u checks failed\n", failed, cases);
+    std::fflush(stdout);
+    assert(!failed);
 }
 
 void texel_pipe_parity() {
@@ -23681,6 +23793,7 @@ int main(int argc, char **argv) {
             else if (name == "tiling-parity") tiling_parity();
             else if (name == "texel-pipe-parity") texel_pipe_parity();
             else if (name == "depth-transcode") depth_transcode_matrix();
+            else if (name == "depth-format-change") depth_format_change();
             else if (name == "strict-readback") strict_readback();
             else if (name == "color-resolve") color_resolve(cp);
             else if (name == "depth-readback" || name == "msaa-depth-readback")
