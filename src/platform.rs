@@ -114,7 +114,10 @@ mod tests {
 
         fs::write(&console.mods, "").unwrap();
         let error = console.build_game(0x0005_0000_1234_5678).unwrap_err();
-        assert!(error.contains("the mods folder cannot be read"), "{error}");
+        assert!(
+            error.contains("the mods folder ") && error.contains(" cannot be read"),
+            "{error}"
+        );
         fs::remove_file(&console.mods).unwrap();
 
         console.build_game(0x0005_0000_1234_5678).unwrap();

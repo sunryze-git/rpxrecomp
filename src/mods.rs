@@ -1,7 +1,7 @@
 //! Code mods selected at recompile time. Keep in sync with runtime/mods.cpp.
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
@@ -272,17 +272,21 @@ pub fn read(dir: &Path) -> Result<Mod, String> {
 /// A zero title ID selects all enabled mods, as in the runtime. A missing folder holds no mods. A mod that
 /// cannot be read is named and skipped.
 pub fn discover_for_title(root: &Path, title_id: u64) -> Result<Vec<Mod>, String> {
-    // Cafe shows only what follows the last colon and space, so that part is a sentence of its own.
-    let unreadable = |e| {
-        format!(
-            "{}: the mods folder cannot be read because of the error \"{e}\"",
-            root.display()
-        )
+    // Cafe shows only what follows the last colon and space, so the folder is named without one.
+    let unreadable = |e: io::Error| {
+        let cause = match e.kind() {
+            ErrorKind::PermissionDenied => "its permissions are wrong".to_owned(),
+            _ => format!("of the error \"{e}\""),
+        };
+        let root = root.display();
+        format!("the mods folder {root} cannot be read because {cause}")
     };
     let entries = match fs::read_dir(root) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries.map_err(unreadable)?,
     };
+    // A folder can be listed without the permission to open what is in it.
+    fs::metadata(root.join(".")).map_err(unreadable)?;
     let mut mods = Vec::new();
     for entry in entries {
         let dir = entry.map_err(unreadable)?.path();
@@ -314,6 +318,8 @@ pub fn discover_for_title(root: &Path, title_id: u64) -> Result<Vec<Mod>, String
 mod tests {
     use super::*;
     use crate::title::Staging;
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn parses_code_mod_and_validates_runtime_fields() {
@@ -412,9 +418,26 @@ code_hooks="0x02002000", "02001000"
         assert_eq!(
             discover_for_title(&root, 1).unwrap_err(),
             format!(
-                "{}: the mods folder cannot be read because of the error \"{cause}\"",
+                "the mods folder {} cannot be read because of the error \"{cause}\"",
                 root.display()
             )
         );
+        fs::remove_file(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        // Without the first, the folder cannot be listed. Without the second, nothing in it can be opened.
+        for mode in [0o300, 0o400] {
+            fs::set_permissions(&root, Permissions::from_mode(mode)).unwrap();
+            if fs::metadata(root.join(".")).is_ok() && fs::read_dir(&root).is_ok() {
+                continue; // root may do both
+            }
+            assert_eq!(
+                discover_for_title(&root, 1).unwrap_err(),
+                format!(
+                    "the mods folder {} cannot be read because its permissions are wrong",
+                    root.display()
+                )
+            );
+        }
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
     }
 }
