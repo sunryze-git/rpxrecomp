@@ -651,16 +651,20 @@ def gpu_clients(title=()):
         if not entry.name.isdigit() or int(entry.name) in title:
             continue
         try:
-            name = (entry / "comm").read_text().strip()
-            for file in (entry / "fd").iterdir():
-                if os.readlink(file).startswith("/dev/dri/"):
-                    about = (entry / "fdinfo" / file.name).read_text()
-                    if client := re.search(r"^drm-client-id:\s*(\d+)", about, re.M):
-                        spent = re.findall(r"^drm-engine-(?:gfx|compute|render):\s*(\d+) ns", about, re.M)
-                        # A client can have several files, in several processes.
-                        found[client[1]] = name, sum(map(int, spent)) / 1e9
+            name, files = (entry / "comm").read_text().strip(), list((entry / "fd").iterdir())
         except OSError:
             continue  # It has ended or belongs to someone else.
+        for file in files:
+            try:
+                if not os.readlink(file).startswith("/dev/dri/"):
+                    continue
+                about = (entry / "fdinfo" / file.name).read_text()
+            except OSError:
+                continue  # Only this file has closed. A client left out here would seem to start between two readings.
+            if client := re.search(r"^drm-client-id:\s*(\d+)", about, re.M):
+                spent = re.findall(r"^drm-engine-(?:gfx|compute|render):\s*(\d+) ns", about, re.M)
+                # A client can have several files, in several processes.
+                found[client[1]] = name, sum(map(int, spent)) / 1e9
     return found
 
 

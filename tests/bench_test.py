@@ -1042,6 +1042,33 @@ class BenchTest(unittest.TestCase):
         self.assertAlmostEqual(result["other_gpu"], 40)
         self.assertEqual((result["worst"], result["missed"]), (12, 1))
 
+    @contextmanager
+    def proc(self, files):
+        """Let the bench read these files, by path below /proc, in order of their names."""
+        root = self.dir / "proc"
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            if text.startswith("/"):
+                (root / name).symlink_to(text)
+            else:
+                (root / name).write_text(text)
+        with (
+            unittest.mock.patch.object(bench, "Path", lambda path: Path(str(path).replace("/proc", str(root), 1))),
+            unittest.mock.patch.object(
+                Path, "iterdir", lambda path: iter([path / n for n in sorted(os.listdir(path))])
+            ),
+        ):
+            yield
+
+    def test_a_file_that_closes_hides_no_gpu_client(self):
+        about = "drm-client-id: 5\ndrm-engine-gfx: 3000000000 ns\ndrm-engine-compute: 1000000000 ns\n"
+        files = {"7/comm": "game\n", "7/fd/3": "closed: not a link any more", "7/fd/4": "/dev/dri/renderD128"}
+        # File 5 closes after its link was read, so it has no fdinfo.
+        files |= {"7/fd/5": "/dev/dri/renderD128", "7/fd/6": "/dev/dri/renderD128"}
+        files |= {"7/fdinfo/4": about, "7/fdinfo/6": about.replace("5", "6", 1)}
+        with self.proc(files):
+            self.assertEqual(bench.gpu_clients(), {"5": ("game", 4.0), "6": ("game", 4.0)})
+
     def test_cpu_time_is_finer_than_a_tick(self):
         proc = subprocess.Popen(
             ["sleep", "61"], env=os.environ | {bench.TAG: self.dir.name, bench.OWNER: str(self.state)}
