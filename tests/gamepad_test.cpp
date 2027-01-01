@@ -470,25 +470,27 @@ void test_script() {
     }
 }
 
+// Starts SDL with only the virtual devices of the tests. A real controller would add its own input, and the tests
+// would vibrate it. SDL_Quit forgets the hints, and the environment cannot change these.
+bool start_sdl() {
+    SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE);
+    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0xffff/0xffff", SDL_HINT_OVERRIDE);
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        std::printf("skip virtual devices: %s\n", SDL_GetError());
+        return false;
+    }
+    const bool isolated = !SDL_HasJoystick();
+    CHECK(isolated);
+    if (!isolated) SDL_Quit(); // before a test vibrates it
+    return isolated;
+}
+
 // A virtual controller stands in for hardware: it shows up as a gamepad, its state is read and it
 // goes away without leaving anything open.
 void test_virtual_controller() {
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
-        std::printf("skip virtual controller: %s\n", SDL_GetError());
-        return;
-    }
+    if (!start_sdl()) return;
     {
         Gamepads pads;
-        // Keep physical controllers out of this test's local input state.
-        int count = 0;
-        auto *ids = SDL_GetGamepads(&count);
-        for (int i = 0; i < count; ++i) {
-            SDL_Event unplug{};
-            unplug.type = SDL_EVENT_GAMEPAD_REMOVED;
-            unplug.gdevice.which = ids[i];
-            pads.handle(unplug);
-        }
-        SDL_free(ids);
         CHECK(pads.available() && !pads.connected());
         SDL_VirtualJoystickDesc desc;
         SDL_INIT_INTERFACE(&desc);
@@ -744,10 +746,7 @@ const Gamepads::Info *info(const std::vector<Gamepads::Info> &list, const Device
 }
 
 void test_devices() {
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
-        std::printf("skip virtual devices: %s\n", SDL_GetError());
-        return;
-    }
+    if (!start_sdl()) return;
     {
         Gamepads pads;
         Device first("First", 0x1111, 1, SDL_JOYSTICK_TYPE_GAMEPAD, true),
@@ -848,7 +847,7 @@ void test_devices() {
     }
     SDL_Quit();
     // The next start gets the saved layout first and the controller later.
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) return;
+    if (!start_sdl()) return;
     for (const bool saved : {false, true}) {
         Gamepads pads;
         if (saved) CHECK(pads.add_mapping(mapping.c_str()));
@@ -863,7 +862,7 @@ void test_devices() {
 // Each type of controller with names or letters of its own, by the IDs of a real one: its letters
 // give the right buttons and every button it has gets a name of its own.
 void test_types() {
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) return;
+    if (!start_sdl()) return;
     const struct {
         uint16_t vendor, product;
         SDL_GamepadType type;
