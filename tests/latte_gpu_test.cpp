@@ -22720,6 +22720,23 @@ static void check_hardware_profile() {
     one_heap.memoryHeapCount = 1;
     one_heap.memoryHeaps[0] = {16ull << 30, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
     assert(Device::HardwareProfile::classify_uma(VK_PHYSICAL_DEVICE_TYPE_OTHER, one_heap));
+
+    // RADV on the Steam Deck has local and cached memory the CPU can map, but no type that is both.
+    constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                    mapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    VkPhysicalDeviceMemoryProperties apu = two_heap;
+    apu.memoryTypeCount = 4;
+    apu.memoryTypes[0] = {local, 0};
+    apu.memoryTypes[1] = {mapped, 1};
+    apu.memoryTypes[2] = {local | mapped, 0};
+    apu.memoryTypes[3] = {mapped | cached, 1};
+    assert(!Device::HardwareProfile::has_cached_local_memory(apu));
+    // Turnip on the Steam Frame has one.
+    one_heap.memoryTypeCount = 2;
+    one_heap.memoryTypes[0] = {local | mapped, 0};
+    one_heap.memoryTypes[1] = {local | mapped | cached, 0};
+    assert(Device::HardwareProfile::has_cached_local_memory(one_heap));
 }
 
 void device_capabilities() {

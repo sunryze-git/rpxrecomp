@@ -56,8 +56,8 @@ struct Chunk {
                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_AUTO;
-        const bool cached = read || (batch_writes && device.hardware.is_uma);
-        if (batch_writes && device.hardware.is_uma) alloc.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const bool cached = read || (batch_writes && device.hardware.cached_uploads);
+        if (batch_writes && device.hardware.cached_uploads) alloc.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         alloc.flags =
             VMA_ALLOCATION_CREATE_MAPPED_BIT | (cached ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
                                                        : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
@@ -397,7 +397,7 @@ struct Recorder::Slot {
         if (timestamps) vkDestroyQueryPool(device.logical(), timestamps, nullptr);
     }
     Slice allocate(size_t bytes, bool read, VkDeviceSize alignment = 0, bool batch_writes = true) {
-        const bool bulk = !read && !batch_writes && !device.hardware.is_uma;
+        const bool bulk = !read && !batch_writes && !device.hardware.cached_uploads;
         auto &chunks = read ? downloads : bulk ? bulk_uploads : uploads;
         size_t *cursor = read ? nullptr : bulk ? &bulk_upload_cursor : &upload_cursor;
         if (!alignment)

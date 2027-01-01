@@ -110,9 +110,13 @@ class Device {
 public:
     struct HardwareProfile {
         bool is_uma = false;
+        // Uploads can be written to cached memory that is local to the GPU. Shared memory alone does not promise
+        // this: RADV has no such type on the Steam Deck.
+        bool cached_uploads = false;
 
         static bool classify_uma(VkPhysicalDeviceType device_type,
                                  const VkPhysicalDeviceMemoryProperties &memory) noexcept;
+        static bool has_cached_local_memory(const VkPhysicalDeviceMemoryProperties &memory) noexcept;
     };
     HardwareProfile hardware{};
     // The selected GPU as device selection sees it, before optional features are enabled.

@@ -27,6 +27,14 @@ bool Device::HardwareProfile::classify_uma(VkPhysicalDeviceType device_type,
     return true;
 }
 
+bool Device::HardwareProfile::has_cached_local_memory(const VkPhysicalDeviceMemoryProperties &memory) noexcept {
+    constexpr VkMemoryPropertyFlags wanted =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+        if ((memory.memoryTypes[i].propertyFlags & wanted) == wanted) return true;
+    return false;
+}
+
 void set_sched_lock_hooks(SchedLockHooks hooks) {
     g_sched_relock_raw.store(hooks.relock_raw, std::memory_order_release);
     g_sched_unlock_raw.store(hooks.unlock_raw, std::memory_order_release);
@@ -841,6 +849,7 @@ Device::Device(Options options, Diagnostics &diagnostics) : Device() {
     VkPhysicalDeviceMemoryProperties memory{};
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
     hardware.is_uma = HardwareProfile::classify_uma(properties.deviceType, memory);
+    hardware.cached_uploads = hardware.is_uma && HardwareProfile::has_cached_local_memory(memory);
     std::fprintf(stderr, "Vulkan memory=%s push_descriptors=%d host_image_copy=%d\n",
                  hardware.is_uma ? "Uma" : "Discrete", cmd_push_descriptor_set != nullptr, host_image_copy);
     vkGetDeviceQueue(handle, family, 0, &graphics);
