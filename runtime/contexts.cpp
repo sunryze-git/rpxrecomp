@@ -1347,7 +1347,7 @@ bool context_syscall(PPCContext *c, uint32_t addr) {
     case 0x0E: timer_call(c, number); break;
     case 0x19:
         if (log_enabled()) log("process exits with %d", (int)c->r[3]);
-        if (!exit_process()) fatal("the process exited with %d", (int)c->r[3]);
+        if (!exit_process()) request_host_exit((int)c->r[3]);
         stop_thread_if_exiting();
         break;
     case 0x1C: start_core(c); break;

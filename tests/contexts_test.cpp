@@ -26,8 +26,11 @@ void fatal(const char *, ...) {
     abort();
 }
 void crash_thread_init() {}
+static void (*on_quit)(int);
 namespace display {
-void quit(int) {}
+void quit(int status) {
+    if (on_quit) on_quit(status);
+}
 } // namespace display
 static std::vector<Process *> live;
 struct StopTimer {};
@@ -57,6 +60,12 @@ void kernel::register_drivers(PPCContext *) {}
 uint32_t loaded_library_function(const char *, const char *) { abort(); }
 uint32_t Arena::alloc(uint32_t, int32_t) { abort(); }
 bool kernel::log_enabled() { return false; }
+bool kernel::exit_process() { return false; }
+// What the other system calls use.
+uint64_t title_id() { abort(); }
+uint32_t read_register(uint32_t, uint32_t) { abort(); }
+void write_register(uint32_t, uint32_t, uint32_t) { abort(); }
+bool ios::submit(uint32_t, uint32_t) { abort(); }
 void kernel::log(const char *, ...) { abort(); }
 
 static uint32_t delivered;
@@ -878,6 +887,29 @@ static bool test_load_of_running_context(uint32_t context) {
     return false;
 }
 
+// A program run alone ends the host program with its own status. That is no fault, so there is no crash report.
+static bool test_exit_alone() {
+    pid_t child = fork();
+    if (!child) {
+        sched_enter();
+        Vehicle *v = new_vehicle(*g_cores);
+        tls_vehicle = v;
+        v->core = 0;
+        g_cores->runs_coreinit = 1;
+        sched_leave();
+        on_fatal = [] { _exit(1); };
+        on_quit = [](int status) { _exit(status == 7 ? 0 : 2); };
+        v->ctx.r[0] = 0x1900;
+        v->ctx.r[3] = 7;
+        context_syscall(&v->ctx, 0x100);
+        _exit(3);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+    fputs("the exit of a program run alone is a fault\n", stderr);
+    return false;
+}
+
 static void test_host_atomics(Process &process) {
     static uint32_t versions[PPC_RESERVE_SLOTS];
     RecompBundle bundle{.reserve_versions = versions};
@@ -940,7 +972,7 @@ int main() {
     // Sanitizer runtimes start a helper thread on the first pthread_create, which would count as a leak.
     std::thread([] {}).join();
     int before = task_count();
-    if (!test_load_of_running_context(kThread)) return 1;
+    if (!test_load_of_running_context(kThread) || !test_exit_alone()) return 1;
     test_event_interrupt(process);
     test_rendezvous_order(process);
     test_wait_rendezvous(process);
