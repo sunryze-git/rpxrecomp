@@ -112,11 +112,13 @@ fn compressor() -> Compress {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") {
         // SAFETY: the CPU has the features the function is compiled for.
+        #[expect(unsafe_code, reason = "the features were just detected")]
         return |hash, blocks| unsafe { sha_ni(hash, blocks) };
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         // SAFETY: the CPU has the features the function is compiled for.
+        #[expect(unsafe_code, reason = "the features were just detected")]
         return |hash, blocks| unsafe { armv8_sha2(hash, blocks) };
     }
     portable
@@ -126,6 +128,10 @@ fn compressor() -> Compress {
 /// # Safety
 /// The CPU must have SHA and SSE4.1.
 #[target_feature(enable = "sha,sse4.1")]
+#[expect(
+    unsafe_code,
+    reason = "these instructions load and store through pointers"
+)]
 fn sha_ni(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::x86_64::{
         __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi64x,
@@ -179,6 +185,10 @@ fn sha_ni(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
 /// # Safety
 /// The CPU must have SHA-2.
 #[target_feature(enable = "sha2")]
+#[expect(
+    unsafe_code,
+    reason = "these instructions load and store through pointers"
+)]
 fn armv8_sha2(hash: &mut [u32; 8], blocks: &[[u8; 64]]) {
     use std::arch::aarch64::{
         uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8,

@@ -1,12 +1,11 @@
 //! `rpxrecomp nand backups` and `restore-save`: finds the save backups of a title and puts one back.
 //! A backup is what Cafe makes: a `.tar.gz` of `usr/save` or of one title's folder in it.
 
-use super::{lock, sync_dir, sync_file_system};
-use crate::title;
+use super::{lock, sync_dir};
+use crate::{sys, title};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -23,16 +22,7 @@ fn save_folder(id: &str) -> Result<String, String> {
 fn tar() -> Command {
     let mut tar = Command::new("tar");
     tar.env_remove("TAR_OPTIONS").stdin(Stdio::null());
-    // SAFETY: prctl is async-signal-safe.
-    unsafe {
-        tar.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    sys::end_with_parent(&mut tar);
     tar
 }
 
@@ -116,7 +106,7 @@ pub(super) fn restore(archive: &Path, id: &str, kept: &Path, root: &Path) -> Res
     }
     let staging = title::Staging::new(&saves).map_err(failed(&saves))?;
     unpack(archive, &member, &staging.path)?;
-    sync_file_system(&staging.path).map_err(failed(&staging.path))?;
+    sys::sync_file_system(&staging.path).map_err(failed(&staging.path))?;
     if files > 0 {
         back_up(&mlc, &member, kept)?;
     }

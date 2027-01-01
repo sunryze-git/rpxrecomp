@@ -3,11 +3,10 @@
 //! for `/vol`.
 
 use crate::rpx::Rpx;
+use crate::sys;
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,32 +49,7 @@ impl Staging {
     /// Puts the directory in the place of `to` in one step, so that a complete one is there at any
     /// time. Dropping this removes the replaced one.
     pub fn exchange(&self, to: &Path) -> io::Result<()> {
-        rename(&self.path, to, libc::RENAME_EXCHANGE)
-    }
-}
-
-/// Renames a file, but never over another one.
-pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    rename(from, to, libc::RENAME_NOREPLACE)
-}
-
-fn rename(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are strings that end in a null byte and outlive the call.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            flags,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        sys::exchange(&self.path, to)
     }
 }
 
@@ -528,7 +502,7 @@ pub(crate) fn tree_size(from: &Path, links: bool) -> io::Result<u64> {
 
 /// Refuses a copy of `needed` bytes that cannot fit in `directory`.
 pub fn require_space(directory: &Path, needed: u64) -> Result<(), String> {
-    match free_space(directory) {
+    match sys::free_space(directory) {
         Some(free) if free < needed => Err(format!(
             "{}: there is not enough free space on this disk. The copy needs {:.1} GB and {:.1} GB is free",
             directory.display(),
@@ -540,32 +514,11 @@ pub fn require_space(directory: &Path, needed: u64) -> Result<(), String> {
     }
 }
 
-/// The free space on a file system where a copy takes its full size. Others can compress it or share its
-/// blocks with the source, so there only the copy itself can tell.
-#[cfg(target_os = "linux")]
-fn free_space(directory: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    const EXT4: u32 = 0xEF53;
-    const TMPFS: u32 = 0x0102_1994;
-    let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).ok()?;
-    let mut system = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    if unsafe { libc::statfs(path.as_ptr(), system.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let system = unsafe { system.assume_init() };
-    matches!(system.f_type as u32, EXT4 | TMPFS).then(|| system.f_bavail * system.f_bsize as u64)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn free_space(_: &Path) -> Option<u64> {
-    None
-}
-
 /// `copy_tree` for a title, which can come from anyone.
 pub(crate) fn copy_title_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for path in list(from)? {
-        if crate::interrupted() {
+        if sys::interrupted() {
             return Err(io::Error::other("canceled"));
         }
         refuse_link(&path)?;

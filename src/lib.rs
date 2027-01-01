@@ -24,31 +24,15 @@ pub mod ppc;
 pub mod rpx;
 mod sha1;
 pub mod sha256;
+mod sys;
 pub mod title;
+
+pub use sys::handle_interrupts;
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-/// Makes the signals that stop a build end it with an error, so that its files are removed.
-pub fn handle_interrupts() {
-    extern "C" fn interrupt(_: libc::c_int) {
-        INTERRUPTED.store(true, Ordering::Relaxed);
-    }
-    let handler = interrupt as extern "C" fn(libc::c_int);
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only stores to an atomic.
-        unsafe { libc::signal(signal, handler as libc::sighandler_t) };
-    }
-}
-
-fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::Relaxed)
-}
 
 // Peak compile RSS measured at ~624 MiB for host C++, more than for generated code; budget 1 GiB/job.
 const KIB_PER_JOB: u64 = 1024 * 1024;
@@ -132,9 +116,8 @@ fn make_bundle(
         .spawn()
         .map_err(|e| format!("make: {e}"))?;
     let status = loop {
-        if interrupted() {
-            // SAFETY: make has not been waited for, so its ID is still its own.
-            unsafe { libc::kill(-(make.id() as libc::pid_t), libc::SIGTERM) };
+        if sys::interrupted() {
+            sys::terminate_group(&make);
             let _ = make.wait();
             return Err("build interrupted".into());
         }

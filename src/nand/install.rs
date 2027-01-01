@@ -7,9 +7,9 @@ use super::signature;
 use super::tickets::{ADD_ON, GAME, UPDATE, record_size, ticket_id, ticket_path, tickets};
 use super::{
     Lock, Manifest, StagedManifest, error, files_under, lock, relative, sha256, stage_file,
-    sync_dir, sync_file_system,
+    sync_dir,
 };
-use crate::title;
+use crate::{sys, title};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -165,7 +165,7 @@ pub(crate) fn install_locked(source: &Path, root: &Path, _: &Lock) -> Result<Ins
         if !title::same_tree(source, &staging.path).map_err(error(source))? {
             return Err(format!("{}: changed while it was copied", source.display()));
         }
-        sync_file_system(&staging.path).map_err(error(&staging.path))?;
+        sys::sync_file_system(&staging.path).map_err(error(&staging.path))?;
         replace(&staging, &destination, [&before, &without, &complete])?;
     } else {
         staging.publish(&destination).map_err(error(&destination))?;

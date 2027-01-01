@@ -9,7 +9,7 @@ mod http;
 mod package;
 
 use crate::nand::{self, Installation};
-use crate::{sha1, title};
+use crate::{sha1, sys, title};
 use http::{Failure, Server};
 use package::{Content, Damage, Entry, Listing, Metadata};
 use std::cell::Cell;
@@ -244,7 +244,7 @@ struct Stoppable<R>(R);
 
 impl<R: Read> Read for Stoppable<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if crate::interrupted() {
+        if sys::interrupted() {
             return Err(io::Error::other("canceled"));
         }
         self.0.read(buffer)
@@ -276,7 +276,7 @@ impl Source {
             damaged: true,
         };
         for _ in 0..ATTEMPTS {
-            if crate::interrupted() {
+            if sys::interrupted() {
                 return Err(String::from("canceled").into());
             }
             let mut hash = false;
@@ -547,7 +547,7 @@ fn update(source: &Source, game: u64, root: &Path) -> Result<Installation, Strin
     let work = title::Staging::new(&root.join("update")).map_err(error(root))?;
     let title = work.path.join("title");
     source.download(id, &newest, &file, &title, &work.path)?;
-    if crate::interrupted() {
+    if sys::interrupted() {
         return Err("canceled".into());
     }
     nand::tickets::add_public(ticket, id, root, &lock)?;
@@ -756,7 +756,7 @@ fn write_firmware(dump: &Path, keys: &Keys, to: &Path) -> Result<(), String> {
     let staging = title::Staging::new(to).map_err(error(to))?;
     let staged = staging.path.join("fw");
     fs::write(&staged, body).map_err(error(&staged))?;
-    title::rename_new(&staged, to).map_err(error(to))?;
+    sys::rename_new(&staged, to).map_err(error(to))?;
     println!("firmware: decrypted to {}", to.display());
     Ok(())
 }
@@ -784,7 +784,9 @@ fn system(
                 println!("{step}: version {version} {what}");
                 progress(format_args!("saved {id:016x}"));
             }
-            Err(why) if n == 0 || crate::interrupted() => return Err(format!("{id:016x}: {why}")),
+            Err(why) if n == 0 || sys::interrupted() => {
+                return Err(format!("{id:016x}: {why}"));
+            }
             Err(why) => {
                 eprintln!("{step}: {why}");
                 progress(format_args!("failed {id:016x}"));

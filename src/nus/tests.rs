@@ -679,11 +679,11 @@ fn a_file_that_appears_meanwhile_is_not_renamed_over() {
     let (from, to) = (scratch.path.join("from"), scratch.path.join("to"));
     fs::write(&from, "new").unwrap();
     fs::write(&to, "old").unwrap();
-    let error = title::rename_new(&from, &to).unwrap_err();
+    let error = sys::rename_new(&from, &to).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read_to_string(&to).unwrap(), "old");
     fs::remove_file(&to).unwrap();
-    title::rename_new(&from, &to).unwrap();
+    sys::rename_new(&from, &to).unwrap();
     assert_eq!(fs::read_to_string(&to).unwrap(), "new");
 }
 

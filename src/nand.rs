@@ -15,7 +15,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -95,13 +94,15 @@ const SLC_DIRECTORIES: [&str; 11] = [
 
 /// Where the user's NAND lives unless a command names another.
 pub fn default_root() -> Result<PathBuf, String> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let data = absolute("XDG_DATA_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))
+    let directory = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    root_in(directory("XDG_DATA_HOME"), directory("HOME"))
+}
+
+fn root_in(data: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, String> {
+    let absolute = |path: &PathBuf| path.is_absolute();
+    let data = data
+        .filter(absolute)
+        .or_else(|| home.filter(absolute).map(|home| home.join(".local/share")))
         .ok_or("neither XDG_DATA_HOME nor HOME is an absolute path; name the console storage directory")?;
     Ok(data.join("rpxrecomp/nand"))
 }
@@ -399,17 +400,6 @@ fn create_dir_durably(path: &Path) -> io::Result<()> {
 
 fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
-}
-
-/// Writes out everything that was copied, before what it replaces goes.
-fn sync_file_system(path: &Path) -> io::Result<()> {
-    let directory = File::open(path)?;
-    // SAFETY: the descriptor stays open during the call.
-    if unsafe { libc::syncfs(directory.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 /// Sync the complete file before publishing it and its directory entry.
@@ -2353,6 +2343,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "pre_exec holds the child between fork and exec")]
     fn a_lock_ends_while_a_forked_child_shares_it() {
         use std::os::unix::process::CommandExt;
         use std::time::Duration;
@@ -2547,18 +2538,22 @@ mod tests {
     }
 
     #[test]
-    fn arguments_pick_the_default_root() {
-        // SAFETY: no other test reads these variables.
-        unsafe {
-            std::env::set_var("XDG_DATA_HOME", "/data");
-            assert_eq!(default_root().unwrap(), Path::new("/data/rpxrecomp/nand"));
-            std::env::set_var("XDG_DATA_HOME", "relative");
-            std::env::set_var("HOME", "/home/user");
-            assert_eq!(
-                default_root().unwrap(),
-                Path::new("/home/user/.local/share/rpxrecomp/nand")
-            );
-        }
+    fn the_environment_picks_the_default_root() {
+        let root = |data: &str, home: &str| root_in(Some(data.into()), Some(home.into()));
+        assert_eq!(
+            root("/data", "/home/user").unwrap(),
+            Path::new("/data/rpxrecomp/nand")
+        );
+        assert_eq!(
+            root("relative", "/home/user").unwrap(),
+            Path::new("/home/user/.local/share/rpxrecomp/nand")
+        );
+        assert!(root("relative", "relative").is_err());
+        assert!(root_in(None, None).is_err());
+    }
+
+    #[test]
+    fn wrong_arguments_show_the_usage() {
         assert_eq!(run(arguments(&["init"])), Err(USAGE.into()));
         assert_eq!(run(arguments(&["frobnicate"])), Err(USAGE.into()));
         assert_eq!(run(arguments(&["verify", "a", "b"])), Err(USAGE.into()));
