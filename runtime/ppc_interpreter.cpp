@@ -277,6 +277,18 @@ bool extended_op(PPCContext *c, Insn i, uint32_t pc) {
     }
 }
 
+// fres and frsqrte, which ignore FPSCR[RN] as the translator's do. The volatile values keep the arithmetic
+// between the changes of the host's mode.
+double estimate(const PPCContext *c, double b, bool root, bool single) {
+    const bool directed = c->fpscr & 3;
+    if (directed) ppc_apply_rounding(c->fpscr & ~3u);
+    const volatile double operand = b;
+    const double exact = 1.0 / (root ? sqrt(operand) : operand);
+    const volatile double result = single ? double(float(exact)) : exact;
+    if (directed) ppc_apply_rounding(c->fpscr);
+    return result;
+}
+
 bool float_op(PPCContext *c, Insn i) {
     const double a = c->f[i.a()], b = c->f[i.b()], m = c->f[i.c()];
     const bool single = i.op() == 59;
@@ -289,7 +301,7 @@ bool float_op(PPCContext *c, Insn i) {
     case 21: result = a + b; break;
     case 22: result = sqrt(b); break;
     case 24:
-        result = 1.0 / b;
+        result = estimate(c, b, false, true);
         arithmetic = single;
         break;
     case 25: result = a * m; break;
@@ -338,7 +350,7 @@ bool float_op(PPCContext *c, Insn i) {
         }
         default:
             if ((i.xo() & 31) == 23) d = a >= 0.0 ? m : b;
-            else if ((i.xo() & 31) == 26) d = 1.0 / sqrt(b);
+            else if ((i.xo() & 31) == 26) d = estimate(c, b, true, false);
             else return false;
         }
     }

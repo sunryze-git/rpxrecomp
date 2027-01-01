@@ -238,6 +238,7 @@ static double ref_round_single(double v, uint32_t fpscr) {
 }
 
 static double ref_fp_binop(int kind, double a, double b, double c_op, uint32_t fpscr, int single) {
+    if (kind == 24 || kind == 26) fpscr &= ~3u; // the estimates ignore RN
     ppc_apply_rounding(fpscr);
     volatile double va = a, vb = b, vc = c_op, res = 0.0;
     switch (kind) {

@@ -443,6 +443,79 @@ define internal <2 x double> @fused_pair(<2 x double> %a, <2 x double> %b, <2 x 
   ret <2 x double> %fenced
 }
 
+; The reciprocal estimates, which ignore FPSCR[RN] (manual section 2.3.4.2). Each step rounds to nearest.
+; Titles run in that mode, so another one takes the slow path, which changes the host's mode twice.
+declare void @llvm.set.rounding(i32)
+define internal preserve_allcc <2 x double> @cold_estimate(<2 x double> %b, i32 %rn, i1 %root, i1 %single) cold noinline strictfp "target-features"="-vzeroupper" {
+  call void @llvm.set.rounding(i32 1) strictfp
+  br i1 %root, label %sqrt, label %divide
+sqrt:
+  %r = call <2 x double> @llvm.experimental.constrained.sqrt.v2f64(<2 x double> %b, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  br label %divide
+divide:
+  %d = phi <2 x double> [ %b, %0 ], [ %r, %sqrt ]
+  %v = call <2 x double> @llvm.experimental.constrained.fdiv.v2f64(<2 x double> <double 1.0, double 1.0>, <2 x double> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  br i1 %single, label %narrow, label %done
+narrow:
+  %f = call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %wide = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
+  br label %done
+done:
+  %out = phi <2 x double> [ %v, %divide ], [ %wide, %narrow ]
+  ; LLVM numbers nearest 1 and toward zero 0, the other way round from RN.
+  %directed = icmp ugt i32 %rn, 1
+  %swapped = xor i32 %rn, 1
+  %mode = select i1 %directed, i32 %rn, i32 %swapped
+  call void @llvm.set.rounding(i32 %mode) strictfp
+  ret <2 x double> %out
+}
+define internal i32 @rounding(ptr noalias %c) alwaysinline {
+  %p = getelementptr i8, ptr %c, i64 684
+  %fpscr = load i32, ptr %p
+  %rn = and i32 %fpscr, 3
+  ret i32 %rn
+}
+; fres or, with %root, frsqrte, which alone keeps a double. The caller still rounds the single results, which the
+; slow path has made exact for it.
+define internal double @estimate(ptr noalias %c, double %b, i1 %root) alwaysinline strictfp {
+  %rn = call i32 @rounding(ptr %c)
+  %directed = icmp ne i32 %rn, 0
+  br i1 %directed, label %slow, label %fast, !prof !0
+slow:
+  %single = xor i1 %root, true
+  %low = insertelement <2 x double> poison, double %b, i32 0
+  %both = insertelement <2 x double> %low, double %b, i32 1
+  %pair = call preserve_allcc <2 x double> @cold_estimate(<2 x double> %both, i32 %rn, i1 %root, i1 %single) strictfp
+  %exact = extractelement <2 x double> %pair, i32 0
+  ret double %exact
+fast:
+  br i1 %root, label %sqrt, label %divide
+sqrt:
+  %r = call double @llvm.experimental.constrained.sqrt.f64(double %b, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  br label %divide
+divide:
+  %d = phi double [ %b, %fast ], [ %r, %sqrt ]
+  %v = call double @llvm.experimental.constrained.fdiv.f64(double 1.0, double %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret double %v
+}
+define internal <2 x double> @estimate_pair(ptr noalias %c, <2 x double> %b, i1 %root) alwaysinline strictfp {
+  %rn = call i32 @rounding(ptr %c)
+  %directed = icmp ne i32 %rn, 0
+  br i1 %directed, label %slow, label %fast, !prof !0
+slow:
+  %exact = call preserve_allcc <2 x double> @cold_estimate(<2 x double> %b, i32 %rn, i1 %root, i1 true) strictfp
+  ret <2 x double> %exact
+fast:
+  br i1 %root, label %sqrt, label %divide
+sqrt:
+  %r = call <2 x double> @llvm.experimental.constrained.sqrt.v2f64(<2 x double> %b, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  br label %divide
+divide:
+  %d = phi <2 x double> [ %b, %fast ], [ %r, %sqrt ]
+  %v = call <2 x double> @llvm.experimental.constrained.fdiv.v2f64(<2 x double> <double 1.0, double 1.0>, <2 x double> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret <2 x double> %v
+}
+
 ; Quantized loads and stores. The instruction word is a constant wherever these are inlined.
 define internal i32 @psq_gqr(ptr noalias %c, i32 %word) alwaysinline {
   %shift = lshr i32 %word, 12

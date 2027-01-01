@@ -720,6 +720,24 @@ fn single_precision_cases(b: &mut Builder) {
             ("ps_sum1", a_form(4, 1, 2, 4, 3, 11, 0)),
         ],
     );
+    // tests/ppc_diff_test.cpp runs these in every rounding mode. The division shows that the mode is still there.
+    for (name, estimate, flags) in [
+        ("estimate_fres", a_form(59, 1, 0, 3, 0, 24, 0), 0),
+        ("estimate_frsqrte", a_form(63, 1, 0, 3, 0, 26, 0), 0),
+        (
+            "estimate_ps_res",
+            a_form(4, 1, 0, 3, 0, 24, 0),
+            FLAG_SINGLE_IN,
+        ),
+        (
+            "estimate_ps_rsqrte",
+            a_form(4, 1, 0, 3, 0, 26, 0),
+            FLAG_SINGLE_IN,
+        ),
+    ] {
+        let divide = a_form(59, 4, 2, 3, 0, 18, 0); // fdivs f4, f2, f3
+        b.add(name, vec![estimate, divide, BLR], FLAG_FP_ARITH | flags);
+    }
     b.singles(
         FLAG_FP_EXACT,
         &[

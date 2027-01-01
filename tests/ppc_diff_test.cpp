@@ -238,6 +238,17 @@ static int interpreted(const DiffCase *dc) {
 }
 #endif
 
+// Leaves the host in the rounding mode that the case ended with.
+static void run_case(const DiffCase *dc, PPCContext *c) {
+    ppc_apply_rounding(c->fpscr);
+#ifdef DIFF_INTERPRET
+    for (uint32_t n = 0; n < dc->word_count; n++) ref_w32(g_recomp_mem, INTERPRET_BASE + 4u * n, dc->words[n]);
+    diff_interpret(c, INTERPRET_BASE, 4u * dc->word_count);
+#else
+    dc->fn(c);
+#endif
+}
+
 static unsigned long run_standard_cases(void) {
     unsigned long checks = 0;
     for (uint32_t i = 0; i < g_diff_case_count; i++) {
@@ -247,7 +258,6 @@ static unsigned long run_standard_cases(void) {
 #ifdef DIFF_INTERPRET
         if (!interpreted(dc)) continue;
         base = entry = INTERPRET_BASE;
-        for (uint32_t n = 0; n < dc->word_count; n++) ref_w32(g_recomp_mem, base + 4u * n, dc->words[n]);
 #endif
 
         uint32_t iters = 64u;
@@ -264,12 +274,7 @@ static unsigned long run_standard_cases(void) {
             ref.ctx = recomp;
             RefCpu *self_list[1] = {&ref};
 
-            ppc_apply_rounding(recomp.fpscr);
-#ifdef DIFF_INTERPRET
-            diff_interpret(&recomp, base, 4u * dc->word_count);
-#else
-            dc->fn(&recomp);
-#endif
+            run_case(dc, &recomp);
             int host_rm = fegetround();
             fesetround(FE_TONEAREST);
 
@@ -285,6 +290,57 @@ static unsigned long run_standard_cases(void) {
                 exit(1);
             }
             checks++;
+        }
+    }
+    return checks;
+}
+
+// An estimate gives the same bits in every rounding mode, and the division after it still follows RN and NI.
+// This compares runs with each other, because the reference could share a mistake.
+static unsigned long run_estimate_modes(void) {
+    static const uint64_t kThird[4] = {0x3FD5555560000000ull, 0x3FD5555540000000ull, 0x3FD5555560000000ull,
+                                       0x3FD5555540000000ull};
+    unsigned long checks = 0;
+    for (uint32_t i = 0; i < g_diff_case_count; i++) {
+        const DiffCase *dc = &g_diff_cases[i];
+        if (strncmp(dc->name, "estimate_", 9) != 0) continue;
+#ifdef DIFF_INTERPRET
+        if (!interpreted(dc)) continue;
+#endif
+        for (uint32_t iter = 0; iter < 512u; iter++) {
+            PPCContext input;
+            init_context(&input, iter / 2u, dc->flags);
+            input.f[2] = 1.0;
+            if (iter < 2u) input.f[3] = 3.0, input.p1[3] = 7.0;
+            // The division gives a denormal single, which NI flushes.
+            const bool underflow = iter / 2u == 1u;
+            if (underflow) input.f[2] = 0x1p-126, input.f[3] = 2.0, input.p1[3] = 7.0;
+            uint64_t nearest[2] = {};
+            for (uint32_t mode = 0; mode < 4u; mode++) {
+                PPCContext c = input;
+                c.fpscr = (iter & 1u) * FPSCR_NI | mode;
+                run_case(dc, &c);
+                ppc_apply_rounding(0);
+                const uint64_t lanes[2] = {ref_f64_bits(c.f[1]), ref_f64_bits(c.p1[1])};
+                if (mode == 0) memcpy(nearest, lanes, sizeof nearest);
+                if (memcmp(nearest, lanes, sizeof nearest) != 0) {
+                    fprintf(stderr, "FAIL %s [iter %u]: mode %u gives %016llX %016llX, mode 0 %016llX %016llX\n",
+                            dc->name, iter, mode, (unsigned long long)lanes[0], (unsigned long long)lanes[1],
+                            (unsigned long long)nearest[0], (unsigned long long)nearest[1]);
+                    exit(1);
+                }
+                if (iter < 2u && ref_f64_bits(c.f[4]) != kThird[mode]) {
+                    fprintf(stderr, "FAIL %s: 1/3 after it in mode %u gives %016llX\n", dc->name, mode,
+                            (unsigned long long)ref_f64_bits(c.f[4]));
+                    exit(1);
+                }
+                if (underflow && c.f[4] != (iter & 1u ? 0.0 : 0x1p-127)) {
+                    fprintf(stderr, "FAIL %s: 2^-127 after it in mode %u with NI %u gives %016llX\n", dc->name, mode,
+                            iter & 1u, (unsigned long long)ref_f64_bits(c.f[4]));
+                    exit(1);
+                }
+                checks++;
+            }
         }
     }
     return checks;
@@ -434,7 +490,7 @@ static unsigned long run_reservation_interleaving(void) {
 
 int main() {
     map_guest_memory();
-    unsigned long std_checks = run_standard_cases();
+    unsigned long std_checks = run_standard_cases() + run_estimate_modes();
 #ifdef DIFF_INTERPRET
     printf("ppc_interpreter_test: PASS (%lu checks)\n", std_checks + run_reservation_interleaving());
     return 0;

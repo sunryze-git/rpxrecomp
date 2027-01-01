@@ -1991,9 +1991,12 @@ impl Builder {
                 }
                 self.write(128 + 8 * d, "double", &v);
             }
+            // fres
             59 if x & 31 == 24 && !i.rc() => {
                 let r = self.arithmetic(128 + 8 * b);
-                let v = self.value(format!(r#"call double @llvm.experimental.constrained.fdiv.f64(double 1.0, double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                let v = self.value(format!(
+                    "call double @estimate(ptr %c, double {r}, i1 false) strictfp"
+                ));
                 let v = self.round(&v);
                 self.write(384 + 8 * d, "double", &v);
                 self.write(128 + 8 * d, "double", &v);
@@ -2007,10 +2010,12 @@ impl Builder {
                 }
                 self.write(128 + 8 * d, "double", &v);
             }
+            // frsqrte
             63 if x & 31 == 26 && !i.rc() => {
                 let r = self.arithmetic(128 + 8 * b);
-                let v = self.value(format!(r#"call double @llvm.experimental.constrained.sqrt.f64(double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
-                let v = self.value(format!(r#"call double @llvm.experimental.constrained.fdiv.f64(double 1.0, double {v}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                let v = self.value(format!(
+                    "call double @estimate(ptr %c, double {r}, i1 true) strictfp"
+                ));
                 self.write(128 + 8 * d, "double", &v);
             }
             // ps_cmp: the first two compare lane 0, the others lane 1. FPSCR and SO stay.
@@ -2077,12 +2082,13 @@ impl Builder {
                         let r = self.arithmetic_pair(b);
                         self.constrained_pair("fdiv", &[&l, &r])
                     }
+                    // ps_res and ps_rsqrte
                     kind @ (24 | 26) => {
-                        let mut r = self.arithmetic_pair(b);
-                        if kind == 26 {
-                            r = self.constrained_pair("sqrt", &[&r]);
-                        }
-                        self.constrained_pair("fdiv", &["<double 1.0, double 1.0>", &r])
+                        let r = self.arithmetic_pair(b);
+                        self.value(format!(
+                            "call <2 x double> @estimate_pair(ptr %c, <2 x double> {r}, i1 {}) strictfp",
+                            kind == 26
+                        ))
                     }
                     kind => {
                         let l = self.arithmetic_pair(a);
@@ -3662,7 +3668,9 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
   %v3 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v2)
   call preserve_allcc void @cold_store32(ptr %c, i32 %ea, i32 3735928559)
   %v4 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v3)
-  store <4 x double> %v4, ptr %out, align 32
+  %e = call preserve_allcc <2 x double> @cold_estimate(<2 x double> <double 3.0, double 3.0>, i32 0, i1 true, i1 true) strictfp
+  %v5 = call <4 x double> asm sideeffect "", "=x,0"(<4 x double> %v4)
+  store <4 x double> %v5, ptr %out, align 32
   %ab = bitcast double %a to i64
   %at = trunc i64 %ab to i32
   %res = xor i32 %at, %b
@@ -3708,7 +3716,11 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
                 instructions,
                 &[
                     "addsd", "mulsd", "divsd", "sqrtsd", "sd2ss", "ss2sd", "call",
-                ][..if entry == 0x40000 { 6 } else { 7 }],
+                ][..if matches!(entry, 0x36000 | 0x40000) {
+                    6
+                } else {
+                    7
+                }],
             );
         }
         let helper_body = |helper: &str| {
@@ -3731,6 +3743,7 @@ define hidden i32 @check_preserve_all_ymm(ptr noalias %c, ptr %mem, ptr %in, ptr
             "gather_slow:",
             "cold_psq_store:",
             "cold_psq_load:",
+            "cold_estimate:",
         ] {
             let body = helper_body(helper);
             assert!(

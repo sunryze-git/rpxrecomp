@@ -108,6 +108,8 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
   - It keeps FEX and VX as summaries of the exception and enable bits.
   - It applies FPSCR[RN] as the host rounding mode.
   - FPSCR[NI] enables flush-to-zero for underflowing results. On x86-64, SSE leaves denormal inputs readable.
+- `fres`, `frsqrte`, `ps_res` and `ps_rsqrte` ignore FPSCR[RN]. They divide, and take the square root, in round to nearest,
+  which is more precise than the console's estimate.
 - A write that can change RN or NI is a call boundary: registers are saved before it and reloaded after it.
 
 ### Single-precision loads and stores
