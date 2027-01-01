@@ -11,7 +11,7 @@ parallelism = $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS)))
 JOBS ?= $(or $(parallelism),$(shell nproc))
 requested_jobs = $(if $(filter file,$(origin JOBS)),$(parallelism),$(JOBS))
 
-.PHONY: all host services recompiler system run package bench-micro test test-ui test-core shell clean-intermediates help
+.PHONY: all host services recompiler system run package bench-micro lint test test-ui test-core shell clean-intermediates help
 
 all: host
 
@@ -26,6 +26,7 @@ help:
 	  '  run                  Build host if needed and run $(HOST)/cafe (pass ARGS=...)' \
 	  '  package              Build build/appimage/Cafe-x86_64.AppImage with Podman or Docker' \
 	  '  bench-micro          Run the micro-benchmarks (pass BENCH_ARGS="--json OUT" or "--compare BASELINE.json")' \
+	  '  lint                 Check the Rust code with Clippy; any warning fails' \
 	  '  test-core            Run CI checks with local tools (no Nix, GPU or dump needed)' \
 	  '  test-ui              Run focused Qt UI and storage tests in the dev shell' \
 	  '  test                 Run the Rust + C++ + Vulkan unit test suite' \
@@ -81,6 +82,10 @@ core-checks:
 	nice $(MAKE) -C tests $(CORE_CHECKS)
 core-rust-checks: core-build
 	$(MAKE) -C tests $(CORE_RUST_CHECKS)
+
+# Cargo.toml chooses the lints.
+lint:
+	MAKEFLAGS= MFLAGS= CARGO_BUILD_WARNINGS=deny cargo clippy --locked --all-targets
 
 # Enters the Nix dev shell so all suites can build; on non-Nix hosts run python3 tests/bench/run_microbench.py directly.
 bench-micro:

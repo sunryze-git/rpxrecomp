@@ -17,3 +17,42 @@ opt-level = 2
 [[example]]
 name = "bench_kernels"
 path = "tests/bench/bench_kernels.rs"
+
+# docs/rust.md says how to choose a lint and how to make an exception. `make lint` fails on any warning.
+[lints.rust]
+# New unsafe code is a decision that a review sees.
+unsafe_code = "deny"
+# A signature shows that a returned or stored value borrows.
+elided_lifetimes_in_paths = "warn"
+
+[lints.clippy]
+# Exceptions go on the smallest item, say why, and are reported once nothing needs them.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Every unsafe block says why it is sound.
+undocumented_unsafe_blocks = "warn"
+# A plain read or write through a pointer to a wider type is undefined behavior at an odd address.
+cast_ptr_alignment = "warn"
+# A failure must not vanish without a trace in the code.
+unused_result_ok = "warn"
+# Leaving the process this way skips `Drop`, which removes staging directories.
+exit = "warn"
+# Unfinished work and debugging stay out of commits.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# A signature claims only what the function does.
+unnecessary_wraps = "warn"
+unused_self = "warn"
+# `f(true, false, true, true)` says nothing at the call.
+fn_params_excessive_bools = "warn"
+# A variant added later must not fall into an arm that meant one other variant.
+match_wildcard_for_single_variants = "warn"
+# A conversion that cannot lose bits uses `from`, so each `as` left is worth a look.
+cast_lossless = "warn"
+# An expression without a semicolon is a value.
+semicolon_if_nothing_returned = "warn"
+# A file names what it uses. `use super::*` in a test module is fine.
+wildcard_imports = "warn"
+# Fires on the tables of cases in tests, where an alias would only hide the columns.
+type_complexity = "allow"

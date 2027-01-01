@@ -39,7 +39,7 @@ class Selection(unittest.TestCase):
                     self.assertEqual(select([path]), {target})
 
     def test_recompiler_and_shared_ui_header(self):
-        for path in ["src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock"]:
+        for path in ["src/emit_llvm.rs", "src/bin/tool.rs", "Cargo.toml", "Cargo.lock", "clippy.toml"]:
             with self.subTest(path=path):
                 self.assertEqual(select([path]), {"test-core", "check-ppc-interpreter"})
         for name in ["commands", "compiler", "emit", "main", "mods", "platform"]:
@@ -184,6 +184,7 @@ class GitSelection(unittest.TestCase):
         (self.repo / "tests").mkdir()
         (self.repo / "Makefile").write_text(
             "test-core:\n\t@echo $(if $(FAIL_CORE),core-fail,core) > core.out\n\t@$(if $(FAIL_CORE),exit 2,true)\n"
+            "lint:\n\t@$(if $(FAIL_LINT),exit 2,true)\n"
         )
         (self.repo / "tests/Makefile").write_text(
             "check-ppc-interpreter:\n\t@echo extra > ../extra.out\ncheck-ui:\n\t@echo $(BUILD) > ../ui.out\n"
@@ -219,6 +220,18 @@ class GitSelection(unittest.TestCase):
         self.assertEqual((self.repo / "core.out").read_text(), "core-fail\n")
         self.assertEqual((self.repo / "extra.out").read_text(), "extra\n")
         self.assertEqual((self.repo / "ui.out").read_text(), "after-fail\n")
+
+        # Nor must a lint.
+        run = subprocess.run(
+            [self.repo / "scripts/check.sh", "--changed", "HEAD", "BUILD=after-lint"],
+            cwd=self.repo / "tests",
+            env=env | {"FAIL_LINT": "1"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual((self.repo / "core.out").read_text(), "core\n")
+        self.assertEqual((self.repo / "ui.out").read_text(), "after-lint\n")
 
     def test_docs_only_skips_bench_and_code_reexecs_once(self):
         (self.repo / "scripts").mkdir()

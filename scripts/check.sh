@@ -52,6 +52,9 @@ jobs=${JOBS:-$default_jobs}
     shift 3
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-$jobs}"
     rc=0
+    if [[ ${checks[0]} == check || ${checks[0]} == test-core ]]; then
+        make -C "$repo" lint || rc=$?
+    fi
     if [[ ${checks[0]} == check ]]; then
         cargo test --locked --manifest-path "$repo/Cargo.toml" || rc=$?
     elif [[ ${checks[0]} == test-core ]]; then

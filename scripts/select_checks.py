@@ -48,7 +48,7 @@ for target, names in {
 def checks_for(path):
     if path.startswith("docs/") or path in {"README.md", "AGENTS.md", "CONTRIBUTING.md"}:
         return set()
-    if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock"}:
+    if path.startswith("src/") or path in {"Cargo.toml", "Cargo.lock", "clippy.toml"}:
         checks = {"test-core", "check-ppc-interpreter"}
         # The CLI also checks that the compiler and the console agree on which mods went into a game.
         if path in {

@@ -1,0 +1,2 @@
+# Private unsafe functions document what their caller must ensure too.
+check-private-items = true

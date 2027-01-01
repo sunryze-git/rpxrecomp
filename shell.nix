@@ -2,7 +2,7 @@
 
 pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
-    cargo rustc pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook
+    cargo rustc clippy pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook
     ccache sccache ruff
     (python3.withPackages (ps: [ ps.pillow ]))
   ] ++
