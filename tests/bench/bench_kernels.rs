@@ -13,11 +13,12 @@ const BASE: u32 = 0x0200_0000;
 const SIZE: u32 = 0x800;
 const BLR: u32 = 0x4E80_0020;
 
-const KERNELS: [(&str, u32); 4] = [
+const KERNELS: [(&str, u32); 5] = [
     ("int_alu", 0),
     ("paired_single", 0x100),
     ("branch_dispatch", 0x200),
     ("atomic_sync", 0x300),
+    ("estimates", 0x380),
 ];
 /// The functions that branch_dispatch calls through the table.
 const HANDLERS: [u32; 4] = [0x400, 0x420, 0x440, 0x460];
@@ -129,6 +130,26 @@ bne- _atomic_loop
 stw r6, 0(r5)
 bdnz _atomic_loop
 lwz r3, 0(r5)
+blr
+
+# r4: 64 pairs of positive singles, f1 and f2: the first sums
+.origin = 0x02000380
+mtctr r3
+li r7, 0
+_estimate_loop:
+add r8, r4, r7
+.int 0xE0880000 # psq_l f4, 0(r8), 0, qr0
+.int 0x10A02034 # ps_rsqrte f5, f4
+.int 0x10C02030 # ps_res f6, f4
+.int 0xFCE02034 # frsqrte f7, f4
+.int 0xED002030 # fres f8, f4
+.int 0x10A5302A # ps_add f5, f5, f6
+.int 0xECE7402A # fadds f7, f7, f8
+.int 0x1021282A # ps_add f1, f1, f5
+.int 0xEC42382A # fadds f2, f2, f7
+addi r7, r7, 8
+rlwinm r7, r7, 0, 23, 28
+bdnz _estimate_loop
 blr
 
 .origin = 0x02000400

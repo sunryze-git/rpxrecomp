@@ -9,7 +9,7 @@
 extern const RecompFunc bench_functions[];
 extern const uint32_t bench_image_base, bench_image[512];
 extern "C" {
-ppc_func_t bench_int_alu, bench_paired_single, bench_branch_dispatch, bench_atomic_sync;
+ppc_func_t bench_int_alu, bench_paired_single, bench_branch_dispatch, bench_atomic_sync, bench_estimates;
 }
 
 namespace {
@@ -77,6 +77,32 @@ uint64_t paired_single(uint32_t iterations) {
     return hash;
 }
 
+float positive_input(uint32_t n) { return float(n * 37 % 101 + 1) / 7; }
+void prepare_estimates(PPCContext &c) {
+    for (uint32_t n = 0; n < 128; n++) st32(kInput + 4 * n, std::bit_cast<uint32_t>(positive_input(n)));
+    c.r[4] = kInput;
+}
+uint64_t summed(const PPCContext &c) {
+    uint64_t hash = 0;
+    for (double sum : {c.f[1], c.p1[1], c.f[2]}) hash = mix(hash, std::bit_cast<uint32_t>(float(sum)));
+    return hash;
+}
+uint64_t estimates(uint32_t iterations) {
+    float sum[3] = {};
+    for (uint32_t n = 0; n < iterations; n++) {
+        for (uint32_t half = 0; half < 2; half++) {
+            const double x = positive_input(n % 64 * 2 + half);
+            const float root = float(1 / std::sqrt(x)), reciprocal = float(1 / x);
+            sum[half] += root + reciprocal;
+        }
+        const double x = positive_input(n % 64 * 2);
+        sum[2] += float(1 / std::sqrt(x) + float(1 / x));
+    }
+    uint64_t hash = 0;
+    for (float value : sum) hash = mix(hash, std::bit_cast<uint32_t>(value));
+    return hash;
+}
+
 uint8_t operation(uint32_t n) {
     uint32_t x = kSeed + n * 0x01000193;
     return xorshift(x) >> 13 & 7;
@@ -117,6 +143,8 @@ const Kernel kKernels[] = {
      branch_dispatch},
     {"atomic_sync", "lwarx, stwcx. and sync", bench_atomic_sync, 100'000, prepare_counter, counted,
      [](uint32_t iterations) { return uint64_t(7 + iterations) << 32 | (7 + iterations); }},
+    {"estimates", "loop with 2 scalar and 2 paired estimates", bench_estimates, 200'000, prepare_estimates, summed,
+     estimates},
 };
 } // namespace
 

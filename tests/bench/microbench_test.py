@@ -53,7 +53,7 @@ class Programs(unittest.TestCase):
     def test_cpu(self):
         self.check(
             [BUILD / "cpu_bench"],
-            {f"cpu.{name}" for name in ("int_alu", "paired_single", "branch_dispatch", "atomic_sync")},
+            {f"cpu.{name}" for name in ("int_alu", "paired_single", "branch_dispatch", "atomic_sync", "estimates")},
         )
         self.check([BUILD / "bench_kernels", "--time"], {"cpu.recompile"})
 
