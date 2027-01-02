@@ -46,14 +46,13 @@ constexpr uint32_t kHeaps = 0x10002010, kPreinit = 0x1240, kNoOp = 0x1244;
 uint32_t bundle_link(const char *name) {
     assert(links_modules);
     if (!strcmp(name, "TlsHeader")) return kTlsHeader;
+    if (!strcmp(name, "ModuleList")) return kModuleList;
     if (!strcmp(name, "OSAllocFromSystem")) return kAllocate;
     if (!strcmp(name, "DefaultHeaps")) return kHeaps;
     if (!strcmp(name, "CoreInitDefaultHeap") || !strcmp(name, "StaticInit")) return kNoOp;
     abort();
 }
-uint32_t bundle_link_or_zero(const char *name) {
-    return links_modules && !strcmp(name, "ModuleList") ? kModuleList : 0;
-}
+uint32_t bundle_link_or_zero(const char *) { return 0; }
 uint32_t program_export(const char *) { return kPreinit; }
 void modules_start_static(PPCContext *) {}
 void kernel::register_drivers(PPCContext *) {}
@@ -434,10 +433,6 @@ void test_tls_modules(Process &process) {
     process.bundle = &bundle;
     PPCContext c{};
 
-    // A program recompiled without the links still starts.
-    bundle.module_count = std::size(modules);
-    bundle.section_count = std::size(sections);
-    publish_tls_modules(&c);
     links_modules = true;
 
     // Without thread-local variables coreinit's empty list stays as it is.

@@ -1604,8 +1604,7 @@ static void publish_tls_modules(PPCContext *c) {
     constexpr uint32_t kSectionTls = 0x04000000, kModuleTls = 8;
     constexpr uint32_t kRecordSize = 0x80, kInfo = 0x58;
     const RecompBundle &bundle = current_bundle();
-    uint32_t count = 0, link = bundle_link_or_zero("ModuleList");
-    if (!link) return; // recompiled before thread-local variables were supported
+    uint32_t count = 0, link = bundle_link("ModuleList");
     for (uint32_t module = 0; module < bundle.module_count; module++) {
         uint32_t begin = UINT32_MAX, end = 0;
         for (uint32_t i = 0; i < bundle.section_count; i++) {
