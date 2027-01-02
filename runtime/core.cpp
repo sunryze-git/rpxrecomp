@@ -1761,6 +1761,9 @@ int replay_capture(const char *path, const latte::ReplayOptions &options) {
     static RecompBundle bundle{};
     bundle.title_id = file.title_id;
     bundle.mem_base = PPC_DEFAULT_MEM_BASE;
+#ifdef _WIN32
+    bundle.mem_base += 0x10000000000; // As GUEST_BASE in recomp.mk. Programs load at the lower addresses.
+#endif
     Process *process = new Process;
     process->bundle = &bundle;
     process->mem = reserve_guest_memory(bundle.mem_base);
