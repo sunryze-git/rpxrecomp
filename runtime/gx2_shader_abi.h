@@ -755,15 +755,6 @@ struct PsReflection {
     bool operator==(const PsReflection &) const = default;
 };
 
-struct KernelBufferRange {
-    uint32_t slot = 0;
-    uint64_t offset_bytes = 0;
-    uint64_t size_bytes = 0;
-    bool write = false;
-
-    constexpr bool operator==(const KernelBufferRange &) const = default;
-};
-
 struct KernelPublicationRange {
     uint32_t stream_index = 0;
     uint32_t buffer_slot = 1;
@@ -798,7 +789,6 @@ struct KernelRecipe {
     bool uses_bindless_set0 = false;
     std::array<KernelSet1Binding, 2> set1_bindings{};
     std::vector<TextureUseDesc> textures;
-    std::vector<KernelBufferRange> buffer_ranges;
     std::vector<KernelPublicationRange> publication_ranges;
     std::vector<uint32_t> spirv;
     std::string error;

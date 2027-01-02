@@ -934,12 +934,6 @@ void test_compute_kernels_and_gpl_keys() {
     assert(stream_recipe.record_version == gx2::abi::kStreamCaptureJobVersion);
     assert(stream_recipe.record_size == sizeof(gx2::abi::StreamCaptureJobRecord));
     assert(stream_recipe.active_stream_mask == 0x3u);
-    assert(stream_recipe.buffer_ranges.size() == 3);
-    assert(stream_recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, 128ull * 4ull * 4ull, false}));
-    assert(stream_recipe.buffer_ranges[1] ==
-           (gx2::abi::KernelBufferRange{1u, 16ull * 4ull, 128ull * 4ull * 4ull, true}));
-    assert(stream_recipe.buffer_ranges[2] ==
-           (gx2::abi::KernelBufferRange{1u, 528ull * 4ull, 128ull * 2ull * 4ull, true}));
     assert(stream_recipe.publication_ranges.size() == 2);
     assert(stream_recipe.publication_ranges[0].stream_index == 0u);
     assert(stream_recipe.publication_ranges[0].capture_offset_bytes == 64ull);
@@ -962,7 +956,6 @@ void test_compute_kernels_and_gpl_keys() {
     assert(sc_dispatch.job.kernel_id == static_cast<uint32_t>(gx2::abi::KernelId::StreamCapture));
     assert(sc_dispatch.job.version == gx2::abi::kStreamCaptureJobVersion);
     assert(sc_dispatch.job.active_mask == 0x3u);
-    assert(sc_dispatch.recipe.buffer_ranges == stream_recipe.buffer_ranges);
     assert(sc_dispatch.recipe.publication_ranges == stream_recipe.publication_ranges);
 
     // Base conversion kernels: ColorConvert, DetileToLinear, TileFromLinear, BcDecode.
@@ -1013,9 +1006,6 @@ void test_compute_kernels_and_gpl_keys() {
         assert(detile_disp.job.src_byte_size == tiled_bytes);
         assert(detile_disp.job.dst_byte_size == linear_bytes);
         assert((detile_disp.job.flags & gx2::abi::kConvFlagBppMask) == bpp);
-        assert(detile_disp.recipe.buffer_ranges.size() == 2);
-        assert(detile_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, tiled_bytes, false}));
-        assert(detile_disp.recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 0ull, linear_bytes, true}));
 
         auto tile_disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::TileFromLinear, w, h, slice, 0x1Au, 0x1Au,
                                                        bpp | gx2::abi::kConvFlagDepthOrder, linear_pitch, tiled_pitch,
@@ -1023,8 +1013,6 @@ void test_compute_kernels_and_gpl_keys() {
                                                        0x200000000ull, 0x100000000ull);
         assert(tile_disp.job.src_pitch == linear_pitch);
         assert(tile_disp.job.dst_pitch == tiled_pitch);
-        assert(tile_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, linear_bytes, false}));
-        assert(tile_disp.recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 0ull, tiled_bytes, true}));
     }
 
     // Integer colour round trip: UInt and SInt stay in integer types end-to-end.

@@ -285,20 +285,14 @@ uint32_t sanitize_stream_mask(uint32_t mask, const std::array<uint32_t, 4> &stri
 }
 
 void populate_stream_capture_recipe(abi::KernelRecipe &recipe, uint32_t shader_stream_mask, uint32_t vertex_count,
-                                    uint32_t input_words_per_vertex, const StreamCaptureTarget *target) {
+                                    const StreamCaptureTarget *target) {
     recipe.abi_version = abi::kShaderAbiVersion;
     recipe.kernel_id = abi::KernelId::StreamCapture;
     recipe.record_version = abi::kStreamCaptureJobVersion;
     recipe.record_size = sizeof(abi::StreamCaptureJobRecord);
     recipe.workgroup_size = {64u, 1u, 1u};
     recipe.group_count = {(vertex_count + 63u) / 64u, 1u, 1u};
-    recipe.buffer_ranges.clear();
     recipe.publication_ranges.clear();
-
-    if (vertex_count > 0 && input_words_per_vertex > 0) {
-        uint64_t input_bytes = uint64_t(vertex_count) * input_words_per_vertex * 4ull;
-        recipe.buffer_ranges.push_back({0u, 0ull, input_bytes, false});
-    }
 
     if (!target) {
         recipe.active_stream_mask = shader_stream_mask & 0xFu;
@@ -315,7 +309,6 @@ void populate_stream_capture_recipe(abi::KernelRecipe &recipe, uint32_t shader_s
         if (words == 0) continue;
         uint64_t off_bytes = uint64_t(target->start[i]) * 4ull;
         uint64_t len_bytes = words * 4ull;
-        recipe.buffer_ranges.push_back({1u, off_bytes, len_bytes, true});
 
         abi::KernelPublicationRange pub{};
         pub.stream_index = i;
@@ -339,7 +332,6 @@ bool init_conversion_recipe(abi::KernelRecipe &recipe, abi::KernelId id, const a
     recipe.record_size = sizeof(abi::ConversionJobRecord);
     recipe.workgroup_size = {8u, 8u, 1u};
     recipe.set1_bindings = {};
-    recipe.buffer_ranges.clear();
 
     if (id == abi::KernelId::StreamCapture) {
         recipe.error = "use translate_stream_capture_program for StreamCapture";
@@ -480,8 +472,7 @@ StreamCaptureKernel translate_stream_capture_program(const VsTranslateInput &inp
                                                      const StreamCaptureTarget *target) {
     StreamCaptureKernel out = translate_stream_capture_glsl(input);
     if (!out.recipe.error.empty()) return out;
-    populate_stream_capture_recipe(out.recipe, out.recipe.active_stream_mask, vertex_count, input_words_per_vertex,
-                                   target);
+    populate_stream_capture_recipe(out.recipe, out.recipe.active_stream_mask, vertex_count, target);
     compile_stage(out);
     return out;
 }
@@ -572,8 +563,6 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
         }
     } else if (id == abi::KernelId::DetileToLinear || id == abi::KernelId::TileFromLinear) {
         const bool to_linear = (id == abi::KernelId::DetileToLinear);
-        recipe.buffer_ranges.push_back({0u, 0u, 0u, false});
-        recipe.buffer_ranges.push_back({1u, 0u, 0u, true});
         glsl += "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n";
         glsl += tiling_glsl();
         glsl += "uint load_small(WordInSpan buf, uint byte, uint bpe) {\n"
@@ -675,7 +664,6 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
                 "    dst_buf.words[dst_word] = value;\n"
                 "}\n";
     } else if (id == abi::KernelId::BcDecode) {
-        recipe.buffer_ranges.push_back({0u, 0u, 0u, false});
         char buf[1024];
         std::snprintf(buf, sizeof(buf),
                       "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n"
@@ -768,8 +756,6 @@ abi::KernelRecipe build_texel_kernel(TexelKernel kernel) {
     const auto id = kernel == TexelKernel::PackDepth ? abi::KernelId::TileFromLinear : abi::KernelId::DetileToLinear;
     StorageFmtInfo unused{};
     if (!init_conversion_recipe(recipe, id, {}, 0, unused)) return recipe;
-    recipe.buffer_ranges.push_back({0u, 0u, 0u, false});
-    recipe.buffer_ranges.push_back({1u, 0u, 0u, true});
     std::string glsl = conversion_job_header();
     glsl += "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n";
     glsl += tiling_glsl();
@@ -1068,7 +1054,7 @@ void pack_stream_capture_dispatch(StreamCaptureDispatch &out, uint32_t shader_st
     uint32_t effective_mask = sanitize_stream_mask(shader_stream_mask & target.active_mask, target.stride);
     out.job = pack_stream_capture_job(vertex_count, input_words_per_vertex, inputs_bda, capture_bda, effective_mask,
                                       target.start, target.stride);
-    populate_stream_capture_recipe(out.recipe, shader_stream_mask, vertex_count, input_words_per_vertex, &target);
+    populate_stream_capture_recipe(out.recipe, shader_stream_mask, vertex_count, &target);
 }
 
 StreamCaptureDispatch pack_stream_capture_dispatch(uint32_t shader_stream_mask, uint32_t vertex_count,
@@ -1147,10 +1133,6 @@ ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, ui
     if (id == abi::KernelId::DetileToLinear || id == abi::KernelId::TileFromLinear) {
         if (const uint32_t bpp = flags & abi::kConvFlagBppMask; bpp == 8u || bpp == 16u)
             out.recipe.group_count = small_element_groups(id == abi::KernelId::DetileToLinear, out.job);
-        out.recipe.buffer_ranges.push_back({0u, 0ull, uint64_t(src_byte_size), false});
-        out.recipe.buffer_ranges.push_back({1u, 0ull, uint64_t(dst_byte_size), true});
-    } else if (id == abi::KernelId::BcDecode) {
-        out.recipe.buffer_ranges.push_back({0u, 0ull, uint64_t(src_byte_size), false});
     }
     return out;
 }
