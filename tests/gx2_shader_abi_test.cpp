@@ -1659,12 +1659,9 @@ void test_conversion_kernels_execution() {
     const VkDevice dev = gpu.dev;
     const VkQueue queue = gpu.queue;
     const VkCommandBuffer cmd = gpu.cmd;
-    const VkBuffer buf = gpu.buf;
     uint8_t *const buf_bytes = gpu.mapped;
     const uint64_t buf_bda = gpu.bda;
     const VkPipelineLayout pipe_layout = bind.pipe_layout;
-    const VkDescriptorSet set1 = bind.set1;
-    const VkSampler sampler = bind.sampler;
 
     auto detile_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DetileToLinear);
     auto tile_k = gx2::build_conversion_kernel(gx2::abi::KernelId::TileFromLinear);

@@ -52,7 +52,7 @@ int main() {
         return 1;
     }
     int32_t seed = halfword(0x58);
-    bool device_id = (ld8(kOut) << 8 | ld8(kOut + 1)) == ios::device_id() >> 16;
+    bool device_id = uint32_t(ld8(kOut) << 8 | ld8(kOut + 1)) == ios::device_id() >> 16;
     device_id = device_id && halfword(0x59) == ios::kOk && ld16(kOut) == (ios::device_id() & 0xFFFF);
     int32_t last = halfword(0xFF), out_of_range = halfword(0x100);
     if (seed != ios::kOk || !device_id || last != ios::kOk || out_of_range == ios::kOk) {

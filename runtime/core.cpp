@@ -1148,21 +1148,23 @@ Process *create_program(const RecompBundle *bundle) {
     process->recoverable = kernel::crash_process != nullptr;
     process->sources = std::move(sources);
     process->mem = reserve_guest_memory(bundle->mem_base);
-    std::optional<ProcessScope> scope(std::in_place, process);
-    map_sections(*bundle);
-    build_code_table(*process);
-    *bundle->gather_pipes = process->gather;
-    constexpr uint32_t system_base = kernel::kOverlayBase + kernel::kOverlaySize;
-    mem_commit(system_base, 0x04000000);
-    mem_commit(PPC_CORE_AREA, 0x400);
-    process->system_arena.init(system_base, 0x04000000);
-    uint32_t data_start = (data_end(*bundle) + 0xFFFF) & ~0xFFFFu;
-    if (kernel::runs_coreinit()) kernel::map_coreinit_memory(data_start);
-    else memory_init(data_start);
-    bind_imports(*process);
-    const std::string problem = load_mods(*process);
+    std::string problem;
+    {
+        ProcessScope scope(process);
+        map_sections(*bundle);
+        build_code_table(*process);
+        *bundle->gather_pipes = process->gather;
+        constexpr uint32_t system_base = kernel::kOverlayBase + kernel::kOverlaySize;
+        mem_commit(system_base, 0x04000000);
+        mem_commit(PPC_CORE_AREA, 0x400);
+        process->system_arena.init(system_base, 0x04000000);
+        uint32_t data_start = (data_end(*bundle) + 0xFFFF) & ~0xFFFFu;
+        if (kernel::runs_coreinit()) kernel::map_coreinit_memory(data_start);
+        else memory_init(data_start);
+        bind_imports(*process);
+        problem = load_mods(*process);
+    }
     if (problem.empty()) return process;
-    scope.reset();
     platform::unmap(process->mem, 1ull << 32);
     delete process;
     // crash_process ends the running process, of which a run that only starts has none.

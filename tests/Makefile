@@ -165,7 +165,7 @@ $(BUILD)/threads_test: $(call obj,threads_test runtime/crash $(PLATFORM)) $(BUIL
 $(BUILD)/threads_test: private LIBS += -L$(BUILD) -l:fault_bundle.so -Wl,-rpath,'$$ORIGIN'
 $(BUILD)/fault_bundle.so: fault_bundle.c
 	@mkdir -p $(@D)
-	$(CC) -O2 -fPIC -shared -I../runtime -MMD -MP -o $@ $<
+	$(CC) -O2 -Wno-attributes -fPIC -shared -I../runtime -MMD -MP -o $@ $<
 
 check-contexts: $(BUILD)/contexts_test ; $<
 $(BUILD)/contexts_test: $(call pic,contexts_test $(PLATFORM))

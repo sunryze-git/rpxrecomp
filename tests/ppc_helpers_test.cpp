@@ -608,19 +608,22 @@ static __attribute__((noinline)) void inner_setjmp(PPCContext *c) {
     volatile int landed = 0;
     GUEST_SETJMP(c, point, 0x800, 0x20);
     if (live_guest_jumps() != 2) ++failures;
-    if ((landed = landed + 1) < 4) deep_longjmp(c, 0x800, 0x20, 4);
+    landed = landed + 1;
+    if (landed < 4) deep_longjmp(c, 0x800, 0x20, 4);
     deep_longjmp(c, 0x900, 0x10, 4);
 }
 
 static __attribute__((noinline)) void outer_setjmp(PPCContext *c) {
     JUMP_SCOPE(c);
     jmp_buf point;
-    volatile int round, landed = 0;
-    for (round = 0; round < 100; round = round + 1) {
+    volatile int round = 0, landed = 0;
+    while (round < 100) {
         GUEST_SETJMP(c, point, 0x900, 0x10);
         if (live_guest_jumps() != 1) ++failures;
+        round = round + 1;
     }
-    if ((landed = landed + 1) == 1) {
+    landed = landed + 1;
+    if (landed == 1) {
         setjmp_and_return(c);
         if (live_guest_jumps() != 1) ++failures;
         inner_setjmp(c);
