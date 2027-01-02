@@ -372,6 +372,17 @@ std::array<TextureSpan, 2> surface_spans(const Surface &s) {
 
 bool overlaps(TextureSpan a, TextureSpan b) { return overlaps(a.addr, a.size, b.addr, b.size); }
 
+static void include_span(TextureSpan &span, TextureSpan part) {
+    if (!part.size) return;
+    if (!span.size) {
+        span = part;
+        return;
+    }
+    const auto end = std::max(uint64_t(span.addr) + span.size, uint64_t(part.addr) + part.size);
+    span.addr = std::min(span.addr, part.addr);
+    span.size = uint32_t(end - span.addr);
+}
+
 VkFormat guest_format(uint32_t format) {
     if (format == 0x111) return VK_FORMAT_R32G32_UINT;
     if (format == 0x11C) return VK_FORMAT_R32_UINT;
@@ -2789,13 +2800,10 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
         span = buf->span();
     }
     // A larger or rebased binding can subsume previously independent buffers.
-    uint64_t end = uint64_t(span.addr) + span.size;
     for (auto &[base, other] : stream_out.buffers) {
         if (!overlaps(span, other->span())) continue;
         markers |= !other->dynamic_ranges.ranges.empty();
-        span.addr = std::min(span.addr, base);
-        end = std::max(end, uint64_t(base) + other->size);
-        span.size = uint32_t(end - span.addr);
+        include_span(span, {base, other->size});
     }
     const auto *guest = mapped_memory(span.addr, span.size);
     if (!guest) throw std::invalid_argument("unmapped stream buffer");
@@ -2839,10 +2847,7 @@ bool Resources::prepare_stream_buffer(TextureSpan span, bool markers) {
             }
             for (auto part : old->dirty_ranges.parts()) next.dirty_ranges.add(part);
             for (auto part : old->dynamic_ranges.parts()) next.dynamic_ranges.add(part);
-            const auto first = next.written.size ? std::min(next.written.addr, range.addr) : range.addr;
-            const auto last =
-                std::max(uint64_t(next.written.addr) + next.written.size, uint64_t(range.addr) + range.size);
-            next.written = {first, uint32_t(last - first)};
+            include_span(next.written, range);
             set_stream_range(*old, {});
         }
         *old = {};
@@ -2902,9 +2907,9 @@ void Resources::invalidate_geometry(TextureSpan span) {
 void Resources::stream_written(TextureSpan span, uint32_t stride, uint64_t words) {
     auto &buf = *stream_buffer(span);
     const uint64_t end = uint64_t(span.addr) + span.size;
-    const auto start = buf.gpu_dirty ? std::min(span.addr, buf.written.addr) : span.addr;
-    const auto limit = std::max(end, uint64_t(buf.written.addr) + buf.written.size);
-    set_stream_range(buf, {start, uint32_t(limit - start)});
+    auto written = buf.written;
+    include_span(written, span);
+    set_stream_range(buf, written);
     auto &dirty = buf.dirty_ranges;
     if (!words) {
         // Indirect and conditional exports mark their actual stores in the second half of the buffer.
@@ -3600,17 +3605,6 @@ Resources::GuestWatch::GuestWatch(WriteTracker &tracker, const Surface &s, uint3
             level.hashes[i] = hash_bytes(memory + page.addr, page.size);
         });
     }
-}
-
-static void include_span(TextureSpan &span, TextureSpan part) {
-    if (!part.size) return;
-    if (!span.size) {
-        span = part;
-        return;
-    }
-    const auto end = std::max(uint64_t(span.addr) + span.size, uint64_t(part.addr) + part.size);
-    span.addr = std::min(span.addr, part.addr);
-    span.size = uint32_t(end - span.addr);
 }
 
 void Resources::GuestWatch::invalidate(TextureSpan range) {
