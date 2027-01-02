@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+import own_git  # noqa: F401
+
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts/clean-stale.py"
 

@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import own_git  # noqa: F401
+
 REPO = Path(__file__).resolve().parents[1]
 HOOK = REPO / ".agents/hooks/guard-tool.py"
 spec = importlib.util.spec_from_file_location("guard_tool", HOOK)

@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import own_git  # noqa: F401
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 from select_checks import GRAPHICS, TESTS, select
