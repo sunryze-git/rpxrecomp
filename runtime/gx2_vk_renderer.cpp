@@ -479,6 +479,10 @@ public:
         RenderGuard guard(render_lock);
         if (auto *c = existing_context()) c->resources.invalidate_host_range(address, size);
     }
+    void finish_rewind() override {
+        RenderGuard guard(render_lock);
+        if (auto *c = existing_context()) c->resources.finish_rewind();
+    }
     void invalidate_texture_cache() override {
         RenderGuard guard(render_lock);
         if (auto *c = existing_context()) c->resources.invalidate_textures_only();

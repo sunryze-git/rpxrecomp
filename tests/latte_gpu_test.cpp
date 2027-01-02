@@ -16087,6 +16087,57 @@ void geometry_tracking() {
     run();
     run();
     assert(pages.range_has_flag(0x40000, 4, PageKind::DisplayList) == tracked);
+    if (auto binding = resources.display_list_tracker(lock).lock(); tracked && binding) {
+        auto &writes = binding->writes;
+        auto tex = gx2::Texture{};
+        tex.surface = fixture_surface(0x44000);
+        tex.surface.mip_levels = tex.view_num_mips = 1;
+        tex.view_num_slices = 1;
+        gx2::calc_surface(tex.surface);
+        const auto rt = fixture_surface(0x46000);
+        std::memset(ram + tex.surface.image, 0x11, tex.surface.image_size);
+        std::memset(ram + rt.image, 0x22, rt.image_size);
+        resources.color(rt);
+        auto image = resources.sample(tex).image;
+        assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4)[0] == 0x11);
+        for (int pass = 0; pass < 5; ++pass) {
+            resources.next_frame();
+            ram[tex.surface.image] = 0xAA;
+            ram[rt.image] = 0xBB;
+            resources.invalidate(tex.surface.image, tex.surface.image_size, false);
+            image = resources.sample(tex).image;
+            assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4)[0] == 0xAA);
+            bool scan_ok = false;
+            assert(writes.written({rt.image, rt.image_size}, nullptr, &scan_ok) != gx2::WriteTracker::Dirty::Clean &&
+                   scan_ok);
+            assert(!writes.is_hot_disarmed(tex.surface.image / gx2::kBlockBytes));
+            assert(!writes.is_hot_disarmed(rt.image / gx2::kBlockBytes));
+            // Rewind restores initial bytes and must re-upload them without marking pages hot.
+            const auto before_rewind = writes.current_epoch();
+            ram[tex.surface.image] = 0x11;
+            ram[rt.image] = 0x22;
+            resources.finish_rewind();
+            assert(writes.page_epoch(tex.surface.image) > before_rewind);
+            assert(writes.page_epoch(rt.image) > before_rewind);
+            resources.guest_changed(tex.surface.image, 0x4000, 0, 0, true);
+            resources.next_frame();
+            resources.color(rt);
+            image = resources.sample(tex).image;
+            assert(recorder.readback_plane(image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4)[0] == 0x11);
+            assert(!writes.is_hot_disarmed(tex.surface.image / gx2::kBlockBytes));
+            assert(!writes.is_hot_disarmed(rt.image / gx2::kBlockBytes));
+            assert(!writes.hot_async_page_count());
+        }
+        // Two guest writes without a rewind still mark the texture page hot.
+        for (int f = 0; f < 2; ++f) {
+            resources.next_frame();
+            ram[tex.surface.image] = uint8_t(0x30 + f);
+            resources.invalidate(tex.surface.image, tex.surface.image_size, false);
+            resources.sample(tex);
+        }
+        assert(writes.is_hot_disarmed(tex.surface.image / gx2::kBlockBytes));
+        recorder.finish(true);
+    }
     resources.detach_watches();
     assert(!pages.range_has_flag(0x40000, 4, PageKind::DisplayList));
     st32(0x40004, 13);

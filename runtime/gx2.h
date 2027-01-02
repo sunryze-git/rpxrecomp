@@ -259,6 +259,8 @@ struct Backend {
     virtual void invalidate_texture_cache() { invalidate(kInvalidateTexture, 0, UINT32_MAX); }
     // A bounded flush of guest memory for caches that are not textures or render targets.
     virtual void invalidate_host_range(uint32_t, uint32_t) {}
+    // Drains replay-rewind stores from write tracking without counting them as guest faults.
+    virtual void finish_rewind() {}
     virtual void begin_batch(bool = false) {}
     // The command processor's current submission draws for the first time.
     virtual void submission_draw() {}

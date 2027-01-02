@@ -164,10 +164,11 @@ class Player {
     }
 
     void rewind() {
-        for (const auto &range : mapped_ranges()) {
-            changed_pieces(initial, MEM(0), range, store);
+        const auto ranges = mapped_ranges();
+        for (const auto &range : ranges) changed_pieces(initial, MEM(0), range, store);
+        gx2::renderer().finish_rewind();
+        for (const auto &range : ranges)
             gx2::renderer().invalidate(gx2::kInvalidateCpu, uint32_t(range.begin), uint32_t(range.end - range.begin));
-        }
         // Every pass starts from the recorded targets, not from the images the last pass left.
         load_targets(file.targets);
         reset_occlusion();

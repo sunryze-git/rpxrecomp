@@ -3,6 +3,7 @@
 #include "avm.h"
 #include "gpu_host_stubs.h"
 #include "gx2.h"
+#include "gx2_texture_tracker.h"
 #include "gx2_vk_device.h"
 #include "latte_capture.h"
 #include "latte_cp.h"
@@ -25,11 +26,11 @@ constexpr uint32_t kMemory = 0x80000;
 alignas(4096) uint8_t live_ram[kMemory], replay_ram[kMemory];
 constexpr uint32_t tv = 0x10000, other = 0x18000, reused = 0x1A000, early = 0x1C000, depth = 0x1E000, multi = 0x50000,
                    vs = 0x1000, fs = 0x1100, green = 0x1200, red = 0x1300;
-constexpr uint32_t cover = 0x20000, vertices = 0x20100, indices = 0x20200;
+constexpr uint32_t cover = 0x20000, vertices = 0x20100, indices = 0x20200, once_vtx = 0x70000, once_neighbor = 0x70800;
 constexpr uint32_t fence = 0x30000, clock_word = 0x30010, gate = 0x30020, seen = 0x30030, late = 0x40000,
                    last = 0x40100, query = 0x30100;
 constexpr uint32_t kFrames = 4;
-constexpr uint32_t kDraws[kFrames] = {6, 5, 5, 6};
+constexpr uint32_t kDraws[kFrames] = {7, 6, 6, 7};
 
 std::unique_ptr<gx2::Backend> gpu;
 std::atomic<uint64_t> flips{}, shown{}, ticks{1000};
@@ -59,6 +60,7 @@ void setup() {
     instruction(green, 0, end | 4 | (5 << 3) | (4 << 6) | (5 << 9));
     instruction(red, 0, end | 5 | (4 << 3) | (4 << 6) | (5 << 9));
     triangle(cover, 8.f);
+    triangle(once_vtx, -0.75f);
     const uint16_t tri[] = {0, 1, 2};
     std::memcpy(MEM(indices), tri, sizeof tri);
 }
@@ -161,6 +163,9 @@ void play_frame(uint32_t frame) {
         reg(words, 0x28800, 0);
         multisample(words, vertices, green);
     }
+    // Written once in the recording; rewinding between passes must not mark its page hot.
+    if (frame == 1) st32(once_neighbor, 0x13579BDF);
+    draw(words, once_vtx, green);
     draw(words, vertices, green);
     words.insert(words.end(), {0xC0044700, 0x528, fence | 2, 0x20000000, frame + 1, 0});
     retire(submit(words));
@@ -272,6 +277,18 @@ void exercise(Process &recorded, Process &replayed) {
     std::filesystem::remove(path);
     live = false;
     ProcessScope scope(&replayed);
+    gx2::WriteTracker probe;
+    const bool trackable = probe.track({once_vtx, 24});
+    if (trackable) probe.untrack({once_vtx, 24});
+    auto check_tracking = [&] {
+        auto tracker = gx2::renderer().display_list_tracker().lock();
+        assert(!trackable || tracker);
+        if (!tracker) return;
+        assert(tracker->pages.range_has_flag(once_vtx, 24, gx2::PageKind::StaticGeom) == trackable);
+        if (!trackable) return;
+        assert(!tracker->writes.is_hot_disarmed(once_vtx / gx2::kBlockBytes));
+        assert(tracker->writes.is_hot_disarmed(cover / gx2::kBlockBytes));
+    };
     std::atomic<bool> stop{};
     unsigned passes = 0;
     auto replay = [&](const latte::CaptureFile &from) {
@@ -286,10 +303,34 @@ void exercise(Process &recorded, Process &replayed) {
             }
             // Page 0 is the test's own mailbox. The last fence is not in the file, only its packet.
             assert(!std::memcmp(replay_ram + 4096, live_ram + 4096, kMemory - 4096));
+            check_tracking();
         });
     };
     replay(file);
     assert(passes == 3);
+    // A recording longer than the hot window: only rewind's stores could pair with the single game write.
+    {
+        auto long_file = file;
+        latte::CaptureFrame idle{};
+        idle.retired = long_file.frames.back().retired;
+        idle.draws = long_file.frames.back().draws;
+        for (uint32_t i = 0; i < 34; ++i) {
+            const uint32_t idx = uint32_t(long_file.frames.size());
+            long_file.frames.push_back(idle);
+            long_file.events.push_back({latte::CaptureKind::Frame, 0, idx, {}});
+        }
+        unsigned long_passes = 0;
+        latte::replay(long_file, {3, true, 2}, stop, [&](unsigned pass, const latte::ReplayPass &result) {
+            assert(pass == long_passes++ && result.frames.size() == kFrames + 34);
+            assert(result.retired == retired && result.draws == draws);
+            for (uint32_t i = 0; i < kFrames; ++i) {
+                const auto &frame = result.frames[i];
+                assert(frame.draws == kDraws[i] && frame.shown && frame.images == live_images[i]);
+            }
+            check_tracking();
+        });
+        assert(long_passes == 5);
+    }
     // Frames that only add to the image start each pass from the same one.
     const auto covering = std::ranges::find_if(file.initial, [](const latte::CaptureEvent &e) {
         return e.kind == latte::CaptureKind::Memory && e.address <= cover && cover - e.address < e.bytes.size();

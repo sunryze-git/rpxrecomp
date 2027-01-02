@@ -1407,7 +1407,7 @@ class WriteTracker {
         const uint64_t cur_frame = current_frame.load(std::memory_order_relaxed);
         for (size_t p = first; p < last; ++p) {
             if (fault_last_frame[p] != cur_frame) {
-                if (!hot_disarmed[p] && cur_frame > fault_last_frame[p] &&
+                if (!hot_disarmed[p] && fault_last_frame[p] != 0 && cur_frame > fault_last_frame[p] &&
                     cur_frame - fault_last_frame[p] > kMaxCooldownFrames)
                     cooldown_frames[p] = 0;
                 if (fault_last_frame[p] != 0 && cur_frame > fault_last_frame[p] &&
@@ -1623,6 +1623,40 @@ public:
             cooldown_frames[p] = 0;
             if (hot_disarmed[p]) clear_hot(p);
         }
+    }
+
+    // Drains writes from a replay rewind without counting them as guest faults, re-arms tracked
+    // pages, and clears the prior pass's fault window so separate passes cannot combine into a hot
+    // disarm.
+    void finish_rewind() {
+        if (!is_available()) return;
+        const size_t pages = page_users.size();
+        if (!pages) return;
+#ifdef __linux__
+        invalidate_texture_checks();
+        if (sync_mode) {
+            auto ignore = [](uint64_t, uint64_t) {};
+            try_recover_broken_range(0, pages, ignore);
+            sync_drain_range(0, pages, /*count_faults=*/false, ignore);
+            scan_async_range(0, pages, /*count_faults=*/false, ignore, /*all_tracked_by_caller=*/false);
+            std::fill(fault_frames.begin(), fault_frames.end(), 0);
+            std::fill(fault_last_frame.begin(), fault_last_frame.end(), 0);
+            return;
+        }
+#endif
+        constexpr size_t max_chunk_pages = (UINT32_MAX & ~(kBlockBytes - 1u)) / kBlockBytes;
+        for (size_t p = 0; p < pages;) {
+            if (!page_users[p]) {
+                ++p;
+                continue;
+            }
+            const size_t begin = p++;
+            while (p < pages && page_users[p] && (p - begin) < max_chunk_pages) ++p;
+            written_impl({uint32_t(begin * kBlockBytes), uint32_t((p - begin) * kBlockBytes)}, nullptr, nullptr,
+                         /*count_faults=*/false);
+        }
+        std::fill(fault_frames.begin(), fault_frames.end(), 0);
+        std::fill(fault_last_frame.begin(), fault_last_frame.end(), 0);
     }
 
     // Notes what a check of static geometry found on the hot pages in [first, last). A frame counts once,
@@ -2552,6 +2586,7 @@ public:
     bool range_has_hot_disarmed(TextureSpan) const { return false; }
     void take_dl_fault_pages(std::vector<uint32_t> &out) { out.clear(); }
     void reset_hot_pages(TextureSpan) {}
+    void finish_rewind() {}
     void observe_static_pages(size_t, size_t, bool) {}
     bool rearm_static_pages(TextureSpan) { return false; }
     uint64_t static_rearm_count() const { return 0; }

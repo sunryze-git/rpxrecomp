@@ -300,7 +300,9 @@ check-vulkan: $(addprefix $(BUILD)/,gx2_vk_display_test gx2_shader_abi_test) che
 	python3 gx2_vk_validation_test.py $(BUILD)/gx2_vk_display_test $(BUILD)/gx2_vk_raster_test
 
 check-vulkan-plan: $(BUILD)/gx2_vk_plan_test ; $<
-check-vulkan-replay: $(BUILD)/latte_replay_test ; $<
+check-vulkan-replay: $(BUILD)/latte_replay_test
+	$<
+	RECOMP_WRITE_TRACKER=async $<
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test ; $<
 check-vulkan-upload: $(BUILD)/gx2_vk_upload_test ; $<
 check-vulkan-hle: $(BUILD)/display_test

@@ -1030,6 +1030,7 @@ public:
     void next_frame();
     InvalidationCounts take_invalidations() { return std::exchange(invalidation_counts, {}); }
     void invalidate(uint32_t address, uint32_t bytes, bool published = false);
+    void finish_rewind() { writes.finish_rewind(); }
     // A guest cache flush that reaches no texture or render target, such as a uniform or shader flush.
     void invalidate_host_range(uint32_t address, uint32_t bytes) { invalidate_host(address, bytes, false); }
     static constexpr size_t host_inval_capacity() { return kHostRanges; }
