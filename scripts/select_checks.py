@@ -64,7 +64,7 @@ TESTS.update(
 TESTS.update(
     {
         f"tests/conformance/{name}_test.py": "check-conformance-tools"
-        for name in "depth_use downstream functional functional_report regression texture_use".split()
+        for name in "depth_use discrepancies downstream functional functional_report regression texture_use".split()
     }
 )
 

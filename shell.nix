@@ -4,7 +4,7 @@ pkgs.mkShell {
   nativeBuildInputs = with pkgs; [
     cargo rustc clippy pkg-config gnumake spirv-tools cmake ninja qt6.wrapQtAppsHook
     ccache sccache ruff
-    (python3.withPackages (ps: [ ps.pillow ]))
+    (python3.withPackages (ps: [ ps.numpy ps.pillow ]))
   ] ++
     lib.optionals stdenv.hostPlatform.isLinux [ mold ] ++
     # Compiles the recompiled programs. Unwrapped, so that it adds no flags and leaves cc alone.

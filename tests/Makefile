@@ -703,6 +703,7 @@ check-conformance-tools:
 	python3 conformance/depth_use_test.py
 	python3 conformance/texture_use_test.py
 	python3 conformance/functional_report_test.py
+	python3 conformance/discrepancies_test.py
 check-compare-vtx: ; python3 compare_vtx_test.py
 check-clean-stale: ; python3 clean_stale_test.py
 check-spike: ; python3 spike_test.py
