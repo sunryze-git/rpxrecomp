@@ -758,12 +758,12 @@ rpxrecomp set.rpx erreula.rpl -o out
 ## Windows
 
 Cafe and bundles cross-compile for Windows x86-64 from Linux. The recompiler and console setup
-still run on Linux. Use Nix with `nix-command` enabled, CMake 3.24 or newer, Ninja, Make,
-curl, GNU tar and zstd. Packaging also needs Python 3.11 or newer.
+still run on Linux. Use Nix with `nix-command` enabled, Make, curl, GNU tar and zstd. Packaging
+also needs Python 3.11 or newer.
 
 `scripts/windows.sh` pairs Nix's Clang and MinGW-w64 UCRT compiler with MSYS2's `ucrt64` libraries.
 Clang compiles the bundles (`RPX_TARGET=x86_64-w64-windows-gnu`), and MinGW's GCC builds the host and links.
-[tools.nix](../packaging/windows/tools.nix) pins the compilers, pkgconf and Linux Qt tools. Both sides
+[tools.nix](../packaging/windows/tools.nix) pins the compilers, CMake, Ninja, pkgconf and Linux Qt tools. Both sides
 use Qt 6.12.1 so `qmlcachegen` can compile the interface ahead of time. The first run downloads
 the [locked packages](../packaging/windows/ucrt64.lock) into `build/windows/packages` and
 checks their SHA-256 sums before unpacking them under `build/windows/sysroot/<lock hash>`.

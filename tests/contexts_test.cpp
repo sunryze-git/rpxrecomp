@@ -234,6 +234,7 @@ void test_rendezvous_order(Process &process) {
         own.detached = other.detached = false;
         other.thread = thread;
         other.clock = clock;
+        other.has_clock = true;
         other.started = 1000;
         st64(thread + kStartTime, 1000);
         other.cpu_time = clock_ns(clock);
@@ -337,6 +338,15 @@ void test_rendezvous_order(Process &process) {
         run = false;
     }
     st8(thread + 0x324, 0);
+    // Without a thread CPU clock, progress stays zero until the thread leaves the core or the limit expires.
+    reset();
+    other.has_clock = false;
+    run = true;
+    run.notify_one();
+    assert(held());
+    run = false;
+    st32(kernel::core_word(1, kernel::kWordThread), thread + 0x1000);
+    assert(released());
     // Its host thread has ended.
     reset();
     stop = run = true;

@@ -187,6 +187,7 @@ struct Cores {
     struct Rendezvous {
         std::atomic<uint64_t> arrival{0}, left{0};
         std::atomic<clockid_t> clock{};
+        std::atomic<bool> has_clock{false};
         std::atomic<uint64_t> started{0}, cpu_time{0};
         std::atomic<uint32_t> address{0}, thread{0};
         std::atomic<bool> detached{false};
@@ -1536,21 +1537,26 @@ void follow_rendezvous(Cores &cores, uint32_t number, uint32_t address, uint32_t
             if (other.arrival != arrival || other.address != address || !ld32(address + 4 * number)) break;
             if (detached != other.detached ? detached : own_arrival > arrival) break;
             if (other.left == arrival) {
-                if (!cpu_time) {
-                    started = other.started;
-                    cpu_time = other.cpu_time;
+                if (!other.has_clock) {
+                    const bool current = ld32(core_word(core, kWordThread)) == other.thread;
+                    if (!current && !(other.detached && runnable(other.thread))) break;
+                } else {
+                    if (!cpu_time) {
+                        started = other.started;
+                        cpu_time = other.cpu_time;
+                    }
+                    // The clock of a host thread that ended normally reads as UINT64_MAX.
+                    const uint64_t next_started = start_time(other.thread), now = clock_ns(other.clock);
+                    const bool current = ld32(core_word(core, kWordThread)) == other.thread;
+                    if (!current && !(other.detached && runnable(other.thread))) break;
+                    // A thread that interrupted the other one can share its host thread, so only time without an
+                    // interrupt is progress. The start time shows one that began and ended since the last pass.
+                    if (current && start_time(other.thread) == started && (started || !other.started))
+                        progress += now - cpu_time;
+                    started = next_started;
+                    cpu_time = now;
+                    if (progress >= kRendezvousLead) break;
                 }
-                // The clock of a host thread that ended normally reads as UINT64_MAX.
-                const uint64_t next_started = start_time(other.thread), now = clock_ns(other.clock);
-                const bool current = ld32(core_word(core, kWordThread)) == other.thread;
-                if (!current && !(other.detached && runnable(other.thread))) break;
-                // A thread that interrupted the other one can share its host thread, so only time without an
-                // interrupt is progress. The start time shows one that began and ended since the last pass.
-                if (current && start_time(other.thread) == started && (started || !other.started))
-                    progress += now - cpu_time;
-                started = next_started;
-                cpu_time = now;
-                if (progress >= kRendezvousLead) break;
             }
             const uint64_t waited = clock_ns(CLOCK_MONOTONIC) - start;
             if (waited >= limit) return;
@@ -1583,11 +1589,12 @@ void wait_rendezvous(PPCContext *c) {
     // An interrupt inside coreinit's function can move the thread or let another one arrive here.
     if (c->core != number || own.arrival != arrival) return;
     // The wait above is no progress of the thread, so its CPU time counts from here.
-    clockid_t clock;
-    pthread_getcpuclockid(pthread_self(), &clock);
+    clockid_t clock{};
+    const bool has_clock = pthread_getcpuclockid(pthread_self(), &clock) == 0;
     own.clock = clock;
+    own.has_clock = has_clock;
     own.started = start_time(thread);
-    own.cpu_time = clock_ns(clock);
+    own.cpu_time = has_clock ? clock_ns(clock) : 0;
     own.left = arrival;
 }
 } // namespace
