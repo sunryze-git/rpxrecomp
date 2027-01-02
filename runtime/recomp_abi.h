@@ -73,7 +73,7 @@ typedef struct {
 
 // Changes whenever RecompBundle or the tables it points to change layout, or when older generated
 // code is no longer safe to run.
-#define RECOMP_ABI_VERSION 11
+#define RECOMP_ABI_VERSION 12
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {

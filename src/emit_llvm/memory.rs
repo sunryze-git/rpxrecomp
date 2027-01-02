@@ -33,19 +33,21 @@ impl Builder {
         let ea = self.address(addr);
         let boundary = Boundary::Helper(Effects::transfer(u128::from(u32::MAX << first), store));
         self.boundary(false, boundary);
-        let limit = 0xfc2a0000u32 - 4 * (32 - first);
-        let high = self.value(format!("icmp ugt i32 {ea}, {limit}"));
-        writeln!(
-            self.code,
-            "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:"
-        )
-        .unwrap();
-        let mapped = if matches!(addr, Address::StackR1(_)) {
-            ea.clone()
-        } else {
-            self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
-        };
-        writeln!(self.code,"  call void @ir_multiple(ptr %c, i32 {mapped}, i32 {first}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",u8::from(store)).unwrap();
+        if self.checked {
+            let limit = 0xfc2a0000u32 - 4 * (32 - first);
+            let high = self.value(format!("icmp ugt i32 {ea}, {limit}"));
+            writeln!(
+                self.code,
+                "  br i1 {high}, label %slow{pc}, label %fast{pc}, !prof !0\nslow{pc}:"
+            )
+            .unwrap();
+            let mapped = if matches!(addr, Address::StackR1(_)) {
+                ea.clone()
+            } else {
+                self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
+            };
+            writeln!(self.code,"  call void @ir_multiple(ptr %c, i32 {mapped}, i32 {first}, i32 {}) strictfp\n  br label %done{pc}\nfast{pc}:",u8::from(store)).unwrap();
+        }
         let ix = self.value(format!("zext i32 {ea} to i64"));
         let base = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
         let mut reg = first;
@@ -66,7 +68,9 @@ impl Builder {
             writeln!(self.code, "  store {t} {v}, ptr {to}, align 1").unwrap();
             reg += len;
         }
-        writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
+        if self.checked {
+            writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
+        }
         self.boundary(true, boundary);
     }
     /// lswi and stswi: `count` bytes to or from the registers from `first`, four in each.
@@ -138,6 +142,9 @@ impl Builder {
     // reload or register definition. D-form offsets are signed 16-bit. Reject
     // low bases as well for non-stack accesses that can wrap into the core page.
     pub(super) fn store_guard(&mut self, addr: Address, ea: &str, update: Option<u32>) -> String {
+        if !self.checked {
+            return "false".into();
+        }
         let base = match addr {
             Address::StackR1(_) if update.is_none() => 1,
             Address::RegDisp(n, _) if update.is_none() => n,
@@ -158,6 +165,10 @@ impl Builder {
         self.guards.insert(base, test.clone());
         test
     }
+    fn host_pointer(&mut self, ea: &str) -> String {
+        let ix = self.value(format!("zext i32 {ea} to i64"));
+        self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"))
+    }
     pub(super) fn memory(&mut self, pc: u32, op: Op, form: Form) {
         let Op::Memory {
             addr,
@@ -170,8 +181,20 @@ impl Builder {
         else {
             unreachable!("not a memory operation: {op:?}")
         };
-        let ea = self.address(addr);
         let stack = matches!(addr, Address::StackR1(_));
+        let displaced = match addr {
+            Address::StackR1(d) => Some((1, d)),
+            Address::RegDisp(n, d) => Some((n, d)),
+            _ => None,
+        }
+        .filter(|_| !self.checked && update.is_none());
+        // The address, and the displacement that the host's instruction adds to it. A sum past either end of
+        // guest memory faults, as no guest address near them is mapped (reserve_guest_memory in
+        // runtime/core.cpp).
+        let (ea, displacement) = match displaced {
+            Some((base, d)) => (self.read(base * 4, "i32"), d as i32),
+            None => (self.address(addr), 0),
+        };
         let off = if float { 128 + 8 * reg } else { 4 * reg };
         let ty = if float { "double" } else { "i32" };
         let mut bits = String::new();
@@ -193,7 +216,9 @@ impl Builder {
                 ));
             }
         }
-        let mapped = if store {
+        let mapped = if !self.checked {
+            ea.clone()
+        } else if store {
             let high = self.store_guard(addr, &ea, update);
             writeln!(
                 self.code,
@@ -225,8 +250,10 @@ impl Builder {
         } else {
             self.value(format!("call i32 @ir_core(ptr %c, i32 {ea}) strictfp"))
         };
-        let ix = self.value(format!("zext i32 {mapped} to i64"));
-        let p = self.value(format!("getelementptr i8, ptr %mem, i64 {ix}"));
+        let mut p = self.host_pointer(&mapped);
+        if displacement != 0 {
+            p = self.value(format!("getelementptr i8, ptr {p}, i64 {displacement}"));
+        }
         if !store {
             bits = self.value(format!("load i{width}, ptr {p}, align 1"));
         }
@@ -239,9 +266,14 @@ impl Builder {
         if store {
             writeln!(
                 self.code,
-                "  store i{width} {bits}, ptr {p}, align 1\n  br label %done{pc}\ndone{pc}:"
+                "  store{} i{width} {bits}, ptr {p}, align 1",
+                // Other cores, the GPU and IOS can see each store outside the stack, in this order.
+                if stack { "" } else { " volatile" }
             )
             .unwrap();
+            if self.checked {
+                writeln!(self.code, "  br label %done{pc}\ndone{pc}:").unwrap();
+            }
         } else {
             if float && width == 32 {
                 let single = self.value(format!("bitcast i32 {bits} to float"));

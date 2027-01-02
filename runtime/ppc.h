@@ -115,7 +115,10 @@ typedef void ppc_func_t(PPCContext *c);
 // The per-core area: the kernel maps a page of its own at the top of the address space on each
 // core, and coreinit reaches its words (0xFFFFFFE0 the current thread, 0xFFFFFFE4 the interrupt
 // enable) with absolute addresses. Core n's copy of 0xFFFFFFxx is at PPC_CORE_AREA + n * 0x100.
-#define PPC_CORE_AREA 0xFFFFFC00u
+//
+// Only code that names these words tests its addresses for them (special_memory in emit.rs). Elsewhere an
+// access to one has to fault, so the copies are not in the last 64 KiB, the largest host page.
+#define PPC_CORE_AREA 0xFFFE0000u
 static inline uint32_t ppc_core_ea(const PPCContext *c, uint32_t ea) {
     return PPC_CORE_AREA + (c->core & 3) * 0x100u + (ea & 0xFFu);
 }
@@ -124,8 +127,11 @@ static inline uint32_t ppc_ea(const PPCContext *c, uint32_t ea) {
     return __builtin_expect(ea >= 0xFFFFFF00u, 0) ? ppc_core_ea(c, ea) : ea;
 }
 
-// Where generated code expects its process's 4 GiB guest address space.
+// Where generated code expects its process's 4 GiB guest address space. It adds 16-bit displacements to host
+// addresses, so that they can leave this space on both sides. This much is never mapped on either side of
+// both of its ends.
 #define PPC_DEFAULT_MEM_BASE 0x100000000ull
+#define PPC_MEM_GUARD 0x10000u
 
 __attribute__((cold)) ppc_func_t *ppc_lookup_slow(uint32_t addr);
 uint64_t ppc_timebase(void);

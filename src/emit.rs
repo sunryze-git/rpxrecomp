@@ -232,6 +232,7 @@ pub fn write(
             polls: options.interrupt_tests,
             trace_pc: options.trace_pc,
             import_prefix: &import_prefix,
+            special_memory: special_memory(module),
             host_functions: &overrides.functions,
             hooks: &overrides.hooks,
             save_points: &overrides.save_points,
@@ -288,6 +289,26 @@ pub fn write(
     Ok(stats)
 }
 
+/// Whether the code of a module uses memory that is not plain: GX2 stores to the gather pipe, and coreinit
+/// names its per-core words by their addresses. Code that did so unnoticed would fault.
+fn special_memory(module: &Module<'_>) -> bool {
+    let core_word = |&pc: &u32| {
+        let i = Insn(
+            module
+                .program
+                .word(pc)
+                .expect("function bodies hold only mapped instructions"),
+        );
+        matches!(i.op(), 32..=55) && i.a() == 0 && i.simm() >= 0xffff_ff00
+    };
+    module.name.eq_ignore_ascii_case("gx2")
+        || module
+            .program
+            .functions
+            .iter()
+            .any(|f| f.body.iter().any(core_word))
+}
+
 /// Analyzes a standalone RPX image and returns its function entry addresses and their IR, which needs
 /// `emit_llvm::header` before it.
 pub fn emit_image(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
@@ -298,6 +319,7 @@ pub fn emit_image(rpx: &crate::rpx::Rpx) -> (Vec<u32>, String) {
         polls: false,
         trace_pc: false,
         import_prefix: "",
+        special_memory: true,
         host_functions: &BTreeMap::new(),
         hooks: &BTreeSet::new(),
         save_points: &BTreeSet::new(),
@@ -326,6 +348,7 @@ pub(crate) mod tests {
         pub rpx: Rpx,
         pub polls: bool,
         pub prefix: &'static str,
+        pub special_memory: bool,
         pub hosts: BTreeMap<u32, String>,
         pub hooks: BTreeSet<u32>,
         pub save_points: BTreeSet<u32>,
@@ -342,6 +365,7 @@ pub(crate) mod tests {
                 rpx,
                 polls: false,
                 prefix: "",
+                special_memory: true,
                 hosts: BTreeMap::new(),
                 hooks: BTreeSet::new(),
                 save_points: BTreeSet::new(),
@@ -362,6 +386,7 @@ pub(crate) mod tests {
                 polls: self.polls,
                 trace_pc: false,
                 import_prefix: self.prefix,
+                special_memory: self.special_memory,
                 host_functions: &self.hosts,
                 hooks: &self.hooks,
                 save_points: &self.save_points,
@@ -408,6 +433,22 @@ pub(crate) mod tests {
             program: Program::analyze(rpx, &overrides.entries()),
             import_base: 0,
             overrides,
+        }
+    }
+
+    #[test]
+    fn modules_that_use_special_memory_test_their_addresses() {
+        const PLAIN: [u32; 2] = [0x8064_0000, BLR]; // lwz r3, 0(r4)
+        const CORE_WORD: [u32; 2] = [0x8060_ffe0, BLR]; // lwz r3, 0xffffffe0
+        for (name, words, special) in [
+            ("game", PLAIN, false),
+            ("game", CORE_WORD, true),
+            ("gx2", PLAIN, true),
+            ("GX2", PLAIN, true),
+        ] {
+            let rpx = Rpx::from_code(0x1000, 0x1000, &words);
+            let module = module(name, &rpx, Overrides::default());
+            assert_eq!(special_memory(&module), special, "{name} {words:x?}");
         }
     }
 

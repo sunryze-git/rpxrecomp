@@ -350,15 +350,21 @@ void write_report(const char *kind, const char *reason, const platform::Fault *f
     }
 }
 
+// Whether an address is in a guest address space, or just outside of it, where a displacement can lead
+// (PPC_MEM_GUARD).
+bool in_guest_memory(uint64_t address, uint64_t memory) {
+    return address + PPC_MEM_GUARD - memory < (1ull << 32) + 2 * PPC_MEM_GUARD;
+}
+
 // The fault's description, with the guest address it touched when it is in a guest address space.
 const char *fault_reason(const platform::Fault &fault) {
     if (fault.reason[0]) return fault.reason;
     static thread_local char text[160];
     snprintf(text, sizeof text, "%s host address %p", fault.access, (void *)fault.address);
     for (const Process *process : processes())
-        if (process->mem && fault.address - (uint64_t)process->mem < (1ull << 32))
-            snprintf(text, sizeof text, "%s guest address %08llX, which is not mapped", fault.access,
-                     (unsigned long long)(fault.address - (uint64_t)process->mem));
+        if (process->mem && in_guest_memory(fault.address, (uint64_t)process->mem))
+            snprintf(text, sizeof text, "%s guest address %08X, which is not mapped", fault.access,
+                     uint32_t(fault.address - (uint64_t)process->mem));
     return text;
 }
 
@@ -370,7 +376,7 @@ thread_local uint32_t guest_address;
 void on_fault(const platform::Fault &fault) {
     auto *boundary = guest_fault::active.load(std::memory_order_acquire);
     if (boundary && !fault.reason[0] && uintptr_t(fault.pc) >= boundary->begin && uintptr_t(fault.pc) < boundary->end &&
-        fault.address - boundary->memory < (1ull << 32) && (!guest_fault::eligible || guest_fault::eligible())) {
+        in_guest_memory(fault.address, boundary->memory) && (!guest_fault::eligible || guest_fault::eligible())) {
         pending = fault;
         guest_address = uint32_t(fault.address - boundary->memory);
         guest_fault::recover(*boundary);

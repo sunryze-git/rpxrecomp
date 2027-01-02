@@ -348,7 +348,7 @@ fn guest_barriers_reach_the_machine_code() {
     let (sync, eieio, isync) = (0x7c0004ac, 0x7c0006ac, 0x4c00012c);
     let code = |word| {
         let mut ir = header(true);
-        add_function(&mut ir, 0x1000, &[word, 0x4e800020], "");
+        add_function(&mut ir, 0x1000, &[word, 0x4e800020]);
         ir
     };
     let arm = |word| function(&assembly(ARM, &code(word)), "fn_00001000").to_string();
@@ -601,10 +601,8 @@ fn pairs() -> Vec<(
 const SINGLE_CALL: [u32; 7] = [
     0xc0230000, 0x48000011, 0xec21082a, 0xd0230000, 0x4e800020, 0xec210072, 0x4e800020,
 ];
-fn add_function(ir: &mut String, entry: u32, words: &[u32], prefix: &'static str) {
-    let mut image = Image::new(entry, words).polling();
-    image.prefix = prefix;
-    ir.push_str(&image.code());
+fn add_function(ir: &mut String, entry: u32, words: &[u32]) {
+    ir.push_str(&Image::new(entry, words).polling().code());
 }
 fn function<'a>(asm: &'a str, name: &str) -> &'a str {
     let (_, body) = asm
@@ -648,12 +646,12 @@ fn arm64_code_uses_its_own_instructions() {
         // lwarx r4, 0, r3; stwcx. r4, 0, r3
         (0x24000, vec![0x7c801828, 0x7c80192d, 0x4e800020]),
     ] {
-        add_function(&mut ir, entry, &words, "");
+        add_function(&mut ir, entry, &words);
     }
     for (entry, words, ..) in pairs() {
-        add_function(&mut ir, entry, &words, "");
+        add_function(&mut ir, entry, &words);
     }
-    add_function(&mut ir, 0x42000, &SINGLE_CALL, "");
+    add_function(&mut ir, 0x42000, &SINGLE_CALL);
     std::fs::write(scratch.path.join("edges.ll"), ir).unwrap();
     let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
     let out = Command::new("make")
@@ -755,9 +753,9 @@ fn arm64_code_uses_its_own_instructions() {
 fn edge_cases_have_their_exact_results() {
     let mut ir = edges();
     for (entry, words, ..) in pairs() {
-        add_function(&mut ir, entry, &words, "");
+        add_function(&mut ir, entry, &words);
     }
-    add_function(&mut ir, 0x42000, &SINGLE_CALL, "");
+    add_function(&mut ir, 0x42000, &SINGLE_CALL);
     #[cfg(target_arch = "x86_64")]
     ir.push_str(
         r#"
@@ -873,8 +871,17 @@ impl Programs {
     }
 
     /// The C++ initializer of a program that starts at `entry`.
-    fn program(&mut self, entry: u32, words: &[u32], prefix: &'static str) -> String {
-        add_function(&mut self.ir, entry, words, prefix);
+    fn program(
+        &mut self,
+        entry: u32,
+        words: &[u32],
+        prefix: &'static str,
+        special: bool,
+    ) -> String {
+        let mut image = Image::new(entry, words).polling();
+        image.prefix = prefix;
+        image.special_memory = special;
+        self.ir.push_str(&image.code());
         let list: String = words.iter().map(|word| format!("{word}u,")).collect();
         writeln!(
             self.tables,
@@ -882,21 +889,22 @@ impl Programs {
         )
         .unwrap();
         format!(
-            "{{fn_{entry:08X}, {entry}, words_{entry:X}, {}}}",
+            "{{fn_{entry:08X}, {entry}, words_{entry:X}, {}, {special}}}",
             words.len()
         )
     }
 
-    /// Adds one to the array `programs`, half of them as code that sends stores to the gather pipe.
+    /// Adds one to the array `programs`: as code that only uses plain memory, or that also uses the gather pipe
+    /// and the per-core words, with calls for its stores to them or as in GX2.
     fn add(&mut self, words: &[u32]) {
         let n = self.rows.len();
-        let prefix = ["", "gx2_"][n / 2 % 2];
-        let row = self.program(0x10000 + 0x100 * n as u32, words, prefix);
+        let (prefix, special) = [("", false), ("", true), ("gx2_", true)][n / 2 % 3];
+        let row = self.program(0x10000 + 0x100 * n as u32, words, prefix, special);
         self.rows.push(row);
     }
 
     fn name(&mut self, name: &str, words: &[u32]) {
-        let row = self.program(0x80000 + self.tables.len() as u32 / 4 * 4, words, "");
+        let row = self.program(0x80000 + self.tables.len() as u32 / 4 * 4, words, "", true);
         writeln!(self.tables, "static const Program {name} = {row};").unwrap();
     }
 
@@ -1103,7 +1111,7 @@ fn run_random_paired_singles(march: &str) {
                 .map(|n| (load << 26) | ((n + 1) << 21) | (3 << 16) | (n * 8))
                 .collect();
             words.extend([op, 0x4e800020]);
-            rows.push(programs.program(0x70000 + 0x40 * rows.len() as u32, &words, ""));
+            rows.push(programs.program(0x70000 + 0x40 * rows.len() as u32, &words, "", true));
         }
     }
     writeln!(

@@ -42,12 +42,13 @@ enum { WINDOW = 64 };
 static bool run_random(const Program &program, unsigned round) {
     // Ordinary, up to and inside the gather pipe, after it, and the per-core page.
     static const uint32_t bases[] = {0x4000, 0x4002, 0xfc29ffdc, 0xfc2a0000, 0xfc300000, 0xfffffee0, 0xffffff20};
+    static const uint32_t plain[] = {0x4000, 0x4002, 0xfc300000};
     static const uint32_t types[] = {0, 4, 5, 6, 7};
     PPCContext start = {};
     start.core = 1;
     start.attention = round % 3 == 0;
     start.fpscr = round % 8;
-    start.r[3] = bases[round % 7];
+    start.r[3] = program.special ? bases[round % 7] : plain[round % 3];
     start.r[10] = 4 * (next() % 4);
     for (uint8_t &field : start.cr) field = next() % 16;
     start.gqr[2] = (next() & 0x3f003f00) | types[next() % 5] << 16;

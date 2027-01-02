@@ -8,6 +8,8 @@ struct Program {
     uint32_t entry;
     const uint32_t *words;
     uint32_t count;
+    // Whether it was recompiled for memory that is not plain: the gather pipe and the per-core words.
+    bool special;
 };
 
 // The two sides of a comparison: the recompiled program and the interpreter.

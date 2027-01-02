@@ -178,7 +178,7 @@ map:
   %p = getelementptr i8, ptr %c, i64 688
   %n = load i32, ptr %p
   %shift = shl i32 %n, 8
-  %delta = add i32 %shift, -768
+  %delta = add i32 %shift, -130816 ; PPC_CORE_AREA - 0xFFFFFF00
   %result = add i32 %ea, %delta
   ret i32 %result
 normal:

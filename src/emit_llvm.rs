@@ -79,6 +79,8 @@ struct Builder {
     cold_stores: bool,
     /// The code here rarely runs.
     cold: bool,
+    /// See Module::special_memory.
+    checked: bool,
     code: String,
     next: u32,
     refs: BTreeSet<String>,
@@ -257,6 +259,9 @@ pub struct Module<'a> {
     /// Keep the address of the running instruction in the context.
     pub trace_pc: bool,
     pub import_prefix: &'a str,
+    /// Test each address for the gather pipe and the per-core words, which are not plain memory. In
+    /// other code, an access to them faults.
+    pub special_memory: bool,
     /// Functions that call a host function instead of their own code.
     pub host_functions: &'a BTreeMap<u32, String>,
     pub hooks: &'a BTreeSet<u32>,
@@ -342,6 +347,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
     );
     b.cold_stores =
         !prefix.eq_ignore_ascii_case("mod_gx2_") && !prefix.eq_ignore_ascii_case("gx2_");
+    b.checked = module.special_memory;
     b.scope = f.body.iter().any(|&pc| {
         !program.rpx.import_branches.contains_key(&pc)
             && matches!(ppc::flow(program.word(pc).unwrap(), pc),

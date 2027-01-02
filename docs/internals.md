@@ -267,6 +267,24 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 - Ordinary stores count only through the value of the reserved word. Two ordinary stores that restore
   the value can go undetected.
 
+### Addresses that are not plain memory
+
+Loads and stores become single host instructions, with the displacement in the instruction. Two ranges would
+give wrong results that way:
+
+| Guest addresses | What they are |
+|---|---|
+| `0xFC2A0000` to `0xFC2FFFFF` | The write-gather pipe: each store appends to the GPU's command stream |
+| From `0xFFFFFF00` | The per-core words: each core sees its own copy, stored from `PPC_CORE_AREA` on |
+
+- Only modules that use them test each address: `gx2`, and modules that name a per-core word by its address, as
+  `coreinit` does (`special_memory` in [emit.rs](../src/emit.rs)).
+- Nothing is mapped at either range, so an access from another module faults. The report names the guest address.
+  If a program needs such an access, add its module to `special_memory`.
+- A displacement does not wrap at 4 GiB, unlike on the console. `PPC_MEM_GUARD` bytes on both sides of both ends
+  of the address space are never mapped, so an address that leaves it faults too.
+- Stores outside the stack are volatile: other cores and the GPU can read them in order.
+
 ### Division and link register
 
 - The manual leaves `divw` by zero or `0x80000000 / -1` and `divwu` by zero undefined. Both give 0.

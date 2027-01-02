@@ -109,12 +109,22 @@ void test_recovery() {
                [&] {
                    guest_fault::Boundary boundary;
                    if (GUEST_FAULT_SETJMP(boundary)) _exit(1);
-                   guest_fault::arm(boundary, symbol, memory + 4096);
+                   guest_fault::arm(boundary, symbol, memory + PPC_MEM_GUARD + 1);
                    volatile size_t length = read(reinterpret_cast<const char *>(memory));
                    (void)length;
                },
                SIGSEGV)
                .find("host address") != std::string::npos);
+    // A displacement leads to just below the guest's memory.
+    const auto below = [&] {
+        guest_fault::Boundary boundary;
+        if (GUEST_FAULT_SETJMP(boundary)) return guest_fault::report();
+        guest_fault::arm(boundary, symbol, memory + 16);
+        volatile size_t length = read(reinterpret_cast<const char *>(memory));
+        (void)length;
+        abort();
+    }();
+    assert(below.message.find("guest address FFFFFFF0") != std::string::npos);
     assert(munmap(memory, 4096) == 0);
 }
 
