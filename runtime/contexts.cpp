@@ -452,7 +452,6 @@ Vehicle *new_vehicle(Cores &cores) {
     Vehicle *v = owned.get();
     v->process = &current_process();
     cores.vehicles.push_back(std::move(owned));
-    maybe_mark_free(cores, v);
 #ifdef PPC_FIBERS
     if (cores.carriers) {
         size_t guard = sysconf(_SC_PAGESIZE);
@@ -483,12 +482,7 @@ Vehicle *vehicle_for(Cores &cores, uint32_t context) {
         v->in_free = false;
         if (!v->saved && v->core < 0 && !v->scheduler && v->next == Vehicle::Next::Wait) return v;
     }
-    Vehicle *v = new_vehicle(cores);
-    if (v->in_free && !cores.free_vehicles.empty() && cores.free_vehicles.back() == v) {
-        cores.free_vehicles.pop_back();
-        v->in_free = false;
-    }
-    return v;
+    return new_vehicle(cores);
 }
 
 // Whether the context a vehicle runs tests for interrupts at its next loop back-edge.
