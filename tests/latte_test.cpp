@@ -4,6 +4,7 @@
 #include "latte_cp.h"
 #include "latte_indices.h"
 #include "latte_stats.h"
+#include "platform.h"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -127,6 +128,44 @@ struct ListFixture {
     std::shared_ptr<gx2::DisplayListTracker> tracker = std::make_shared<gx2::DisplayListTracker>(pages, writes, lock);
     bool watched(uint32_t addr) const { return pages.range_has_flag(addr, 1, gx2::PageKind::DisplayList); }
 };
+
+// What the CPU wrote before a page was watched is not a new write, whatever the system remembers of it.
+void writes_before_watching() {
+    using Writes = gx2::WriteTracker;
+    constexpr uint32_t page = gx2::kBlockBytes;
+    // The tracker on Windows only sees writes to memory from reserve_fixed. ASan uses lower addresses.
+    uint8_t *memory = platform::reserve_fixed(0x300000000000, 4 * page);
+    assert(memory && platform::commit(memory, 4 * page));
+    {
+        gx2::GuestPageTable pages;
+        Writes writes{memory, &pages};
+        uint64_t seen;
+        memset(memory, 1, 4 * page);
+        if (!writes.is_available()) {
+            puts("latte_test: write tracking unavailable");
+        } else {
+            assert(writes.track({page, page}, &seen, Writes::WatchKind::Target));
+            assert(!writes.page_epoch(page) && !pages.page_dirty_epoch(page));
+            // A watch that grows over old writes keeps the new write on the page already watched.
+            memory[page] = 2;
+            assert(writes.track({0, 3 * page}, &seen, Writes::WatchKind::Target));
+            assert(writes.page_epoch(page) && pages.page_dirty_epoch(page));
+            for (uint32_t addr : {0u, 2 * page}) assert(!writes.page_epoch(addr) && !pages.page_dirty_epoch(addr));
+            assert(writes.written({0, 3 * page}, &seen) == Writes::Dirty::Clean);
+            memory[2 * page] = 2;
+            assert(writes.written({0, 3 * page}, &seen) == Writes::Dirty::Image);
+            // A page that is watched again starts over.
+            const auto before = writes.page_epoch(2 * page);
+            writes.untrack({0, 3 * page}, Writes::WatchKind::Target);
+            memory[2 * page] = 3;
+            assert(writes.track({0, 3 * page}, &seen, Writes::WatchKind::Target));
+            assert(before && writes.page_epoch(2 * page) == before);
+            memory[2 * page] = 4;
+            assert(writes.written({0, 3 * page}, &seen) == Writes::Dirty::Image);
+        }
+    }
+    platform::unmap(memory, 4 * page);
+}
 
 struct DrawSnapshot {
     std::array<uint32_t, 9> args;
@@ -1975,6 +2014,7 @@ void unsupported_feature_totals() {
 int main() {
     automatic_quads();
     assert(latte::feature_stats_enabled() == (std::getenv("RECOMP_LATTE_STATS") != nullptr));
+    writes_before_watching();
     display_list_cache();
     noop_semantic_clear();
     shadow_stores();

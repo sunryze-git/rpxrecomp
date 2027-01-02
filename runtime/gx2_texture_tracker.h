@@ -1884,8 +1884,21 @@ public:
         }
         vma_lock.unlock();
 #endif
-        bool ok;
-        written_impl(span, nullptr, &ok, false);
+        // The system also reports writes from before anyone watched a page. Drop them, or they count as new.
+        bool ok = true;
+        for (size_t p = first; p < last;) {
+            const size_t begin = p++;
+            if (page_users[begin] != 1 || !is_physically_armed(begin)) continue;
+            while (p < last && page_users[p] == 1 && is_physically_armed(p)) ++p;
+            const uint64_t at = start + (begin - first) * kBlockBytes, bytes = (p - begin) * kBlockBytes;
+#ifdef __linux__
+            uffdio_writeprotect protect{{at, bytes}, UFFDIO_WRITEPROTECT_MODE_WP};
+            ok &= do_ioctl_retry(uffd_async, UFFDIO_WRITEPROTECT, &protect) == 0;
+#else
+            ok &= platform::take_written_pages((void *)at, bytes, found);
+#endif
+        }
+        if (ok) written_impl(span, nullptr, &ok, false);
         if (!ok) {
             untrack(span, kind);
             return false;

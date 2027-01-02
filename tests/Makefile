@@ -240,7 +240,7 @@ $(BUILD)/latte_capture_test: $(call obj,latte_capture_test runtime/latte_capture
 $(BUILD)/latte_tcl_test: $(call obj,latte_tcl_test $(TCL))
 $(BUILD)/latte_tcl_poll_test: $(call poll,latte_tcl_test) $(call obj,$(TCL))
 $(call obj,latte_tcl_test) $(call poll,latte_tcl_test): private FLAGS := -DLATTE_TCL_MAX_DEFERRAL_US=100000
-$(BUILD)/latte_test: $(call obj,latte_test runtime/latte_cp)
+$(BUILD)/latte_test: $(call obj,latte_test runtime/latte_cp $(PLATFORM))
 
 check-hash: $(addprefix $(BUILD)/,hash_test gx2_page_table_test)
 	$(call run,$^)
@@ -279,7 +279,7 @@ check-asan: check-shader-files $(addprefix $(BUILD)/,mods_test_asan gx2_page_tab
 $(BUILD)/mods_test_asan: $(call asan,mods_test $(MODS)) $(BUILD)/test_mod_plugin.so
 $(BUILD)/gx2_page_table_test_asan: $(call asan,gx2_page_table_test)
 $(BUILD)/surface_test_asan: $(call asan,$(SURFACE))
-$(BUILD)/latte_test_asan: $(call asan,latte_test runtime/latte_cp)
+$(BUILD)/latte_test_asan: $(call asan,latte_test runtime/latte_cp $(PLATFORM))
 
 # Vulkan.
 
