@@ -12,7 +12,7 @@ TESTS = {
     for extension, names in {
         "cpp": "contexts fs h264 hash host_workers import_trace input modcatalog mods modstore ndm offline "
         "package platform ppc_interpreter rpx_source shader_files surface threads",
-        "py": "bench clean_stale compile console_cli compare_vtx guard_tool host_header setup shell "
+        "py": "bench clean_stale compile console_cli compare_vtx guard_tool host_header lint_repo setup shell "
         "shot_diff skip_host spike",
     }.items()
     for name in names.split()
@@ -109,6 +109,8 @@ def checks_for(path):
         return {"check-microbench"}
     if path == "scripts/bench.py":
         return {"check-bench"}
+    if path == "scripts/lint_repo.py":
+        return {"check-lint-repo"}
     if path == "scripts/shell.sh":
         return {"check-shell"}
     return {TESTS.get(path, "check")}

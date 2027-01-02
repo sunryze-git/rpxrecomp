@@ -77,7 +77,7 @@ out of the review.
 
 ## First checks
 
-On Linux x86_64 and ARM64, pull request CI runs formatting, the Rust and Python lints, core tests and a host build:
+On Linux x86_64 and ARM64, pull request CI runs formatting, the lints, core tests and a host build:
 
 ```sh
 scripts/format.sh --check
@@ -110,6 +110,8 @@ The small C++ programs that the Rust tests compile never warn.
 
 - Keep Nintendo code, firmware, keys, dumps, generated title bundles, console-unique data
   (OTP, SEEPROM, NAND backups) and screenshots of captured assets out of commits, issues and PRs.
+  `make lint` only catches known console file names, private keys and binary files that
+  `scripts/lint_repo.py` does not list.
 - Review logs and crash reports before sharing. Paste only the relevant lines and remove personal
   paths, account information, console identifiers and any private data.
 - Describe the console's behavior in your own words and name the evidence, such as an address in a
@@ -162,9 +164,10 @@ below run from the repository root. Use `make shell` for host and graphics tests
 | Texture hashing | `make -C tests check-hash` |
 | Image comparisons or renderer test scripts | `make -C tests check-shot-diff check-conformance-tools` |
 | Console behavior test or its comparison | `make -C tests check-behavior` |
-| Test bench and agent hooks | `make -C tests check-bench check-guard-tool` |
+| Test bench, agent hooks and repository lints | `make -C tests check-bench check-guard-tool check-lint-repo` |
 | Vulkan renderer or shader translation | `make -C tests check-vulkan check-shader-hashes` and the [graphics tests](docs/graphics.md#tests) |
 | Runtime or UI | `make test` and a manual check of the affected behavior |
+| Documentation | `scripts/lint_repo.py`, which checks links and headings |
 
 For local iteration, `scripts/check.sh --changed` checks the diff from the merge base with
 `origin/main` (or `HEAD` without that ref), including untracked files. Pass a revision
@@ -216,7 +219,6 @@ or the project. Use the same remote substitution as above.
 
 ```sh
 git log --oneline upstream/main..HEAD
-git diff --check upstream/main...HEAD
 git diff upstream/main...HEAD
 git push -u origin HEAD
 ```
@@ -242,7 +244,6 @@ first. Use `origin` instead of `upstream` for a direct clone.
 git fetch upstream
 git rebase -i --autosquash upstream/main
 git log --oneline upstream/main..HEAD
-git diff --check upstream/main...HEAD
 git diff upstream/main...HEAD
 ```
 

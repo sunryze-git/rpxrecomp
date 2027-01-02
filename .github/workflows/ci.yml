@@ -47,7 +47,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/format"
           "$RUNNER_TEMP/format/bin/pip" install --quiet clang-format==23.1.8 ruff==0.17.6
           PATH="$RUNNER_TEMP/format/bin:$PATH" scripts/format.sh --check
-      - name: Check the Rust and Python lints
+      - name: Check the lints
         env:
           # A new Clippy can find more, so the version only changes here.
           RUSTUP_TOOLCHAIN: 1.101.0

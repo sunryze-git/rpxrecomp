@@ -27,7 +27,7 @@ endif
 
 CHECKS := vulkan ui latte units fsa-races threads contexts sched-races switch-races shader-files shader-hashes rpx-source \
     import-trace input fs h264 ndm offline platform package ppc-diff ppc-interpreter ppc-helpers hash surface \
-    host-workers shot-diff conformance-tools compare-vtx clean-stale spike bench guard-tool behavior skip-host \
+    host-workers shot-diff conformance-tools compare-vtx clean-stale spike bench guard-tool lint-repo behavior skip-host \
     host-header setup compile shell changed-select windows asan microbench
 check: $(CHECKS:%=check-%)
 .PHONY: check $(CHECKS:%=check-%) check-vulkan-plan check-vulkan-raster check-vulkan-replay \
@@ -714,6 +714,7 @@ check-spike: ; python3 spike_test.py
 check-bench: # Both run, also if the first fails.
 	python3 bench_test.py; first=$$?; python3 bench_monitor_test.py && exit $$first
 check-guard-tool: ; python3 guard_tool_test.py
+check-lint-repo: ; python3 lint_repo_test.py
 check-behavior: ; python3 behavior/compare_test.py
 check-skip-host: ; python3 skip_host_test.py
 check-host-header: ; python3 host_header_test.py

@@ -26,7 +26,7 @@ help:
 	  '  run                  Build host if needed and run $(HOST)/cafe (pass ARGS=...)' \
 	  '  package              Build build/appimage/Cafe-x86_64.AppImage with Podman or Docker' \
 	  '  bench-micro          Run the micro-benchmarks (pass BENCH_ARGS="--json OUT" or "--compare BASELINE.json")' \
-	  '  lint                 Check Rust with Clippy and Python with Ruff; any warning fails' \
+	  '  lint                 Check Rust, Python, links and tracked files; any warning fails' \
 	  '  test-core            Run CI checks with local tools (no Nix, GPU or dump needed)' \
 	  '  test-ui              Run focused Qt UI and storage tests in the dev shell' \
 	  '  test                 Run the Rust + C++ + Vulkan unit test suite' \
@@ -60,7 +60,7 @@ package:
 # Checks that run the recompiler wait for its build, so that they do not hold a job while Cargo has its lock.
 # That chain takes the longest, so the other checks give way to it.
 CORE_CHECKS := check-ppc-helpers check-hash check-asan check-shot-diff check-conformance-tools check-clean-stale check-spike check-skip-host \
-	check-host-header check-windows check-platform check-bench check-guard-tool check-behavior check-changed-select check-sched-races check-contexts check-threads \
+	check-host-header check-windows check-platform check-bench check-guard-tool check-lint-repo check-behavior check-changed-select check-sched-races check-contexts check-threads \
 	check-fsa-races check-switch-races
 CORE_RUST_CHECKS := check-ppc-diff check-setup check-compile check-microbench
 # The rest of `check` except check-vulkan. These need the host's libraries, but no GPU.
@@ -83,10 +83,11 @@ core-checks:
 core-rust-checks: core-build
 	$(MAKE) -C tests $(CORE_RUST_CHECKS)
 
-# Cargo.toml and ruff.toml choose the lints.
+# Cargo.toml, ruff.toml and scripts/lint_repo.py choose the lints.
 lint:
 	MAKEFLAGS= MFLAGS= CARGO_BUILD_WARNINGS=deny cargo clippy --locked --all-targets
 	ruff check --quiet
+	python3 scripts/lint_repo.py
 
 # Enters the Nix dev shell so all suites can build; on non-Nix hosts run python3 tests/bench/run_microbench.py directly.
 bench-micro:

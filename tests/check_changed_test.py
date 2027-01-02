@@ -17,6 +17,7 @@ class Selection(unittest.TestCase):
     def test_areas(self):
         for target, paths in {
             "check-ui": ["ui/Library.qml", "platform/modstore.cpp", "tests/window_test.cpp"],
+            "check-lint-repo": ["scripts/lint_repo.py", "tests/lint_repo_test.py"],
             "check-shell": ["scripts/shell.sh", "tests/shell_test.py"],
             "check-bench": ["scripts/bench.py", "tests/bench_test.py", "tests/bench_monitor_test.py"],
             "check-hash": ["tests/hash_test.cpp", "tests/gx2_page_table_test.cpp"],

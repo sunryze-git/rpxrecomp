@@ -4,7 +4,7 @@
 
 ## How did you verify it?
 
-<!-- List commands and results, including what you couldn't run. For docs, check links and examples.
+<!-- List commands and results, including what you couldn't run. For docs, check examples and links to other sites.
 For fixes, give steps and results before and after. For performance work, include comparable measurements. -->
 
 ## Before final review
