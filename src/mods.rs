@@ -212,8 +212,8 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                         return Err(invalid());
                     }
                 }
-                "priority" => m.priority = value.parse().map_err(|_| invalid())?,
-                "enabled" => m.enabled = value.parse().map_err(|_| invalid())?,
+                "priority" => m.priority = value.parse().map_err(|_not_an_i32| invalid())?,
+                "enabled" => m.enabled = value.parse().map_err(|_not_a_bool| invalid())?,
                 "refresh_hz" => m.refresh_hz = unsigned(value).ok_or_else(invalid)?,
                 "plugin" => m.plugin_path = Some(mod_path(dir, unquote(value))?),
                 "title_ids" | "programs" | "patches" | "code_hooks" => {
@@ -231,8 +231,9 @@ fn parse_manifest(dir: &Path, source: &str) -> Result<Mod, String> {
                             if digits.len() != 16 || digits.starts_with('+') {
                                 return Err(invalid());
                             }
-                            m.title_ids
-                                .push(u64::from_str_radix(digits, 16).map_err(|_| invalid())?);
+                            m.title_ids.push(
+                                u64::from_str_radix(digits, 16).map_err(|_not_hex| invalid())?,
+                            );
                         }
                     } else {
                         for item in list.split(',').map(unquote) {

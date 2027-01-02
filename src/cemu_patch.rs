@@ -308,7 +308,7 @@ const OVERFLOW: &str = "patch address overflow";
 
 /// Added code starts on a page of its own.
 fn page(end: u64) -> Result<u32> {
-    u32::try_from((end + 4095) & !4095).map_err(|_| OVERFLOW.into())
+    u32::try_from((end + 4095) & !4095).map_err(|_too_large| OVERFLOW.into())
 }
 
 fn preset_name(s: &str) -> bool {
@@ -482,7 +482,7 @@ impl<'a> Layout<'a> {
             };
         }
         Ok((
-            u32::try_from(size).map_err(|_| "too much data")?,
+            u32::try_from(size).map_err(|_too_large| "too much data")?,
             data.size(),
         ))
     }

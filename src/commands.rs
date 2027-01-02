@@ -49,7 +49,7 @@ pub fn title(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
         ("build", Some(id)) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
             rpxrecomp::handle_interrupts();
-            console.build_game(u64::from_str_radix(id, 16).map_err(|_| TITLE_USAGE)?)
+            console.build_game(u64::from_str_radix(id, 16).map_err(|_not_hex| TITLE_USAGE)?)
         }
         ("import", Some(dir)) => {
             let result = console.install(Path::new(dir))?;

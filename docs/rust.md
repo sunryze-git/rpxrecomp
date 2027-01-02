@@ -1,6 +1,6 @@
 # Writing Rust here
 
-These rules cover what the compiler, rustfmt and Clippy cannot check. `make lint` runs the lints, and
+These rules cover what the compiler, rustfmt and lints cannot check. `make lint` runs the lints, and
 [Cargo.toml](../Cargo.toml) says why each is on. Reviewers cite a rule by its number.
 
 The goals are code that is safe, idiomatic, lean, fast, made of modules that can be built and tested alone,
@@ -17,12 +17,7 @@ and cleanly separated from other languages. Where two of them pull apart:
 
 **1. Return an error for what the outside can cause. Panic only for a bug in this program.** The outside is
 input, files, the system, the GPU and the guest. Use `unwrap` only when writing to a `String` or when the same
-function shows why it cannot fail. Otherwise give the reason:
-
-```rust
-_ => unreachable!(),                                 // bad: says nothing when it happens
-_ => unreachable!("uncached context offset {off}"),  // good
-```
+function shows why it cannot fail. Otherwise give the reason, as in `unreachable!("uncached context offset {off}")`.
 
 **2. Every error reaches the caller, or the code says why it may go.** On a `Result`, `let _ =`, `if let Ok`,
 `.ok()`, `.flatten()` and `unwrap_or_default()` all drop the error. Printing it is not handling it: the caller
@@ -31,9 +26,7 @@ must not go on as if the work was done. Cleaning up in `Drop` or after another e
 **3. Keep the cause.** An error says what was being done, to what, and what the system answered.
 
 ```rust
-// bad: a disk error reads as "in use"
-file.try_lock().map_err(|_| format!("{}: in use by another process", path.display()))?;
-// good
+// Without the second arm, a disk error would read as "in use".
 file.try_lock().map_err(|e| match e {
     TryLockError::WouldBlock => format!("{}: in use by another process", path.display()),
     TryLockError::Error(e) => format!("{}: {e}", path.display()),
@@ -72,8 +65,8 @@ as `_ => Effects::ALL`, which assumes the most.
 ## Unsafe code and other languages
 
 **9. Unsafe code lives in a module that exists to make it safe**, such as [src/sys.rs](../src/sys.rs). Its
-safe functions are sound for every argument; one that is not is an `unsafe fn` with a `# Safety` section. A
-`SAFETY` comment names the fact that makes the block sound and who ensures it.
+safe functions are sound for every argument; one that is not is an `unsafe fn`. A `SAFETY` comment names the
+fact that makes the block sound and who ensures it.
 
 **10. Each foreign interface has one border module per direction.** It holds the `extern` items and `#[repr(C)]`
 types, checks pointers and lengths, turns them into slices, references and our own types, and has no other
@@ -149,5 +142,5 @@ measurement of the same workload in the pull request, and a comment that says wh
 
 - Add a lint when it would have caught a real mistake or settles a question that reviews keep raising. Give
   the reason in `Cargo.toml`. Do not turn on a whole group.
-- For an exception, put `#[expect(the_lint, reason = "...")]` on the smallest item. Do not use `allow`, which
-  stays when nothing needs it. Code that is unused is removed, not excused.
+- For an exception, put `#[expect(the_lint, reason = "...")]` on the smallest item. Code that is
+  unused is removed, not excused.

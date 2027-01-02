@@ -224,7 +224,7 @@ impl DirectSig {
             [] => "void".to_string(),
             [one] => ty(one).to_string(),
             [a, b] => format!("{{{},{}}}", ty(a), ty(b)),
-            _ => unreachable!(),
+            _ => unreachable!("more than two results: {:?}", self.out_regs),
         }
     }
 

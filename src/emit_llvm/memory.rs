@@ -169,7 +169,7 @@ impl Builder {
             update,
         } = op
         else {
-            unreachable!()
+            unreachable!("not a memory operation: {op:?}")
         };
         let ea = self.address(addr);
         let stack = matches!(addr, Address::StackR1(_));

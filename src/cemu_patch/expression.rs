@@ -100,7 +100,7 @@ impl<'a> Symbols<'a> {
 
     pub fn address(&self, text: &'a str, place: Place) -> Result<u32> {
         let address = u32::try_from(self.integer(text, place)?)
-            .map_err(|_| format!("address out of range: {text}"))?;
+            .map_err(|_out_of_range| format!("address out of range: {text}"))?;
         Ok(self.relocate(address, place.group))
     }
 

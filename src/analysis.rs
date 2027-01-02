@@ -304,7 +304,7 @@ impl<'a> Program<'a> {
                         54 | 55 => (i32::from((word & 0xFFFF) as i16), 8),
                         47 => (i32::from((word & 0xFFFF) as i16), 4 * (32 - d as i32)),
                         60 | 61 => ((((word & 0xFFF) << 20) as i32) >> 20, 8),
-                        _ => unreachable!(),
+                        _ => unreachable!("opcode {op} has no width"),
                     };
                     start < slot + 4 && start + width > slot
                 }

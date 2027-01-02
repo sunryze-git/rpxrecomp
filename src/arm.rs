@@ -325,7 +325,7 @@ impl Ops {
                 self.bin("and", a, inv)
             }
             15 => inverted(self, b),
-            _ => unreachable!(),
+            _ => unreachable!("data-processing opcode {op}"),
         };
         if set {
             self.nz(r);
@@ -1273,7 +1273,7 @@ impl Ops {
                 };
                 self.bin("xor", le, Imm(1))
             }
-            _ => unreachable!(),
+            _ => unreachable!("condition {cond}"),
         };
         self.bin(
             if cond & 1 == 0 { "icmp ne" } else { "icmp eq" },

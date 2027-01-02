@@ -35,6 +35,8 @@ undocumented_unsafe_blocks = "warn"
 cast_ptr_alignment = "warn"
 # A failure must not vanish without a trace in the code.
 unused_result_ok = "warn"
+# An error keeps its cause. Where the cause says nothing new, the closure names it: `|_too_large|`.
+map_err_ignore = "warn"
 # Leaving the process this way skips `Drop`, which removes staging directories.
 exit = "warn"
 # Unfinished work and debugging stay out of commits.

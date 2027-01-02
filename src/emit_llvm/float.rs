@@ -317,7 +317,7 @@ impl Builder {
                 };
                 self.write(128 + 8 * d, "double", &v);
             }
-            _ => unreachable!(),
+            _ => unreachable!("not a floating-point operation: {op:?}"),
         }
     }
 }

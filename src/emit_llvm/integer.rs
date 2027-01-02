@@ -128,7 +128,7 @@ impl Builder {
                 self.write(dst * 4, "i32", &v);
             }
             Op::Memory { .. } => self.memory(pc, op, Form::Plain),
-            _ => unreachable!(),
+            _ => unreachable!("not an integer operation: {op:?}"),
         }
     }
 }
