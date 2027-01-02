@@ -26,16 +26,17 @@
 #include <QtQuickTest/quicktest.h>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <sys/file.h>
 #include <vector>
 
-#define CHECK(...)                                                                                \
-    do {                                                                                          \
-        if (!QTest::qWaitFor([&] { return bool(__VA_ARGS__); }, 3000)) {                          \
-            std::fprintf(stderr, "window_test:%d: %s, focus on \"%s\"\n", __LINE__, #__VA_ARGS__, \
-                         qPrintable(focused()));                                                  \
-            std::exit(1);                                                                         \
-        }                                                                                         \
+#define CHECK(...)                                                                                                    \
+    do {                                                                                                              \
+        if (!QTest::qWaitFor([&] { return bool(__VA_ARGS__); }, 3000)) {                                              \
+            std::fprintf(stderr, "window_test:%d: %s: %s, focus on \"%s\"\n", __LINE__, currentSection, #__VA_ARGS__, \
+                         qPrintable(focused()));                                                                      \
+            std::exit(1);                                                                                             \
+        }                                                                                                             \
     } while (false)
 
 // The guest's picture. Its first and last frames show up on a later turn of the event loop, as in GuestView.
@@ -72,7 +73,9 @@ public:
 };
 
 namespace {
+const char *currentSection = "setup";
 constexpr const char *kFirst = "0005000010000001", *kSecond = "0005000010000002";
+constexpr uint64_t kWanted = 0x0005000010000002; // the game that the running title asks for
 QQuickView *view;
 int restarts, stops;
 // The connected controllers, the layout asked for and what was sent to the host.
@@ -80,6 +83,7 @@ std::vector<CafeUiController> pads;
 int setupStep = -1, rumbles;
 QStringList sent;
 
+uint64_t reported; // the title that the runtime says it runs
 CafeUiController controller(uint32_t id, const char *name, const char *model) {
     CafeUiController pad{};
     pad.id = id;
@@ -245,143 +249,273 @@ void link(const QByteArray &data) {
         !file.setFileTime(QDateTime::fromSecsSinceEpoch(1'700'000'000), QFileDevice::FileModificationTime))
         std::exit(1);
 }
-} // namespace
 
-int main(int argc, char **argv) {
+// The catalog of mods. Static, so that it outlives the window.
+Server &catalogServer() {
+    static Server server;
+    return server;
+}
+
+// A directory for all that the test reads and writes, filled before the application starts.
+struct Scratch {
     QTemporaryDir scratch;
-    if (!scratch.isValid()) return 1;
     const QString base = scratch.path();
-    for (const char *name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"})
-        qputenv(name, (base + "/" + name).toUtf8());
-    qputenv("LOCALAPPDATA", (base + "/XDG_CACHE_HOME").toUtf8());
-    qputenv("RECOMP_NAND", (base + "/nand").toUtf8());
-    qputenv("CAFE_REPO", (base + "/repo").toUtf8());
-    qputenv("CAFE_DEBUG", (base + "/missing").toUtf8());
-    for (const char *name : {"CAFE_DUMPS", "FW_BODY", "RECOMP_MODS_DIR", "RECOMP_LATTE_CACHE_DIR"}) qunsetenv(name);
-    write(base + "/nand/nand.json", "{}");
-    write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
-    const auto mod = [&](const char *name, const char *title) {
-        write(base + "/nand/mods/" + name + "/mod.toml",
-              QByteArray("[mod]\nname = \"") + name + "\"\ntitle_ids = [\"" + title + "\"]\n");
-    };
-    mod("Faster", kFirst);
-    mod("Extra", kFirst);
-    mod("Slower", kSecond);
     // Two installed titles, whose names come from their files.
-    const QByteArray meta[] = {(base + "/meta/1").toUtf8(), (base + "/meta/2").toUtf8()};
-    write(meta[0] + "/meta.xml", "<menu><longname_en>First</longname_en></menu>");
-    write(meta[1] + "/meta.xml", "<menu><longname_en>Second</longname_en></menu>");
-    write(meta[0] + "/iconTex.tga", icon());
-    // The build of a title. With a file called update, someone also builds another Cafe meanwhile. It waits while
-    // there is a file called hold, and fails with one called broken.
-    write(base + "/repo/target/release/rpxrecomp",
-          ("#!/bin/sh\nsleep 0.2\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n[ ! -e " + base +
-           "/broken ] || exit 1\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base +
-           "/cafe; touch -d @1700000000 " + base + "/cafe; }\n")
-              .toUtf8(),
-          true);
-    NandStore::program = base + "/cafe";
-    link("cafe");
+    const QByteArray meta[2] = {(base + "/meta/1").toUtf8(), (base + "/meta/2").toUtf8()};
 
-    QGuiApplication app(argc, argv);
-    app.setApplicationVersion("1a2b3c4d");
-    QQuickStyle::setStyle("Basic");
-    useTypeface("../ui/fonts");
+    Scratch() {
+        if (!scratch.isValid()) std::exit(1);
+        for (const char *name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"})
+            qputenv(name, (base + "/" + name).toUtf8());
+        qputenv("LOCALAPPDATA", (base + "/XDG_CACHE_HOME").toUtf8());
+        qputenv("RECOMP_NAND", (base + "/nand").toUtf8());
+        qputenv("CAFE_REPO", (base + "/repo").toUtf8());
+        qputenv("CAFE_DEBUG", (base + "/missing").toUtf8());
+        for (const char *name : {"CAFE_DUMPS", "FW_BODY", "RECOMP_MODS_DIR", "RECOMP_LATTE_CACHE_DIR"}) qunsetenv(name);
+        write(base + "/nand/nand.json", "{}");
+        write(base + "/nand/mlc/usr/title/00050000/10000001/code/app.xml", "<app/>");
+        const auto mod = [&](const char *name, const char *title) {
+            write(base + "/nand/mods/" + name + "/mod.toml",
+                  QByteArray("[mod]\nname = \"") + name + "\"\ntitle_ids = [\"" + title + "\"]\n");
+        };
+        mod("Faster", kFirst);
+        mod("Extra", kFirst);
+        mod("Slower", kSecond);
+        write(meta[0] + "/meta.xml", "<menu><longname_en>First</longname_en></menu>");
+        write(meta[1] + "/meta.xml", "<menu><longname_en>Second</longname_en></menu>");
+        write(meta[0] + "/iconTex.tga", icon());
+        // The build of a title. With a file called update, someone also builds another Cafe meanwhile. It waits while
+        // there is a file called hold, and fails with one called broken.
+        write(base + "/repo/target/release/rpxrecomp",
+              ("#!/bin/sh\nsleep 0.2\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n[ ! -e " + base +
+               "/broken ] || exit 1\n[ ! -e " + base + "/update ] || { rm " + base + "/cafe; printf CAFE > " + base +
+               "/cafe; touch -d @1700000000 " + base + "/cafe; }\n")
+                  .toUtf8(),
+              true);
+        NandStore::program = base + "/cafe";
+        link("cafe");
+    }
+};
+
+// The application, with the host callbacks and the types that the scene uses.
+struct Application : Scratch {
+    QGuiApplication app;
     CafeUiHost host{};
-    host.launch = [](void *, uint64_t) {};
-    static uint64_t reported = 0; // the title that the runtime says it runs
-    host.title_id = [](void *) { return reported; };
-    host.setting = [](void *, const char *, double) {};
-    host.stop = [](void *) { ++stops; };
-    host.text = [](void *, const char *key, const char *value) {
-        sent << QString("%1=%2").arg(key, value);
-        // By position, A is on the right.
-        const bool places = QString(value).contains("faces=1");
-        for (auto &pad : pads)
-            if (QString(key).endsWith(pad.model))
-                for (int i = 0; i < 4; ++i) pad.defaults[i] = places ? i ^ 1 : i;
-    };
-    host.controllers = [](void *, const CafeUiController **list, uint32_t *count) {
-        *list = pads.data();
-        *count = uint32_t(pads.size());
-    };
-    host.test_rumble = [](void *, uint32_t id) { rumbles += int(id); };
-    host.controller_setup = [](void *, CafeUiSetupAction action, uint32_t, CafeUiSetup *out) {
-        if (action == CAFE_UI_SETUP_BEGIN) setupStep = 0;
-        if (action == CAFE_UI_SETUP_SKIP) ++setupStep;
-        if (action == CAFE_UI_SETUP_BACK) setupStep = std::max(0, setupStep - 1);
-        if (action == CAFE_UI_SETUP_END) setupStep = -1;
-        *out = {uint32_t(setupStep), 2, setupStep ? "lefty" : "a", setupStep == 2 ? "guid,Odd,a:b0," : ""};
-        return setupStep >= 0;
-    };
-    host.restart = [](void *) { ++restarts; };
-    host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
-    // What every title needs is built.
-    host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
-        static const CafeUiBundle core[] = {{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""},
-                                            {CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}};
-        *list = core;
-        *count = 2;
-    };
-    const CafeUiTitle titles[] = {{0x0005000010000001, meta[0].constData(), ""},
-                                  {0x0005000010000002, meta[1].constData(), ""}};
-    host.library.titles = titles;
-    host.library.title_count = 2;
-    Session::setHost(&host);
-    Preferences::setHost(&host);
-    Controllers::setHost(&host);
-    NandStore::setHost(&host.library);
-    TitleLibrary::setHost(&host.library);
-    TitleLibrary::setTitles(titles, 2);
+    const CafeUiTitle titles[2] = {{0x0005000010000001, meta[0].constData(), ""},
+                                   {0x0005000010000002, meta[1].constData(), ""}};
 
-    qmlRegisterType<FakeGuest>("Cafe.Ui", 1, 0, "GuestView");
-    qmlRegisterType<Session>("Cafe.Ui", 1, 0, "Session");
-    qmlRegisterType<TitleLibrary>("Cafe.Ui", 1, 0, "TitleLibrary");
-    qmlRegisterSingletonType<Preferences>("Cafe.Ui", 1, 0, "Preferences",
-                                          [](QQmlEngine *, QJSEngine *) -> QObject * { return new Preferences; });
-    qmlRegisterSingletonType<Controllers>("Cafe.Ui", 1, 0, "Controllers",
-                                          [](QQmlEngine *, QJSEngine *) -> QObject * { return new Controllers; });
-    qmlRegisterSingletonType<DesktopNandStore>(
-        "Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new DesktopNandStore; });
-    static Server server; // the catalog of mods, from before the window opens
-    qmlRegisterSingletonType<ModCatalog>("Cafe.Ui", 1, 0, "ModCatalog", [](QQmlEngine *, QJSEngine *) -> QObject * {
-        auto *catalog = new ModCatalog;
-        catalog->setSource(server.url() + "index.json", server.url());
-        return catalog;
-    });
-    qmlRegisterSingletonType<DesktopModStore>(
-        "Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new DesktopModStore; });
-    qmlRegisterSingletonType<ConsoleStore>("Cafe.Ui", 1, 0, "ConsoleStore",
-                                           [](QQmlEngine *, QJSEngine *) -> QObject * { return new ConsoleStore; });
-    qmlRegisterSingletonType<ShaderCache>("Cafe.Ui", 1, 0, "ShaderCache",
-                                          [](QQmlEngine *, QJSEngine *) -> QObject * { return new ShaderCache; });
-    qmlRegisterSingletonType<LogModel>("Cafe.Ui", 1, 0, "LogModel",
-                                       [](QQmlEngine *, QJSEngine *) -> QObject * { return new LogModel; });
+    Application(int &argc, char **argv) : app(argc, argv) {
+        app.setApplicationVersion("1a2b3c4d");
+        QQuickStyle::setStyle("Basic");
+        useTypeface("../ui/fonts");
+        host.launch = [](void *, uint64_t) {};
+        host.title_id = [](void *) { return reported; };
+        host.setting = [](void *, const char *, double) {};
+        host.stop = [](void *) { ++stops; };
+        host.text = [](void *, const char *key, const char *value) {
+            sent << QString("%1=%2").arg(key, value);
+            // By position, A is on the right.
+            const bool places = QString(value).contains("faces=1");
+            for (auto &pad : pads)
+                if (QString(key).endsWith(pad.model))
+                    for (int i = 0; i < 4; ++i) pad.defaults[i] = places ? i ^ 1 : i;
+        };
+        host.controllers = [](void *, const CafeUiController **list, uint32_t *count) {
+            *list = pads.data();
+            *count = uint32_t(pads.size());
+        };
+        host.test_rumble = [](void *, uint32_t id) { rumbles += int(id); };
+        host.controller_setup = [](void *, CafeUiSetupAction action, uint32_t, CafeUiSetup *out) {
+            if (action == CAFE_UI_SETUP_BEGIN) setupStep = 0;
+            if (action == CAFE_UI_SETUP_SKIP) ++setupStep;
+            if (action == CAFE_UI_SETUP_BACK) setupStep = std::max(0, setupStep - 1);
+            if (action == CAFE_UI_SETUP_END) setupStep = -1;
+            *out = {uint32_t(setupStep), 2, setupStep ? "lefty" : "a", setupStep == 2 ? "guid,Odd,a:b0," : ""};
+            return setupStep >= 0;
+        };
+        host.restart = [](void *) { ++restarts; };
+        host.compiled = [](void *, uint64_t id, CafeUiCompiled outcome) { answers.push_back({id, outcome}); };
+        // What every title needs is built.
+        host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+            static const CafeUiBundle core[] = {{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""},
+                                                {CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""}};
+            *list = core;
+            *count = 2;
+        };
+        host.library.titles = titles;
+        host.library.title_count = 2;
+        Session::setHost(&host);
+        Preferences::setHost(&host);
+        Controllers::setHost(&host);
+        NandStore::setHost(&host.library);
+        TitleLibrary::setHost(&host.library);
+        TitleLibrary::setTitles(titles, 2);
 
+        qmlRegisterType<FakeGuest>("Cafe.Ui", 1, 0, "GuestView");
+        qmlRegisterType<Session>("Cafe.Ui", 1, 0, "Session");
+        qmlRegisterType<TitleLibrary>("Cafe.Ui", 1, 0, "TitleLibrary");
+        qmlRegisterSingletonType<Preferences>("Cafe.Ui", 1, 0, "Preferences",
+                                              [](QQmlEngine *, QJSEngine *) -> QObject * { return new Preferences; });
+        qmlRegisterSingletonType<Controllers>("Cafe.Ui", 1, 0, "Controllers",
+                                              [](QQmlEngine *, QJSEngine *) -> QObject * { return new Controllers; });
+        qmlRegisterSingletonType<DesktopNandStore>(
+            "Cafe.Ui", 1, 0, "NandStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new DesktopNandStore; });
+        catalogServer(); // from before the window opens
+        qmlRegisterSingletonType<ModCatalog>("Cafe.Ui", 1, 0, "ModCatalog", [](QQmlEngine *, QJSEngine *) -> QObject * {
+            Server &server = catalogServer();
+            auto *catalog = new ModCatalog;
+            catalog->setSource(server.url() + "index.json", server.url());
+            return catalog;
+        });
+        qmlRegisterSingletonType<DesktopModStore>(
+            "Cafe.Ui", 1, 0, "ModStore", [](QQmlEngine *, QJSEngine *) -> QObject * { return new DesktopModStore; });
+        qmlRegisterSingletonType<ConsoleStore>("Cafe.Ui", 1, 0, "ConsoleStore",
+                                               [](QQmlEngine *, QJSEngine *) -> QObject * { return new ConsoleStore; });
+        qmlRegisterSingletonType<ShaderCache>("Cafe.Ui", 1, 0, "ShaderCache",
+                                              [](QQmlEngine *, QJSEngine *) -> QObject * { return new ShaderCache; });
+        qmlRegisterSingletonType<LogModel>("Cafe.Ui", 1, 0, "LogModel",
+                                           [](QQmlEngine *, QJSEngine *) -> QObject * { return new LogModel; });
+    }
+};
+
+// The window on that application, and the steps that sections share. The members after `quits` are what more than
+// one section uses, or what has to live as long as the window does.
+struct WindowTest : Application {
+    const QString ui; // the directory of the scene's module
     QQuickView window;
-    view = &window;
+    Session *session = nullptr;
+    FakeGuest *guest = nullptr;
+    Preferences *preferences = nullptr;
+    NandStore *nand = nullptr;
+    QQuickItem *shell = nullptr;
+    QStringList started;
+    int quits = 0;
+
+    Controllers *controllers = nullptr;
+    LogModel *logs = nullptr;
+    ModStore *mods = nullptr;
+    ModCatalog *catalog = nullptr;
+    QByteArray builder; // the script that stands in for rpxrecomp
+    bool compiled = false;
+    int runs = 0, stopped = 0; // starts and stops before the first request to compile
+    const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.",
+                  confirm = "Back up and reset";
+    const char *const needed[3] = {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml",
+                                   "rights/ticket/apps/1.tik"};
+    FakeBrowser browser;
+    std::optional<ModStore> anotherCafe;
+    QByteArray marked; // the metadata of a title whose name looks like markup
+    CafeUiTitle renamed[2]{};
+    const QString markedName = "<b>Name</b>";
+
+    WindowTest(int &argc, char **argv) : Application(argc, argv), ui(argv[1]) { view = &window; }
+    bool start();
+
+    void toPlay(bool controller = false);
+    void play(bool controller = false);
+    void end(const QString &error);
+    void rebuild(bool hide);
+    void open(int page);
+    void section(int index);
+    void slide(const char *label, Qt::Key key);
+    double percent(const char *name);
+    void settings(const char *id, int part = 1, int wait = 50);
+    void search(const char *text);
+    void runAs(const QString &name);
+    void drop(const QString &folder = "/new");
+    QString detail(const QString &row);
+    void saves(const char *id);
+    void hold_build(bool on);
+    void request();
+    void answered(CafeUiCompiled outcome);
+    void back_in_guest();
+    QString status();
+    void comeBack();
+    void publish(const QString &version);
+    QQuickItem *named(const QString &name);
+    bool has(const QString &mod, const QString &version);
+
+    void libraryIcons();
+    void keyBinding();
+    void controllerSettings();
+    void controllerButtons();
+    void controllerModels();
+    void slidersAndHeldKeys();
+    void cacheAndModRemoval();
+    void unreadableModsFolder();
+    void logView();
+    void librarySearch();
+    void libraryNames();
+    void startAndCancel();
+    void menuOverGame();
+    void anotherTitle();
+    void stopAndQuit();
+    void longNames();
+    void modsWhileRunning();
+    void saveBackups();
+    void restoreBackup();
+    void gameUpdate();
+    void gameOptions();
+    void rowNavigation();
+    void stripAndBackLink();
+    void missingHomeMenu();
+    void compileRequest();
+    void compileShaders();
+    void queuedRequest();
+    void changedFiles();
+    void crashAndRefusal();
+    void failedStarts();
+    void saveFailures();
+    void playDuringBuild();
+    void gamePadMenu();
+    void cafeReplaced();
+    void storageSetup();
+    void storageVerify();
+    void consoleFiles();
+    void storageReset();
+    void rowsAndOverlay();
+    void emptyLibrary();
+    void firstSetup();
+    void droppedFiles();
+    void quitDuringTasks();
+    void modRebuild();
+    void catalogBrowse();
+    void catalogInstall();
+    void catalogErrors();
+    void catalogStorageTask();
+    void namesAsTheyAre();
+    void nativeCodeMod();
+    void cemuPackOptions();
+    void namesWhileBusy();
+    void outdatedGames();
+    void closing();
+};
+
+bool WindowTest::start() {
     if (const QString qt = qEnvironmentVariable("CAFE_QML_DIR"); !qt.isEmpty()) window.engine()->addImportPath(qt);
-    window.engine()->addImportPath(argv[1]);
+    window.engine()->addImportPath(ui);
     window.setResizeMode(QQuickView::SizeRootObjectToView);
     window.resize(1280, 720);
     window.engine()->addImageProvider("title", new CountedIcons);
-    window.setSource(QUrl::fromLocalFile(QString(argv[1]) + "/Cafe/Ui/Main.qml"));
+    window.setSource(QUrl::fromLocalFile(QString(ui) + "/Cafe/Ui/Main.qml"));
     if (window.status() != QQuickView::Ready) {
         for (const QQmlError &error : window.errors()) std::fprintf(stderr, "%s\n", qPrintable(error.toString()));
-        return 1;
+        return false;
     }
     window.show();
     window.requestActivate();
-    if (!QTest::qWaitForWindowActive(&window)) return 1;
-    auto *session = window.rootObject()->findChild<Session *>();
-    auto *guest = window.rootObject()->findChild<FakeGuest *>();
-    auto *preferences = window.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
-    auto *nand = window.engine()->singletonInstance<NandStore *>("Cafe.Ui", "NandStore");
-    QQuickItem *shell = shellOf(window.contentItem());
-    QStringList started;
+    if (!QTest::qWaitForWindowActive(&window)) return false;
+    session = window.rootObject()->findChild<Session *>();
+    guest = window.rootObject()->findChild<FakeGuest *>();
+    preferences = window.engine()->singletonInstance<Preferences *>("Cafe.Ui", "Preferences");
+    nand = window.engine()->singletonInstance<NandStore *>("Cafe.Ui", "NandStore");
+    shell = shellOf(window.contentItem());
     QObject::connect(session, &Session::launchRequested, [&](const QString &id) { started << id; });
-    int quits = 0;
     QObject::connect(window.engine(), &QQmlEngine::quit, [&] { ++quits; });
+    return true;
+}
+
+void WindowTest::libraryIcons() {
     // The grid and the strip under it share one reading of an icon, until its file is replaced.
     const auto reads = [] { return CountedIcons::read.count(kFirst); };
     CHECK(reads() >= 1);
@@ -396,44 +530,51 @@ int main(int argc, char **argv) {
     CHECK(reads() >= 2);
     QTest::qWait(50);
     CHECK(reads() == 2);
-    const auto toPlay = [&](bool controller = false) {
-        for (int i = 0; i < 12 && focused() != "Play"; ++i)
-            press(focused() == "Game settings" ? Qt::Key_Right : Qt::Key_Down, controller);
-    };
-    const auto play = [&](bool controller = false) {
-        if (inSidebar()) press(Qt::Key_Right, controller);
-        toPlay(controller);
-        CHECK(focused() == "Play");
-        press(Qt::Key_Return, controller);
-    };
-    // The title ends: the library hears of it before the last frame goes.
-    const auto end = [&](const QString &error) {
-        session->returned(error);
-        guest->show(false);
-        QTest::qWait(50);
-    };
-    const auto rebuild = [&](bool hide) {
-        const int before = started.size();
-        nand->rebuildTitle(kFirst, "First");
-        nand->showProgress();
-        QTest::qWait(50);
-        CHECK(nand->busy() && focused() == "Hide");
-        if (hide) press(Qt::Key_Return);
-        CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 30000));
-        QTest::qWait(50);
-        CHECK(started.size() == before);
-    };
+}
 
-    const auto open = [&](int page) {
-        shell->setProperty("page", page);
-        QTest::qWait(50);
-    };
-    const auto section = [&](int index) {
-        open(3);
-        with("label", "Settings section")->parentItem()->setProperty("section", index);
-        QTest::qWait(50);
-    };
+void WindowTest::toPlay(bool controller) {
+    for (int i = 0; i < 12 && focused() != "Play"; ++i)
+        press(focused() == "Game settings" ? Qt::Key_Right : Qt::Key_Down, controller);
+}
 
+void WindowTest::play(bool controller) {
+    if (inSidebar()) press(Qt::Key_Right, controller);
+    toPlay(controller);
+    CHECK(focused() == "Play");
+    press(Qt::Key_Return, controller);
+}
+
+// The title ends: the library hears of it before the last frame goes.
+void WindowTest::end(const QString &error) {
+    session->returned(error);
+    guest->show(false);
+    QTest::qWait(50);
+}
+
+void WindowTest::rebuild(bool hide) {
+    const int before = started.size();
+    nand->rebuildTitle(kFirst, "First");
+    nand->showProgress();
+    QTest::qWait(50);
+    CHECK(nand->busy() && focused() == "Hide");
+    if (hide) press(Qt::Key_Return);
+    CHECK(QTest::qWaitFor([&] { return !nand->busy(); }, 30000));
+    QTest::qWait(50);
+    CHECK(started.size() == before);
+}
+
+void WindowTest::open(int page) {
+    shell->setProperty("page", page);
+    QTest::qWait(50);
+}
+
+void WindowTest::section(int index) {
+    open(3);
+    with("label", "Settings section")->parentItem()->setProperty("section", index);
+    QTest::qWait(50);
+}
+
+void WindowTest::keyBinding() {
     // A key is bound with the mouse and with the keyboard, and Escape or B leaves it as it was.
     const auto bound = [&](const char *button) { return preferences->integer(QString("bind.") + button); };
     const auto binder = [&](const char *button) {
@@ -484,18 +625,21 @@ int main(int argc, char **argv) {
     QCoreApplication::sendEvent(view, &cyrillic);
     CHECK(!preferences->capturing() && bound("a") == Qt::Key_Z && focused() == "Z");
     preferences->reset("keyboard");
+}
 
-    // Left and Right move a slider in steps small enough to reach what it offers.
-    const auto slide = [&](const char *label, Qt::Key key) {
-        with("label", label)->childItems()[0]->forceActiveFocus(Qt::TabFocusReason);
-        press(key);
-    };
-    const auto percent = [&](const char *name) {
-        return qRound(preferences->values().value(name).toDouble() * 1000) / 10.0;
-    };
+// Left and Right move a slider in steps small enough to reach what it offers.
+void WindowTest::slide(const char *label, Qt::Key key) {
+    with("label", label)->childItems()[0]->forceActiveFocus(Qt::TabFocusReason);
+    press(key);
+}
 
+double WindowTest::percent(const char *name) {
+    return qRound(preferences->values().value(name).toDouble() * 1000) / 10.0;
+}
+
+void WindowTest::controllerSettings() {
     // Without a controller the page says so. One shows up as it connects, with what older versions saved.
-    auto *controllers = window.engine()->singletonInstance<Controllers *>("Cafe.Ui", "Controllers");
+    controllers = window.engine()->singletonInstance<Controllers *>("Cafe.Ui", "Controllers");
     CHECK(find("No controller is connected. Connect one with USB or Bluetooth.") && !with("slot", "a"));
     preferences->set("deadzone", 0.2);
     pads = {controller(7, "Pad", "1-1")};
@@ -516,7 +660,9 @@ int main(int argc, char **argv) {
     CHECK(controllers->live()["leftX"].toFloat() == 0.5f && find("A, ZL"));
     pads[0].pressed = 0;
     CHECK(find("Nothing pressed"));
+}
 
+void WindowTest::controllerButtons() {
     // A slot takes the next button pressed, not the one that chose it. The buttons do not reach the menu until
     // all are let go.
     const auto text = [&](const char *slot) { return with("slot", slot)->property("text").toString(); };
@@ -589,7 +735,9 @@ int main(int argc, char **argv) {
         CHECK(sent.size() == 1 && sent[0].startsWith("pad.profile.1-1=") && sent[0].contains("rumble=0.5") &&
               sent[0].contains("faces=1"));
     }
+}
 
+void WindowTest::controllerModels() {
     // Another model has its own settings. One without a layout is no choice until it is picked, and gets its layout.
     pads.push_back(controller(8, "Pad", "1-2"));
     pads.push_back({});
@@ -627,6 +775,9 @@ int main(int argc, char **argv) {
     pads.clear();
     CHECK(controllers->index() == -1 && find("No controller is connected. Connect one with USB or Bluetooth."));
     preferences->reset("controls");
+}
+
+void WindowTest::slidersAndHeldKeys() {
     section(0);
     slide("Sharpening", Qt::Key_Right);
     CHECK(percent("sharpening") == 5);
@@ -648,18 +799,20 @@ int main(int argc, char **argv) {
         press(Qt::Key_Left);
         CHECK(inSidebar());
     }
+}
 
-    // Opens a game's settings on its Options, Mods, Save data or Update and files.
-    const auto settings = [&](const char *id, int part = 1, int wait = 50) {
-        QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
-        for (QQuickItem *item = with("label", "Game settings section"); item; item = item->parentItem())
-            if (item->property("section").isValid()) {
-                item->setProperty("section", part);
-                break;
-            }
-        if (wait) QTest::qWait(wait);
-    };
+// Opens a game's settings on its Options, Mods, Save data or Update and files.
+void WindowTest::settings(const char *id, int part, int wait) {
+    QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(id)));
+    for (QQuickItem *item = with("label", "Game settings section"); item; item = item->parentItem())
+        if (item->property("section").isValid()) {
+            item->setProperty("section", part);
+            break;
+        }
+    if (wait) QTest::qWait(wait);
+}
 
+void WindowTest::cacheAndModRemoval() {
     // Clearing the shader cache and removing a mod ask first, with the focus on Cancel.
     const auto confirms = [&](const QString &ask, const QString &yes) {
         find(ask)->forceActiveFocus(Qt::TabFocusReason);
@@ -706,30 +859,32 @@ int main(int argc, char **argv) {
     press(Qt::Key_Left);
     press(Qt::Key_Return);
     CHECK(modFolders() == QStringList({"Faster", "Slower"}) && !find("Extra") && find("Faster"));
+}
 
+void WindowTest::unreadableModsFolder() {
     // A mods folder that cannot be read is named in place of the mods, until it can be read again.
-    {
-        const QString folder = base + "/nand/mods";
-        open(0);
-        CHECK(QFile::rename(folder, folder + "-away"));
-        write(folder, "a file");
-        settings(kFirst);
-        CHECK(find("The mods folder " + folder + " cannot be read because of the error \"Not a directory\"."));
-        CHECK(!find("No mods") && !find("Faster") && find("Find mods"));
-        // Adding a mod fails for the same cause, which is not shown twice.
-        auto *store = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
-        CHECK(!store->importMod(folder + "-away/Faster") && store->status() == store->folderProblem());
-        QTest::qWait(50);
-        CHECK(!find(store->status()) && find(store->folderProblem() + "."));
-        press(Qt::Key_Escape);
-        CHECK(!find("Find mods"));
-        CHECK(QFile::remove(folder) && QFile::rename(folder + "-away", folder));
-        settings(kFirst);
-        CHECK(find("Faster") && find("1 of 1 enabled"));
-    }
+    const QString folder = base + "/nand/mods";
+    open(0);
+    CHECK(QFile::rename(folder, folder + "-away"));
+    write(folder, "a file");
+    settings(kFirst);
+    CHECK(find("The mods folder " + folder + " cannot be read because of the error \"Not a directory\"."));
+    CHECK(!find("No mods") && !find("Faster") && find("Find mods"));
+    // Adding a mod fails for the same cause, which is not shown twice.
+    auto *store = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
+    CHECK(!store->importMod(folder + "-away/Faster") && store->status() == store->folderProblem());
+    QTest::qWait(50);
+    CHECK(!find(store->status()) && find(store->folderProblem() + "."));
+    press(Qt::Key_Escape);
+    CHECK(!find("Find mods"));
+    CHECK(QFile::remove(folder) && QFile::rename(folder + "-away", folder));
+    settings(kFirst);
+    CHECK(find("Faster") && find("1 of 1 enabled"));
+}
 
+void WindowTest::logView() {
     // The log and its buttons are reached and scrolled with the arrow keys alone.
-    auto *logs = window.engine()->singletonInstance<LogModel *>("Cafe.Ui", "LogModel");
+    logs = window.engine()->singletonInstance<LogModel *>("Cafe.Ui", "LogModel");
     const auto print = [](int lines) {
         LogCapture capture;
         for (int i = 0; i < lines; ++i) std::fprintf(stderr, "line %d\n", i);
@@ -799,7 +954,9 @@ int main(int argc, char **argv) {
     print(100);
     QTest::qWait(50);
     CHECK(log->property("atYEnd").toBool());
+}
 
+void WindowTest::librarySearch() {
     // Enter in the search goes to the found game's Play. Closing the search keeps that game selected and in view.
     std::vector<QByteArray> folders;
     std::vector<CafeUiTitle> many(titles, titles + 2);
@@ -823,10 +980,6 @@ int main(int argc, char **argv) {
     CHECK(shell->property("page") == 0 && shell->property("selectedId") == next && focused() == "Game settings");
     press(Qt::Key_Up);
     CHECK(!with("text", "Y"));
-    const auto search = [&](const char *text) {
-        click(with("symbol", "search"));
-        type(text);
-    };
     const auto inView = [&] {
         QQuickItem *covers = scrollerOf(window.contentItem()), *cell = with("titleId", kSecond, covers);
         const QRectF rect = cell->mapRectToItem(covers, QRectF(0, 0, cell->width(), cell->height()));
@@ -850,7 +1003,14 @@ int main(int argc, char **argv) {
     TitleLibrary::setTitles(titles, 2);
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     QTest::qWait(50);
+}
 
+void WindowTest::search(const char *text) {
+    click(with("symbol", "search"));
+    type(text);
+}
+
+void WindowTest::libraryNames() {
     // The names sit under the covers in the grid and beside them in the list, also after a switch.
     const auto named = [&](bool list) {
         preferences->set("libraryList", list);
@@ -863,7 +1023,9 @@ int main(int argc, char **argv) {
         else CHECK(name->y() > cover->y() + cover->height() && name->y() + name->height() <= cell->height());
     };
     for (const bool list : {false, true, false, true, false}) named(list);
+}
 
+void WindowTest::startAndCancel() {
     // A setting that waits for a restart does not stop a start, and its Restart goes while a title starts.
     CHECK(!find("Restart"));
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
@@ -902,7 +1064,9 @@ int main(int argc, char **argv) {
     guest->show(true);
     QTest::qWait(50);
     CHECK(!session->starting() && find("Press Guide or L3 + R3 for the menu"));
+}
 
+void WindowTest::menuOverGame() {
     // The menu opens on Resume. Stopping the title and quitting Cafe are apart and say what they end.
     press(Qt::Key_Escape);
     CHECK(focused() == "Resume");
@@ -944,7 +1108,9 @@ int main(int argc, char **argv) {
     open(0);
     CHECK(QAccessible::queryAccessibleInterface(scrollerOf(window.contentItem()))->text(QAccessible::Description) ==
           "First");
+}
 
+void WindowTest::anotherTitle() {
     // Another title can be selected while one runs. Its Play asks first, and Cancel changes nothing.
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
     QTest::qWait(50);
@@ -967,6 +1133,9 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kSecond)));
     QTest::qWait(50);
     CHECK(find("Play") && covers->property("contentY").toDouble() == at);
+}
+
+void WindowTest::stopAndQuit() {
     // Stop ends the running title and leaves the selection alone.
     QMetaObject::invokeMethod(shell, "focusResume");
     CHECK(focused() == "Resume" && shell->property("selectedId") == kFirst);
@@ -1019,22 +1188,25 @@ int main(int argc, char **argv) {
     end("The runtime crashed.");
     CHECK(!find("Stop First?") && focused() == "Restart game");
     press(Qt::Key_Escape);
+}
 
+void WindowTest::runAs(const QString &name) {
+    end({});
+    QMetaObject::invokeMethod(window.rootObject(), "launch", QVariant(QString(kFirst)), QVariant(name));
+    started.removeLast();
+    guest->show(true);
+    QTest::qWait(50);
+    press(Qt::Key_Escape);
+    CHECK(focused() == "Resume" && session->title() == name);
+}
+
+void WindowTest::longNames() {
     // However long the two names are, the question keeps its warning and both buttons in a small window, and
     // the names scroll. A dump can hold such names, with spaces or without.
     const auto rename = [&](const QString &name) {
         write(meta[1] + "/meta.xml", "<menu><longname_en>" + name.toUtf8() + "</longname_en></menu>");
         TitleLibrary::setTitles(titles, 2);
         QTest::qWait(30);
-    };
-    const auto runAs = [&](const QString &name) {
-        end({});
-        QMetaObject::invokeMethod(window.rootObject(), "launch", QVariant(QString(kFirst)), QVariant(name));
-        started.removeLast();
-        guest->show(true);
-        QTest::qWait(50);
-        press(Qt::Key_Escape);
-        CHECK(focused() == "Resume" && session->title() == name);
     };
     const QString words = QString("Wide Words ").repeated(50), solid(500, 'W');
     const struct {
@@ -1061,7 +1233,7 @@ int main(int argc, char **argv) {
         };
         const QString question = "Play " + chosen + "?", stopping = "This stops " + running + ".",
                       warning = "Progress that is not saved is lost.";
-        const int stopped = stops;
+        const int stopsBefore = stops;
         ask();
         CHECK(find(question) && find(stopping) && find(warning));
         QQuickItem *scroller = find(question);
@@ -1084,32 +1256,36 @@ int main(int argc, char **argv) {
         CHECK(focused() == "Cancel" && rect(find(question)).top() >= view_box.top() - 0.5);
         // Cancel, by its key and by the button.
         press(Qt::Key_Escape);
-        CHECK(!find(question) && focused() == "Play" && stops == stopped);
+        CHECK(!find(question) && focused() == "Play" && stops == stopsBefore);
         ask();
         press(Qt::Key_Return);
-        CHECK(!find(question) && focused() == "Play" && stops == stopped);
+        CHECK(!find(question) && focused() == "Play" && stops == stopsBefore);
         // Confirm.
         ask();
         press(Qt::Key_Right);
         CHECK(focused() == "Switch game");
         press(Qt::Key_Return);
-        CHECK(!find(question) && stops == stopped + 1 && window.rootObject()->property("pendingLaunchId") == kSecond);
+        CHECK(!find(question) && stops == stopsBefore + 1 &&
+              window.rootObject()->property("pendingLaunchId") == kSecond);
         CHECK(find("Switching to " + chosen + "…") && !find("Resume")->isEnabled() && !find("Play")->isEnabled());
         window.rootObject()->setProperty("pendingLaunchId", "");
     }
     rename("Second");
     runAs("First");
+}
 
+void WindowTest::drop(const QString &folder) {
+    QMimeData data;
+    data.setUrls({QUrl::fromLocalFile(base + folder)});
+    QDragEnterEvent enter(QPoint(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&window, &enter);
+    QDropEvent event(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&window, &event);
+    QTest::qWait(50);
+}
+
+void WindowTest::modsWhileRunning() {
     // While it runs, mods wait and say why, for a drop too.
-    const auto drop = [&](const QString &folder = "/new") {
-        QMimeData data;
-        data.setUrls({QUrl::fromLocalFile(base + folder)});
-        QDragEnterEvent enter(QPoint(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
-        QCoreApplication::sendEvent(&window, &enter);
-        QDropEvent event(QPointF(400, 300), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
-        QCoreApplication::sendEvent(&window, &event);
-        QTest::qWait(50);
-    };
     write(base + "/new/mod.toml", QByteArray("[mod]\nname = \"Dropped\"\ntitle_ids = [\"") + kSecond + "\"]\n");
     settings(kFirst);
     CHECK(find("Faster") && !find("Slower") && find("Stop First to add or change mods.") &&
@@ -1132,12 +1308,17 @@ int main(int argc, char **argv) {
     open(0);
     settings(kFirst);
     CHECK(find("Faster") && !find("Imported Dropped"));
+}
+
+QString WindowTest::detail(const QString &row) {
+    return find(row)->parentItem()->childItems()[1]->property("text").toString();
+}
+
+void WindowTest::saves(const char *id) { settings(id, 2); }
+
+void WindowTest::saveBackups() {
     // A backup of one title's saves says how it went for that title only, also while it runs.
-    const auto detail = [&](const QString &row) {
-        return find(row)->parentItem()->childItems()[1]->property("text").toString();
-    };
     const QString none = "This game has no saves yet", copies = "Copy this game's saves into a dated archive";
-    const auto saves = [&](const char *id) { settings(id, 2); };
     write(base + "/nand/mlc/usr/save/00050000/10000001/user/save.dat", "x");
     saves(kFirst);
     CHECK(detail("Back up saves") == copies);
@@ -1175,11 +1356,14 @@ int main(int argc, char **argv) {
     CHECK(!find("Backed up every game's saves"));
     saves(kFirst);
     CHECK(detail("Back up saves") == copies);
+}
+
+void WindowTest::restoreBackup() {
     // With a controller alone: the question starts on Cancel, and the focus stays on the page after either answer.
     CHECK(QTest::qWaitFor(
         [&] { return find("No backups yet. Backups of this game appear here, and you can go back to any of them."); },
         5000));
-    const QByteArray builder = [&] {
+    builder = [&] {
         QFile file(base + "/repo/target/release/rpxrecomp");
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }();
@@ -1213,7 +1397,9 @@ int main(int argc, char **argv) {
     // The outcome is this title's only.
     saves(kSecond);
     CHECK(!find(nand->result()));
+}
 
+void WindowTest::gameUpdate() {
     // A game's update: a check, the keys, the download and its outcome, with one button that keeps the focus.
     const QString answer = base + "/newest";
     write(answer, "none");
@@ -1269,6 +1455,9 @@ int main(int argc, char **argv) {
     nand->setKeysPath(keys);
     CHECK(QDir(base + "/nand/mlc/usr/title/0005000e").removeRecursively());
     write(base + "/repo/target/release/rpxrecomp", builder, true);
+}
+
+void WindowTest::gameOptions() {
     // One game's options, with a controller alone. The page opens on them.
     open(0);
     QMetaObject::invokeMethod(shell, "openGame", QVariant(QString(kFirst)));
@@ -1344,40 +1533,44 @@ int main(int argc, char **argv) {
     CHECK(focused() == "Share all");
     press(Qt::Key_Return, true);
     CHECK(preferences->games().isEmpty() && held() == "Game settings section");
+}
+
+void WindowTest::rowNavigation() {
     // Up and Down go from row to row, and Left and Right within one. The place in the row stays where the next has it.
-    {
-        open(2);
-        const auto named = [&] {
-            QQuickItem *item = view->activeFocusItem();
-            QAccessibleInterface *interface = item ? QAccessible::queryAccessibleInterface(item) : nullptr;
-            return interface ? interface->text(QAccessible::Name) : QString();
-        };
-        find("Back up")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Down, true);
-        CHECK(named() == "Show in files, console storage");
-        press(Qt::Key_Up, true);
-        CHECK(focused() == "Show backups");
-        press(Qt::Key_Right, true);
-        CHECK(focused() == "Back up");
-        press(Qt::Key_Right, true);
-        CHECK(focused() == "Back up");
-        press(Qt::Key_Left, true);
-        CHECK(focused() == "Show backups");
-        press(Qt::Key_Up, true);
-        CHECK(focused() == "Open Library");
-        press(Qt::Key_Left, true);
-        CHECK(inSidebar());
-        // A row that is scrolled under the tabs is not beside them.
-        section(0);
-        QQuickItem *tabs = with("label", "Settings section"), *first = with("label", "Fullscreen"), *page = first;
-        while (!page->property("contentY").isValid()) page = page->parentItem();
-        tabs->forceActiveFocus(Qt::TabFocusReason);
-        page->setProperty("contentY", page->property("contentY").toReal() + centerOf(first).y() - centerOf(tabs).y());
-        QTest::qWait(30);
-        CHECK(centerOf(first).y() == centerOf(tabs).y());
-        press(Qt::Key_Down, true);
-        CHECK(first->hasActiveFocus());
-    }
+    open(2);
+    const auto named = [&] {
+        QQuickItem *item = view->activeFocusItem();
+        QAccessibleInterface *interface = item ? QAccessible::queryAccessibleInterface(item) : nullptr;
+        return interface ? interface->text(QAccessible::Name) : QString();
+    };
+    find("Back up")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Down, true);
+    CHECK(named() == "Show in files, console storage");
+    press(Qt::Key_Up, true);
+    CHECK(focused() == "Show backups");
+    press(Qt::Key_Right, true);
+    CHECK(focused() == "Back up");
+    press(Qt::Key_Right, true);
+    CHECK(focused() == "Back up");
+    press(Qt::Key_Left, true);
+    CHECK(focused() == "Show backups");
+    press(Qt::Key_Up, true);
+    CHECK(focused() == "Open Library");
+    press(Qt::Key_Left, true);
+    CHECK(inSidebar());
+    // A row that is scrolled under the tabs is not beside them.
+    section(0);
+    QQuickItem *tabs = with("label", "Settings section"), *first = with("label", "Fullscreen"), *page = first;
+    while (!page->property("contentY").isValid()) page = page->parentItem();
+    tabs->forceActiveFocus(Qt::TabFocusReason);
+    page->setProperty("contentY", page->property("contentY").toReal() + centerOf(first).y() - centerOf(tabs).y());
+    QTest::qWait(30);
+    CHECK(centerOf(first).y() == centerOf(tabs).y());
+    press(Qt::Key_Down, true);
+    CHECK(first->hasActiveFocus());
+}
+
+void WindowTest::stripAndBackLink() {
     // Add game says why it cannot.
     open(0);
     runAs("First");
@@ -1416,7 +1609,9 @@ int main(int argc, char **argv) {
     CHECK(focused() == "Resume");
     press(Qt::Key_Escape);
     CHECK(!find("Resume") && !find("Press Guide or L3 + R3 for the menu"));
+}
 
+void WindowTest::missingHomeMenu() {
     // HOME without a HOME Menu opens Cafe's menu and says why, or only opens it when no title is named.
     session->missing(0x000500301001010A, true);
     CHECK(focused() == "Resume" && find("000500301001010a is not in the console storage."));
@@ -1438,7 +1633,33 @@ int main(int argc, char **argv) {
     session->missing(0x000500301001010A, false, 0x000500301001210A);
     QTest::qWait(50);
     CHECK(!find("Resume") && find("000500301001210a needs 000500301001010a, which is not in the console storage."));
+}
 
+void WindowTest::hold_build(bool on) {
+    if (on) write(base + "/hold", "");
+    else QFile::remove(base + "/hold");
+}
+
+void WindowTest::request() {
+    compiled = false;
+    answers.clear();
+    session->compile(kWanted);
+    CHECK(nand->busy() && find("Getting Second ready") && focused() == "Hide" && answers.empty());
+}
+
+void WindowTest::answered(CafeUiCompiled outcome) {
+    CHECK(!nand->busy() && !answers.empty());
+    QTest::qWait(50);
+    CHECK(answers.size() == 1 && answers[0] == std::pair(kWanted, outcome) && started.size() == runs);
+}
+
+void WindowTest::back_in_guest() {
+    CHECK(!find("Getting Second ready") && !find("Resume") && window.activeFocusItem() == guest);
+}
+
+QString WindowTest::status() { return detail("System software"); }
+
+void WindowTest::compileRequest() {
     // The running title starts a game that is not compiled. It is compiled at once, over the held picture, and
     // the running title hears how that went. No new run starts.
     write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
@@ -1446,29 +1667,10 @@ int main(int argc, char **argv) {
     write(base + "/nand/nand.json", "{\"seed\":{\"files\":{\"mlc/usr/title/00050000/10000002/code/app.xml\":\"" +
                                         QCryptographicHash::hash("<app/>", QCryptographicHash::Sha256).toHex() +
                                         "\"}}}");
-    bool compiled = false;
+    compiled = false;
     NandStore::isReady = [&](const QString &) { return compiled; };
     NandStore::onTitlesBuilt = [&] { compiled = !QFile::exists(base + "/hold") && !QFile::exists(base + "/broken"); };
-    constexpr uint64_t kWanted = 0x0005000010000002;
-    const int runs = started.size(), stopped = stops;
-    const auto hold_build = [&](bool on) {
-        if (on) write(base + "/hold", "");
-        else QFile::remove(base + "/hold");
-    };
-    const auto request = [&] {
-        compiled = false;
-        answers.clear();
-        session->compile(kWanted);
-        CHECK(nand->busy() && find("Getting Second ready") && focused() == "Hide" && answers.empty());
-    };
-    const auto answered = [&](CafeUiCompiled outcome) {
-        CHECK(!nand->busy() && !answers.empty());
-        QTest::qWait(50);
-        CHECK(answers.size() == 1 && answers[0] == std::pair(kWanted, outcome) && started.size() == runs);
-    };
-    const auto back_in_guest = [&] {
-        CHECK(!find("Getting Second ready") && !find("Resume") && window.activeFocusItem() == guest);
-    };
+    runs = started.size(), stopped = stops;
     hold_build(true);
     request();
     CHECK(!find("Resume") && !find("Play"));
@@ -1554,6 +1756,9 @@ int main(int argc, char **argv) {
     hold_build(false);
     answered(CAFE_UI_COMPILED);
     back_in_guest();
+}
+
+void WindowTest::compileShaders() {
     // Its shaders follow its code, unless the user turned that off. Canceling keeps the game.
     const auto shaders_run = [&] { return QFile::exists(base + "/prepared"); };
     QFile::remove(NandStore::program); // the running one stays open
@@ -1593,6 +1798,9 @@ int main(int argc, char **argv) {
     NandStore::shaderEnvironment = {};
     link("cafe");
     nand->programReplaced();
+}
+
+void WindowTest::queuedRequest() {
     // The running title waits behind another build. Canceling that build does not answer its request.
     hold_build(true);
     nand->rebuildTitle(kFirst, "First");
@@ -1619,7 +1827,9 @@ int main(int argc, char **argv) {
     hold_build(false);
     answered(CAFE_UI_COMPILED);
     back_in_guest();
+}
 
+void WindowTest::changedFiles() {
     // A game whose files are not the recorded ones is only compiled when the user says so. Staying as it is,
     // by any way out of the question, answers the waiting title.
     const QString recorded = base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml";
@@ -1668,7 +1878,9 @@ int main(int argc, char **argv) {
     QTest::qWait(50);
     NandStore::isReady = {};
     NandStore::onTitlesBuilt = {};
+}
 
+void WindowTest::crashAndRefusal() {
     // The dialog keeps the focus after the guest's last frame, and its button starts the title again.
     end("The runtime crashed.");
     CHECK(focused() == "Restart game" && !find("Resume"));
@@ -1696,7 +1908,9 @@ int main(int argc, char **argv) {
     press(Qt::Key_Return);
     CHECK(!find("Close") && focused() == "Play" && !inSidebar() && shell->property("selectedId") == kFirst);
     window.resize(1280, 720);
+}
 
+void WindowTest::failedStarts() {
     // A run that ended for want of a program says which. No log says more.
     session->returned(QStringLiteral("kernel: cannot launch %1: no recompiled program").arg(kSecond));
     QTest::qWait(50);
@@ -1727,7 +1941,9 @@ int main(int argc, char **argv) {
     end({});
     toPlay();
     CHECK(focused() == "Play");
+}
 
+void WindowTest::saveFailures() {
     // A save that may not have reached the disk: a short message at once, over the game or in the library, and a
     // dialog when the run is over. Nothing of it after a run without failures.
     const QString pictures = qEnvironmentVariable("CAFE_TEST_PICTURES");
@@ -1858,7 +2074,9 @@ int main(int argc, char **argv) {
     }
     QMetaObject::invokeMethod(shell, "showTitle", QVariant(QString(kFirst)));
     started = {kFirst, kFirst};
+}
 
+void WindowTest::playDuringBuild() {
     // A ready game starts from the library while another game compiles in the background.
     hold_build(true);
     nand->rebuildTitle(kFirst, "First");
@@ -1909,32 +2127,34 @@ int main(int argc, char **argv) {
     CHECK(started.size() == 3);
     guest->show(true);
     QTest::qWait(50);
+}
 
+void WindowTest::gamePadMenu() {
     // The menu takes the keys from the GamePad's own window, and gives the focus back when it closes.
-    {
-        QQuickView pad(window.engine(), nullptr);
-        pad.setSource(QUrl::fromLocalFile(QString(argv[1]) + "/Cafe/Ui/GamePad.qml"));
-        CHECK(pad.status() == QQuickView::Ready);
-        auto *picture = pad.rootObject()->findChild<FakeGuest *>();
-        pad.show();
-        for (int i = 0; i < 2; ++i) {
-            pad.requestActivate();
-            CHECK(pad.isActive() && picture->hasActiveFocus());
-            QTest::keyClick(&pad, Qt::Key_Escape);
-            CHECK(preferences->menuOpen() && !picture->hasFocus() && window.isActive() && focused() == "Resume");
-            press(Qt::Key_Return, true);
-            CHECK(!preferences->menuOpen() && pad.isActive() && picture->hasActiveFocus());
-        }
-        // Opened from the main window, it stays there.
-        window.requestActivate();
-        CHECK(window.isActive());
-        press(Qt::Key_Escape);
-        CHECK(preferences->menuOpen() && focused() == "Resume");
-        press(Qt::Key_Return);
-        QTest::qWait(50);
-        CHECK(!preferences->menuOpen() && window.isActive() && guest->hasActiveFocus());
+    QQuickView pad(window.engine(), nullptr);
+    pad.setSource(QUrl::fromLocalFile(ui + "/Cafe/Ui/GamePad.qml"));
+    CHECK(pad.status() == QQuickView::Ready);
+    auto *picture = pad.rootObject()->findChild<FakeGuest *>();
+    pad.show();
+    for (int i = 0; i < 2; ++i) {
+        pad.requestActivate();
+        CHECK(pad.isActive() && picture->hasActiveFocus());
+        QTest::keyClick(&pad, Qt::Key_Escape);
+        CHECK(preferences->menuOpen() && !picture->hasFocus() && window.isActive() && focused() == "Resume");
+        press(Qt::Key_Return, true);
+        CHECK(!preferences->menuOpen() && pad.isActive() && picture->hasActiveFocus());
     }
+    // Opened from the main window, it stays there.
+    window.requestActivate();
+    CHECK(window.isActive());
+    press(Qt::Key_Escape);
+    CHECK(preferences->menuOpen() && focused() == "Resume");
+    press(Qt::Key_Return);
+    QTest::qWait(50);
+    CHECK(!preferences->menuOpen() && window.isActive() && guest->hasActiveFocus());
+}
 
+void WindowTest::cafeReplaced() {
     // The same Cafe written again is no update.
     link("cafe");
     end("The runtime crashed.");
@@ -1979,8 +2199,9 @@ int main(int argc, char **argv) {
         CHECK(started.size() == 4 && focused() == "Restart Cafe");
         press(Qt::Key_Escape);
     }
-    // Resetting the storage asks first, in the setup guide and in the Storage page's own row. Only pressing
-    // another button than the one that asked confirms, so a held or repeated press does not.
+}
+
+void WindowTest::storageSetup() {
     nand->cancel();
     CHECK(!nand->busy());
     link("cafe");
@@ -2001,25 +2222,11 @@ int main(int argc, char **argv) {
     firmware[0x604 + 0x13] = 40;
     write(base + "/repo/build/dumps/fw/fw-body.bin", firmware);
     nand->recheck();
-    const auto resets = [&] {
-        QFile log(base + "/resets");
-        return log.open(QIODevice::ReadOnly) ? int(log.readAll().count('\n')) : 0;
-    };
-    const QString confirm = "Back up and reset";
     click(find("Storage"));
 
     // The system software's row and the guide agree on whether the storage is complete.
     preferences->set("vsync", !preferences->values().value("vsync").toBool());
     CHECK(!preferences->restartNeeded() && !nand->restartNeeded());
-    const auto status = [&] { return detail("System software"); };
-    const auto check = [&] { return detail("Check for damage"); };
-    // As when the user comes back to the window.
-    const auto comeBack = [&] {
-        preferences->setAppActive(false);
-        preferences->setAppActive(true);
-    };
-    const QString lacks = "Incomplete. Missing: system libraries, console settings, game tickets.",
-                  sys = base + "/nand/mlc/sys/title/00050010/";
     CHECK(nand->exists() && !nand->complete() && status() == lacks && find("Set up your console") &&
           find("Reset storage…"));
     CHECK(!find("Console files…"));
@@ -2037,7 +2244,6 @@ int main(int argc, char **argv) {
     comeBack();
     CHECK(status() == lacks && find("Set up your console"));
     // The step that asks for the console's files links to the page that explains them.
-    FakeBrowser browser;
     QDesktopServices::setUrlHandler("https", &browser, "open");
     click(find("Download instead"));
     CHECK(find("How to get them from your Wii U") && focused() == "Choose otp.bin…");
@@ -2050,8 +2256,6 @@ int main(int argc, char **argv) {
     CHECK(find("Reset storage…") && focused() == "Reset storage…");
     // Repaired, it is ready, while a system app of the dump is still not built. The old failure is gone.
     write(base + "/repo/scripts/system-titles.txt", "menu:00050010/10040?00::Wii U Menu\n");
-    const char *const needed[] = {"title/00050010/1000400a/code/coreinit.rpl", "config/system.xml",
-                                  "rights/ticket/apps/1.tik"};
     for (const char *file : needed) {
         CHECK(!nand->complete());
         write(base + "/nand/slc/" + file, "x");
@@ -2059,6 +2263,17 @@ int main(int argc, char **argv) {
     }
     CHECK(nand->complete() && nand->systemTotal() == 1 && nand->systemBuilt() == 0);
     CHECK(status().isEmpty() && !find("Set up your console") && !find("Reset storage…"));
+}
+
+// As when the user comes back to the window.
+void WindowTest::comeBack() {
+    preferences->setAppActive(false);
+    preferences->setAppActive(true);
+}
+
+void WindowTest::storageVerify() {
+    const auto check = [&] { return detail("Check for damage"); };
+    const QString sys = base + "/nand/mlc/sys/title/00050010/";
     // A failed verify stays while nothing changed, and goes once the files did, without another command.
     const QString failed = "Problems found: simulated storage failure",
                   unsure = "Changed since the last check. Verify it again.";
@@ -2114,7 +2329,9 @@ int main(int argc, char **argv) {
     CHECK(QDir().mkpath(sys + "10047100"));
     nand->recheck();
     CHECK(status() == "2 titles, 0 bytes");
+}
 
+void WindowTest::consoleFiles() {
     // The console's files have a page of their own, and so has copying tickets over the network. Back leads out again.
     click(find("Console files…"));
     CHECK(focused() == "Storage" && find("Console dump") && find("Game tickets") && !find("Maintenance"));
@@ -2139,7 +2356,15 @@ int main(int argc, char **argv) {
     for (const char *file : needed) QFile::remove(base + "/nand/slc/" + file);
     nand->recheck();
     CHECK(status() == lacks && find("Set up your console") && find("Reset storage…"));
+}
 
+// Resetting the storage asks first, in the setup guide and in the Storage page's own row. Only pressing
+// another button than the one that asked confirms, so a held or repeated press does not.
+void WindowTest::storageReset() {
+    const auto resets = [&] {
+        QFile log(base + "/resets");
+        return log.open(QIODevice::ReadOnly) ? int(log.readAll().count('\n')) : 0;
+    };
     int expected = resets();
     for (const QString ask : {"Reset storage…", "Reset…"}) {
         CHECK(find(ask));
@@ -2200,7 +2425,9 @@ int main(int argc, char **argv) {
             CHECK(find(ask) && !find(confirm));
         }
     }
+}
 
+void WindowTest::rowsAndOverlay() {
     // Down goes on to the rows below the last control that takes the focus.
     window.resize(1280, 720);
     open(2);
@@ -2235,7 +2462,9 @@ int main(int argc, char **argv) {
     preferences->set("performanceOverlay", false);
     CHECK(!find("Overlay position") && accuracy() == closed);
     CHECK(row() == "Performance overlay");
+}
 
+void WindowTest::emptyLibrary() {
     // An empty library starts on the open step's button, and comes back to it after a job that failed.
     CHECK(QDir(base + "/nand/mlc/usr/title").removeRecursively());
     TitleLibrary::setTitles(titles, 0);
@@ -2257,78 +2486,78 @@ int main(int argc, char **argv) {
     CHECK(!nand->busy() && !nand->exists() && moves == 3 && nand->result().contains("Rename "));
     NandStore::move = move;
     CHECK(find(nand->result()) && find("Create storage"));
+}
 
+void WindowTest::firstSetup() {
     // Setup from the keys and a folder with the settings. Each choice moves the focus on to what is next.
-    {
-        const QString mine = base + "/mine", otp = base + "/otp.bin", first = nand->dumpsPath(),
-                      body = nand->firmwarePath();
-        write(mine + "/system/config/system.xml", "x");
-        write(mine + "/system/rights/ticket/apps/1.tik", "x");
-        const auto nus = [&](const char *lines) {
-            write(base + "/repo/target/release/rpxrecomp",
-                  QByteArray(
-                      "#!/bin/sh\np() { echo \"rpx-progress: nus $*\"; }\np titles 3\np title 000500101000400a\n") +
-                      lines,
-                  true);
-        };
-        open(0);
-        nand->setDumpPath(base + "/nothing");
-        CHECK(find("This folder is gone. Choose it again.") && find("Use a full dump, without downloading"));
-        click(find("Use a full dump, without downloading"));
-        CHECK(find("Use a full dump") && focused() == "Choose folder…" && find("Create storage") &&
-              !find("Create storage")->isEnabled());
-        press(Qt::Key_Escape);
-        CHECK(find("Set up your console") && focused() == "Choose otp.bin…");
-        write(otp, "short");
-        nand->setKeysPath(otp);
-        CHECK(find("This is not otp.bin. It has 5 bytes, and otp.bin has 1024.") && focused() == "Choose otp.bin…");
-        write(otp, QByteArray(1024, 'k'));
-        nand->setKeysPath(otp);
-        CHECK(focused() == "Choose folder…");
-        nand->setDumpPath(mine);
-        // Nothing says the region, so the download waits for it.
-        CHECK(find("Tickets for 0 games") && focused() == "Choose region…" &&
-              !find("Download and create storage")->isEnabled());
-        nand->setRegion("usa");
-        CHECK(focused() == "Download and create storage");
-        nus("p keys-rejected\nexit 1\n");
-        press(Qt::Key_Return);
-        CHECK(find("Rejected") && focused() == "Choose otp.bin…" && find("Try again"));
-        nus("p saved 000500101000400a\np failed 0005001010047100\np failed 0005001010047200\nexit 1\n");
-        click(find("Try again"));
-        CHECK(find("Change…"));
-        CHECK(find("2 titles are missing") &&
-              find("1 of 3 titles are saved. Logs says what went wrong with the others.") &&
-              focused() == "Retry 2 titles");
-        nus("p saved 000500101000400a\np title 0005001010047100\nsleep 30\n");
-        press(Qt::Key_Return);
-        CHECK(find("1 of 3 titles") && focused() == "Cancel" && find("Tasks (1)"));
-        // It goes on elsewhere, and stops from there.
-        open(5);
-        CHECK(find("System software") && find("1 of 3 titles"));
-        click(find("Cancel"));
-        CHECK(!nand->busy() && find("No games or system apps are being prepared.") && find("Tasks"));
-        open(0);
-        CHECK(find("Download canceled") && find("1 of 3 titles are saved") && focused() == "Resume download");
-        nus("echo 'error: the disk is full'\nexit 1\n");
-        press(Qt::Key_Return);
-        CHECK(find("The download stopped") && find("Could not download the system software: the disk is full") &&
-              find("Open Logs"));
-        nus("sleep 30\n");
-        nand->download();
-        CHECK(nand->busy());
-        window.close();
-        CHECK(window.isVisible() &&
-              find("The system software is still downloading. If you quit, the titles that are saved stay."));
-        press(Qt::Key_Escape);
-        nand->cancel();
-        CHECK(!nand->busy());
-        nand->setKeysPath({});
-        nand->setDumpPath(first);
-        nand->setFirmwarePath(body);
-        CHECK(find("Create storage"));
-    }
+    const QString mine = base + "/mine", otp = base + "/otp.bin", first = nand->dumpsPath(),
+                  body = nand->firmwarePath();
+    write(mine + "/system/config/system.xml", "x");
+    write(mine + "/system/rights/ticket/apps/1.tik", "x");
+    const auto nus = [&](const char *lines) {
+        write(base + "/repo/target/release/rpxrecomp",
+              QByteArray("#!/bin/sh\np() { echo \"rpx-progress: nus $*\"; }\np titles 3\np title 000500101000400a\n") +
+                  lines,
+              true);
+    };
+    open(0);
+    nand->setDumpPath(base + "/nothing");
+    CHECK(find("This folder is gone. Choose it again.") && find("Use a full dump, without downloading"));
+    click(find("Use a full dump, without downloading"));
+    CHECK(find("Use a full dump") && focused() == "Choose folder…" && find("Create storage") &&
+          !find("Create storage")->isEnabled());
+    press(Qt::Key_Escape);
+    CHECK(find("Set up your console") && focused() == "Choose otp.bin…");
+    write(otp, "short");
+    nand->setKeysPath(otp);
+    CHECK(find("This is not otp.bin. It has 5 bytes, and otp.bin has 1024.") && focused() == "Choose otp.bin…");
+    write(otp, QByteArray(1024, 'k'));
+    nand->setKeysPath(otp);
+    CHECK(focused() == "Choose folder…");
+    nand->setDumpPath(mine);
+    // Nothing says the region, so the download waits for it.
+    CHECK(find("Tickets for 0 games") && focused() == "Choose region…" &&
+          !find("Download and create storage")->isEnabled());
+    nand->setRegion("usa");
+    CHECK(focused() == "Download and create storage");
+    nus("p keys-rejected\nexit 1\n");
+    press(Qt::Key_Return);
+    CHECK(find("Rejected") && focused() == "Choose otp.bin…" && find("Try again"));
+    nus("p saved 000500101000400a\np failed 0005001010047100\np failed 0005001010047200\nexit 1\n");
+    click(find("Try again"));
+    CHECK(find("Change…"));
+    CHECK(find("2 titles are missing") && find("1 of 3 titles are saved. Logs says what went wrong with the others.") &&
+          focused() == "Retry 2 titles");
+    nus("p saved 000500101000400a\np title 0005001010047100\nsleep 30\n");
+    press(Qt::Key_Return);
+    CHECK(find("1 of 3 titles") && focused() == "Cancel" && find("Tasks (1)"));
+    // It goes on elsewhere, and stops from there.
+    open(5);
+    CHECK(find("System software") && find("1 of 3 titles"));
+    click(find("Cancel"));
+    CHECK(!nand->busy() && find("No games or system apps are being prepared.") && find("Tasks"));
+    open(0);
+    CHECK(find("Download canceled") && find("1 of 3 titles are saved") && focused() == "Resume download");
+    nus("echo 'error: the disk is full'\nexit 1\n");
+    press(Qt::Key_Return);
+    CHECK(find("The download stopped") && find("Could not download the system software: the disk is full") &&
+          find("Open Logs"));
+    nus("sleep 30\n");
+    nand->download();
+    CHECK(nand->busy());
+    window.close();
+    CHECK(window.isVisible() &&
+          find("The system software is still downloading. If you quit, the titles that are saved stay."));
+    press(Qt::Key_Escape);
+    nand->cancel();
+    CHECK(!nand->busy());
+    nand->setKeysPath({});
+    nand->setDumpPath(first);
+    nand->setFirmwarePath(body);
+    CHECK(find("Create storage"));
+}
 
+void WindowTest::droppedFiles() {
     // Without the storage, a dropped game says what comes first, and a dropped dump is chosen.
     open(0);
     write(base + "/game/code/app.xml", "<app/>");
@@ -2339,7 +2568,9 @@ int main(int argc, char **argv) {
     drop("/other dump");
     CHECK(nand->dumpsPath() == base + "/other dump" && shell->property("page").toInt() == 2);
     nand->setDumpPath(dumped);
+}
 
+void WindowTest::quitDuringTasks() {
     // Quitting asks during every task that it would leave undone, and says what is lost.
     write(base + "/repo/target/release/rpxrecomp", "#!/bin/sh\nsleep 30\n", true);
     const auto asked = [&](const char *question, const char *text, const char *keep) {
@@ -2411,13 +2642,16 @@ int main(int argc, char **argv) {
           "First is still compiling. If you quit, it starts over next time. Finished builds are kept.",
           "Keep compiling");
     TitleLibrary::setTitles(titles, 2);
+}
+
+void WindowTest::modRebuild() {
     // Play compiles a game again when its code mods changed since its build, and that ends the need.
     write(base + "/repo/target/release/rpxrecomp",
           ("#!/bin/sh\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
     hold_build(true);
     write(base + "/code/mod.toml", QByteArray("[mod]\nname = \"Code\"\ntitle_ids = [\"") + kFirst +
                                        "\", \"0005000010000009\"]\ncode_hooks = [\"02000000\"]\n");
-    auto *mods = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
+    mods = window.engine()->singletonInstance<ModStore *>("Cafe.Ui", "ModStore");
     CHECK(mods->importMod(base + "/code"));
     settings(kFirst);
     CHECK(find("1 code hook. A change needs compiling again") && find("Needs compiling again for its mods"));
@@ -2440,7 +2674,7 @@ int main(int argc, char **argv) {
           !mods->titleNeedsRebuild(kFirst));
     end({});
     // It also sees what another open Cafe changed.
-    ModStore other;
+    ModStore &other = anotherCafe.emplace();
     CHECK(other.setEnabled("code", false) && !mods->titleNeedsRebuild(kFirst));
     started.clear();
     const QString built = base + "/built";
@@ -2448,489 +2682,510 @@ int main(int argc, char **argv) {
     QMetaObject::invokeMethod(window.rootObject(), "start", QVariant(QString(kFirst)), QVariant(QString("First")));
     CHECK(started == QStringList{kFirst} && QFile::exists(built));
     end({});
-    // Find mods lists the catalog's mods for the game, and is what connects to it.
-    {
-        auto *catalog = window.engine()->singletonInstance<ModCatalog *>("Cafe.Ui", "ModCatalog");
-        const QString id = kSecond;
-        const auto files = [&](const QString &mod, const QString &version) {
-            return Files{{"mod.toml", manifest(mod, version, "name = \"" + mod.toUtf8() + "\"\n", id)},
-                         {"content/data", QByteArray(300'000, 'x')}};
-        };
-        const auto publish = [&](const QString &version) {
-            QJsonArray list;
-            for (const QString mod : {"dials", "shelves"}) {
-                const Files these = files(mod, version);
-                for (const auto &[path, data] : these.asKeyValueRange())
-                    server.files["/" + commit + "/mods/" + mod + "/" + path] = data;
-                auto entry = listed(mod, version, these, id);
-                entry["name"] = "<b>" + mod + "</b>";
-                entry["author"] = "<i>Ada</i>";
-                list << entry;
-            }
-            auto newer = listed("newer", version, {{"mod.toml", "text"}}, id);
-            newer["min_cafe"] = "9.0.0";
-            list << newer << listed("elsewhere", version, {{"mod.toml", "text"}}, kFirst);
-            server.files["/index.json"] = index(list);
-        };
-        app.setApplicationVersion("v1.0.0");
-        settings(kSecond);
-        QTest::qWait(100);
-        CHECK(server.requests.isEmpty());
-        // Without the list it says so, and Try again asks once more.
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(find("Could not load the list of mods") && focused() == "Second");
-        publish("1.0.0");
-        press(Qt::Key_Down);
-        CHECK(focused() == "Try again");
-        press(Qt::Key_Return);
-        CHECK(plain("<b>dials</b>") && find("3 mods for Second. A person checked each one before it was listed."));
-        CHECK(!find("Mod elsewhere") && find("Needs Cafe 9.0.0 or newer"));
-        const auto named = [&](const QString &name) {
-            const std::function<QQuickItem *(QQuickItem *)> look = [&](QQuickItem *from) -> QQuickItem * {
-                if (from->isVisible() && from->property("symbol").isValid() &&
-                    QAccessible::queryAccessibleInterface(from) &&
-                    QAccessible::queryAccessibleInterface(from)->text(QAccessible::Name) == name)
-                    return from;
-                for (QQuickItem *child : from->childItems())
-                    if (QQuickItem *found = look(child)) return found;
-                return nullptr;
-            };
-            return look(view->contentItem());
-        };
-        CHECK(!named("Install Mod newer")->isEnabled());
-        // Down goes from mod to mod and Right along its buttons, all on screen, at each size and in both modes.
-        // Left is the way out.
-        const auto mode = preferences->values().value("mode");
-        for (const QSize size : {QSize(760, 480), QSize(960, 636)})
-            for (const int dark : {0, 1}) {
-                preferences->set("mode", dark);
-                window.resize(size);
-                press(Qt::Key_Back);
-                CHECK(focused() == "Find mods");
-                press(Qt::Key_Return);
-                CHECK(focused() == "Second" && named("Install <b>dials</b>") &&
-                      named("Install <b>dials</b>")->isEnabled());
-                QStringList walked;
-                for (const Qt::Key key : {Qt::Key_Down, Qt::Key_Right, Qt::Key_Down, Qt::Key_Left, Qt::Key_Down}) {
-                    press(key);
-                    QTest::qWait(50);
-                    QQuickItem *item = view->activeFocusItem();
-                    walked << QAccessible::queryAccessibleInterface(item)->text(QAccessible::Name);
-                    const QRectF box = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
-                    if (!QRectF(0, 0, size.width(), size.height()).contains(box))
-                        qFatal("%s is off screen", qPrintable(walked.last()));
-                }
-                CHECK(walked == QStringList{"Details of <b>dials</b>", "Install <b>dials</b>", "Install <b>shelves</b>",
-                                            "Details of <b>shelves</b>", "Details of Mod newer"});
-                press(Qt::Key_Left);
-                CHECK(inSidebar());
-                press(Qt::Key_Right);
-                CHECK(focused() == "Second");
-            }
-        preferences->set("mode", mode);
-        window.resize(1280, 720);
-        // The details, with a link to the source.
-        named("Details of <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(plain("<i>Ada</i>") && find("hud") && find("300.1 kB, 2 files"));
-        QDesktopServices::setUrlHandler("https", &browser, "open");
-        click(find("example.com/"));
-        CHECK(browser.opened == QUrl("https://example.com/"));
-        QDesktopServices::unsetUrlHandler("https");
-        // Installing keeps the focus near, and the mod is on.
-        named("Install <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        const auto has = [&](const QString &mod, const QString &version) {
-            for (const auto &item : mods->modsForTitle(kSecond))
-                if (item.toMap()["package"] == mod)
-                    return item.toMap()["version"] == version && item.toMap()["enabled"].toBool();
-            return false;
-        };
-        CHECK(has("dials", "1.0.0") && find("Installed") && !named("Install <b>dials</b>") &&
-              focused() == "Hide details");
-        // B goes back to the button that opened the page.
-        press(Qt::Key_Back);
-        CHECK(focused() == "Find mods" && find("Game settings") && find("dials"));
-        // The next version is an update. Cancel stops its download and takes nothing away.
-        publish("1.10.0");
-        press(Qt::Key_Return);
-        CHECK(find("Words. Version 1.10.0, you have 1.0.0"));
-        server.silent = true;
-        named("Update <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(catalog->received() > 0 && named("Cancel <b>dials</b>") && !named("Install <b>shelves</b>")->isEnabled());
-        CHECK(focused() == "Cancel");
-        press(Qt::Key_Return);
-        CHECK(catalog->installing().isEmpty() && focused() == "Update" && has("dials", "1.0.0"));
-        // A download goes on while another page is open, which then says how it went.
-        press(Qt::Key_Return);
-        CHECK(catalog->received() > 0);
-        open(3);
-        CHECK(catalog->installing() == "dials");
-        server.release();
-        CHECK(has("dials", "1.10.0") &&
-              find("Replaced dials 1.0.0 with 1.10.0. The old mod.toml is now mod.toml.previous"));
-        // The page of another game shows that a download goes on, and can stop it.
-        server.silent = true;
-        settings(kSecond);
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled() == false);
-        server.release();
-        CHECK(named("Install <b>shelves</b>")->isEnabled());
-        server.silent = true;
-        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(catalog->received() > 0);
-        settings(kFirst);
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(find("A mod for another game is downloading. You can install one here after it."));
-        CHECK(named("Install Mod elsewhere") && !named("Install Mod elsewhere")->isEnabled());
-        press(Qt::Key_Down);
-        CHECK(focused() == "Cancel");
-        press(Qt::Key_Return);
-        CHECK(catalog->installing().isEmpty() && focused() == "Details" && named("Install Mod elsewhere")->isEnabled());
-        server.release();
-        press(Qt::Key_Back);
-        // Without a connection the earlier list stays, with a way to try again. A damaged entry is counted.
-        const QByteArray good = server.files["/index.json"];
-        server.files["/index.json"] = QByteArray(good).replace("\"newer\"", "\"NEWER\"");
-        server.status = 500;
-        settings(kSecond);
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(find("The mods are not available right now. Try again later. This is the list from before.") &&
-              find("Mod newer"));
-        server.status = 200;
-        press(Qt::Key_Down);
-        CHECK(focused() == "Try again");
-        press(Qt::Key_Return);
-        CHECK(focused() == "Details" && !find("Try again") && !find("Mod newer") &&
-              find("1 mod in the list is damaged and not shown. The list is for all games."));
-        server.files["/index.json"] = good;
-        press(Qt::Key_Back);
-        // A download from the earlier list says how it went, beside why the list is old.
-        server.status = 500;
-        press(Qt::Key_Return);
-        const char *old = "The mods are not available right now. Try again later. This is the list from before.";
-        CHECK(find(old) && named("Install <b>shelves</b>"));
-        server.status = 200;
-        const auto kept = server.files.take("/" + commit + "/mods/shelves/content/data");
-        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(find("The mods are not available right now. Try again later.") && find(old) &&
-              find("Try again")->isEnabled());
-        server.files["/" + commit + "/mods/shelves/content/data"] = kept;
-        // Another game's page does not show that error. Its focus stays on the page when the other download ends.
-        server.silent = true;
-        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(catalog->received() > 0);
-        settings(kFirst);
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(find("A mod for another game is downloading. You can install one here after it.") &&
-              !find("Try again")->isEnabled());
-        named("Cancel the download of the other mod")->forceActiveFocus(Qt::TabFocusReason);
-        server.files["/" + commit + "/mods/shelves/mod.toml"] = "damaged";
-        for (auto &[socket, rest] : server.held) rest.fill('?');
-        server.release();
-        CHECK(catalog->installing().isEmpty() && focused() == "Details" && !find("Try again later."));
-        CHECK(catalog->failedId() == "shelves" && !find(catalog->error() + "."));
-        press(Qt::Key_Back);
-        publish("1.10.0");
-        // Its own page takes the focus from a Cancel that is gone.
-        settings(kSecond);
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled());
-        server.silent = true;
-        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(catalog->received() > 0);
-        press(Qt::Key_Back);
-        press(Qt::Key_Return);
-        named("Cancel <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        server.release();
-        CHECK(has("shelves", "1.10.0") && focused() == "Details");
-        CHECK(mods->removeMod("shelves"));
-        press(Qt::Key_Back);
-        // A storage task ends it.
-        write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
-        settings(kSecond);
-        find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled());
-        server.silent = true;
-        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(catalog->received() > 0);
-        write(base + "/hold", "");
-        write(base + "/repo/target/release/rpxrecomp",
-              ("#!/bin/sh\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
-        nand->rebuildTitle(kSecond, "Second");
-        nand->showProgress();
-        CHECK(nand->busy() && catalog->installing().isEmpty() && !has("shelves", "1.10.0"));
-        CHECK(find("Stopped the download of a mod"));
-        CHECK(find("You can install mods when the current task finishes.") &&
-              !named("Install <b>shelves</b>")->isEnabled());
-        QFile::remove(base + "/hold");
-        CHECK(!nand->busy());
-        press(Qt::Key_Escape);
-        server.silent = false;
-        // A server that fails afterwards is named on the page.
-        CHECK(named("Install <b>shelves</b>")->isEnabled());
-        server.status = 500;
-        named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
-        press(Qt::Key_Return);
-        CHECK(find("The mods are not available right now. Try again later.") && focused() == "Install");
-        press(Qt::Key_Escape);
-        CHECK(focused() == "Find mods" && mods->removeMod("dials"));
-        app.setApplicationVersion("1a2b3c4d");
+}
+
+void WindowTest::publish(const QString &version) {
+    Server &server = catalogServer();
+    const QString id = kSecond;
+    const auto files = [&](const QString &mod, const QString &version) {
+        return Files{{"mod.toml", manifest(mod, version, "name = \"" + mod.toUtf8() + "\"\n", id)},
+                     {"content/data", QByteArray(300'000, 'x')}};
+    };
+    QJsonArray list;
+    for (const QString mod : {"dials", "shelves"}) {
+        const Files these = files(mod, version);
+        for (const auto &[path, data] : these.asKeyValueRange())
+            server.files["/" + commit + "/mods/" + mod + "/" + path] = data;
+        auto entry = listed(mod, version, these, id);
+        entry["name"] = "<b>" + mod + "</b>";
+        entry["author"] = "<i>Ada</i>";
+        list << entry;
     }
-    // Names from titles and mods are shown as they are, never read as markup. An image in one would be fetched.
-    {
-        const QByteArray marked = (base + "/meta/3").toUtf8();
-        write(marked + "/meta.xml", "<menu><longname_en>&lt;b&gt;Name&lt;/b&gt;</longname_en>"
-                                    "<product_code>&lt;b&gt;Code&lt;/b&gt;</product_code></menu>");
-        const CafeUiTitle renamed[] = {titles[0], {0x0005000010000002, marked.constData(), ""}};
-        const QString name = "<b>Name</b>";
-        write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
-        TitleLibrary::setTitles(renamed, 2);
-        settings(kSecond, 3);
-        CHECK(plain("<b>Code</b>"));
-        session->missing(0x0005000010000002, false);
-        CHECK(plain(name));
-        settings(kSecond);
-        write(base + "/marked/mod.toml",
-              QByteArray("[mod]\nname = \"<b>Mod</b>\"\ntitle_ids = [\"") + kSecond + "\"]\n");
-        CHECK(mods->importMod(base + "/marked"));
-        QTest::qWait(50);
-        CHECK(plain("<b>Mod</b>"));
-        write(base + "/versioned/mod.toml",
-              QByteArray("[mod]\nid = \"versioned\"\nversion = \"1.2.0\"\ntitle_ids = [\"") + kSecond + "\"]\n");
-        CHECK(mods->importMod(base + "/versioned"));
-        QTest::qWait(50);
-        CHECK(find("Version 1.2.0. Changes nothing"));
-        // A mod for another program says that it is not used.
-        const QByteArray hash(64, 'a'), foreign(64, 'b');
-        write(base + "/foreign/mod.toml",
-              QByteArray("[mod]\nprograms = [\"") + foreign + "\"]\ntitle_ids = [\"" + kSecond + "\"]\n");
-        write(base + "/bundles/" + kSecond + "/game.so", "");
-        write(base + "/bundles/" + kSecond + "/game.sources", hash + "  /game.rpx\n");
-        qputenv("CAFE_PACKAGE_ROOT", base.toUtf8());
-        qputenv("CAFE_BUILD_ROOT", base.toUtf8());
-        CHECK(mods->importMod(base + "/foreign"));
-        QTest::qWait(50);
-        CHECK(find("Made for another version of this game, so it is not used. Changes nothing"));
-        qunsetenv("CAFE_PACKAGE_ROOT");
-        qunsetenv("CAFE_BUILD_ROOT");
-        CHECK(mods->removeMod("foreign"));
-        // Turning on native code asks first, and the answer at hand leaves it off.
-        write(base + "/plugged/mod.toml",
-              QByteArray("[mod]\nname = \"Plugged\"\nplugin = \"p.so\"\ntitle_ids = [\"") + kSecond + "\"]\n");
-        write(base + "/plugged/p.so", "code");
-        CHECK(mods->importMod(base + "/plugged"));
-        const auto plugged = [&] {
-            for (const auto &item : mods->modsForTitle(kSecond))
-                if (item.toMap()["id"] == "plugged") return item.toMap()["enabled"].toBool();
-            return true;
-        };
-        for (const bool confirm : {false, true}) {
-            QTest::qWait(50);
-            with("label", "Plugged")->forceActiveFocus(Qt::TabFocusReason);
+    auto newer = listed("newer", version, {{"mod.toml", "text"}}, id);
+    newer["min_cafe"] = "9.0.0";
+    list << newer << listed("elsewhere", version, {{"mod.toml", "text"}}, kFirst);
+    server.files["/index.json"] = index(list);
+}
+
+// Find mods lists the catalog's mods for the game, and is what connects to it.
+void WindowTest::catalogBrowse() {
+    Server &server = catalogServer();
+    catalog = window.engine()->singletonInstance<ModCatalog *>("Cafe.Ui", "ModCatalog");
+    app.setApplicationVersion("v1.0.0");
+    settings(kSecond);
+    QTest::qWait(100);
+    CHECK(server.requests.isEmpty());
+    // Without the list it says so, and Try again asks once more.
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("Could not load the list of mods") && focused() == "Second");
+    publish("1.0.0");
+    press(Qt::Key_Down);
+    CHECK(focused() == "Try again");
+    press(Qt::Key_Return);
+    CHECK(plain("<b>dials</b>") && find("3 mods for Second. A person checked each one before it was listed."));
+    CHECK(!find("Mod elsewhere") && find("Needs Cafe 9.0.0 or newer"));
+    CHECK(!named("Install Mod newer")->isEnabled());
+    // Down goes from mod to mod and Right along its buttons, all on screen, at each size and in both modes.
+    // Left is the way out.
+    const auto mode = preferences->values().value("mode");
+    for (const QSize size : {QSize(760, 480), QSize(960, 636)})
+        for (const int dark : {0, 1}) {
+            preferences->set("mode", dark);
+            window.resize(size);
+            press(Qt::Key_Back);
+            CHECK(focused() == "Find mods");
             press(Qt::Key_Return);
-            CHECK(find("Turn on Plugged?") && focused() == "Leave off" && !plugged());
-            if (confirm) press(Qt::Key_Right);
-            press(Qt::Key_Return);
-            CHECK(!find("Turn on Plugged?") && plugged() == confirm);
+            CHECK(focused() == "Second" && named("Install <b>dials</b>") && named("Install <b>dials</b>")->isEnabled());
+            QStringList walked;
+            for (const Qt::Key key : {Qt::Key_Down, Qt::Key_Right, Qt::Key_Down, Qt::Key_Left, Qt::Key_Down}) {
+                press(key);
+                QTest::qWait(50);
+                QQuickItem *item = view->activeFocusItem();
+                walked << QAccessible::queryAccessibleInterface(item)->text(QAccessible::Name);
+                const QRectF box = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+                if (!QRectF(0, 0, size.width(), size.height()).contains(box))
+                    qFatal("%s is off screen", qPrintable(walked.last()));
+            }
+            CHECK(walked == QStringList{"Details of <b>dials</b>", "Install <b>dials</b>", "Install <b>shelves</b>",
+                                        "Details of <b>shelves</b>", "Details of Mod newer"});
+            press(Qt::Key_Left);
+            CHECK(inSidebar());
+            press(Qt::Key_Right);
+            CHECK(focused() == "Second");
         }
-        // Turning it off does not.
+    preferences->set("mode", mode);
+    window.resize(1280, 720);
+}
+
+QQuickItem *WindowTest::named(const QString &name) {
+    const std::function<QQuickItem *(QQuickItem *)> look = [&](QQuickItem *from) -> QQuickItem * {
+        if (from->isVisible() && from->property("symbol").isValid() && QAccessible::queryAccessibleInterface(from) &&
+            QAccessible::queryAccessibleInterface(from)->text(QAccessible::Name) == name)
+            return from;
+        for (QQuickItem *child : from->childItems())
+            if (QQuickItem *found = look(child)) return found;
+        return nullptr;
+    };
+    return look(view->contentItem());
+}
+
+void WindowTest::catalogInstall() {
+    Server &server = catalogServer();
+    // The details, with a link to the source.
+    named("Details of <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(plain("<i>Ada</i>") && find("hud") && find("300.1 kB, 2 files"));
+    QDesktopServices::setUrlHandler("https", &browser, "open");
+    click(find("example.com/"));
+    CHECK(browser.opened == QUrl("https://example.com/"));
+    QDesktopServices::unsetUrlHandler("https");
+    // Installing keeps the focus near, and the mod is on.
+    named("Install <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(has("dials", "1.0.0") && find("Installed") && !named("Install <b>dials</b>") && focused() == "Hide details");
+    // B goes back to the button that opened the page.
+    press(Qt::Key_Back);
+    CHECK(focused() == "Find mods" && find("Game settings") && find("dials"));
+    // The next version is an update. Cancel stops its download and takes nothing away.
+    publish("1.10.0");
+    press(Qt::Key_Return);
+    CHECK(find("Words. Version 1.10.0, you have 1.0.0"));
+    server.silent = true;
+    named("Update <b>dials</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(catalog->received() > 0 && named("Cancel <b>dials</b>") && !named("Install <b>shelves</b>")->isEnabled());
+    CHECK(focused() == "Cancel");
+    press(Qt::Key_Return);
+    CHECK(catalog->installing().isEmpty() && focused() == "Update" && has("dials", "1.0.0"));
+    // A download goes on while another page is open, which then says how it went.
+    press(Qt::Key_Return);
+    CHECK(catalog->received() > 0);
+    open(3);
+    CHECK(catalog->installing() == "dials");
+    server.release();
+    CHECK(has("dials", "1.10.0") &&
+          find("Replaced dials 1.0.0 with 1.10.0. The old mod.toml is now mod.toml.previous"));
+    // The page of another game shows that a download goes on, and can stop it.
+    server.silent = true;
+    settings(kSecond);
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled() == false);
+    server.release();
+    CHECK(named("Install <b>shelves</b>")->isEnabled());
+    server.silent = true;
+    named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(catalog->received() > 0);
+    settings(kFirst);
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("A mod for another game is downloading. You can install one here after it."));
+    CHECK(named("Install Mod elsewhere") && !named("Install Mod elsewhere")->isEnabled());
+    press(Qt::Key_Down);
+    CHECK(focused() == "Cancel");
+    press(Qt::Key_Return);
+    CHECK(catalog->installing().isEmpty() && focused() == "Details" && named("Install Mod elsewhere")->isEnabled());
+    server.release();
+    press(Qt::Key_Back);
+}
+
+bool WindowTest::has(const QString &mod, const QString &version) {
+    for (const auto &item : mods->modsForTitle(kSecond))
+        if (item.toMap()["package"] == mod)
+            return item.toMap()["version"] == version && item.toMap()["enabled"].toBool();
+    return false;
+}
+
+void WindowTest::catalogErrors() {
+    Server &server = catalogServer();
+    // Without a connection the earlier list stays, with a way to try again. A damaged entry is counted.
+    const QByteArray good = server.files["/index.json"];
+    server.files["/index.json"] = QByteArray(good).replace("\"newer\"", "\"NEWER\"");
+    server.status = 500;
+    settings(kSecond);
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("The mods are not available right now. Try again later. This is the list from before.") &&
+          find("Mod newer"));
+    server.status = 200;
+    press(Qt::Key_Down);
+    CHECK(focused() == "Try again");
+    press(Qt::Key_Return);
+    CHECK(focused() == "Details" && !find("Try again") && !find("Mod newer") &&
+          find("1 mod in the list is damaged and not shown. The list is for all games."));
+    server.files["/index.json"] = good;
+    press(Qt::Key_Back);
+    // A download from the earlier list says how it went, beside why the list is old.
+    server.status = 500;
+    press(Qt::Key_Return);
+    const char *old = "The mods are not available right now. Try again later. This is the list from before.";
+    CHECK(find(old) && named("Install <b>shelves</b>"));
+    server.status = 200;
+    const auto kept = server.files.take("/" + commit + "/mods/shelves/content/data");
+    named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("The mods are not available right now. Try again later.") && find(old) &&
+          find("Try again")->isEnabled());
+    server.files["/" + commit + "/mods/shelves/content/data"] = kept;
+    // Another game's page does not show that error. Its focus stays on the page when the other download ends.
+    server.silent = true;
+    named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(catalog->received() > 0);
+    settings(kFirst);
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("A mod for another game is downloading. You can install one here after it.") &&
+          !find("Try again")->isEnabled());
+    named("Cancel the download of the other mod")->forceActiveFocus(Qt::TabFocusReason);
+    server.files["/" + commit + "/mods/shelves/mod.toml"] = "damaged";
+    for (auto &[socket, rest] : server.held) rest.fill('?');
+    server.release();
+    CHECK(catalog->installing().isEmpty() && focused() == "Details" && !find("Try again later."));
+    CHECK(catalog->failedId() == "shelves" && !find(catalog->error() + "."));
+    press(Qt::Key_Back);
+    publish("1.10.0");
+    // Its own page takes the focus from a Cancel that is gone.
+    settings(kSecond);
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled());
+    server.silent = true;
+    named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(catalog->received() > 0);
+    press(Qt::Key_Back);
+    press(Qt::Key_Return);
+    named("Cancel <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    server.release();
+    CHECK(has("shelves", "1.10.0") && focused() == "Details");
+    CHECK(mods->removeMod("shelves"));
+    press(Qt::Key_Back);
+}
+
+void WindowTest::catalogStorageTask() {
+    Server &server = catalogServer();
+    // A storage task ends it.
+    write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
+    settings(kSecond);
+    find("Find mods")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(named("Install <b>shelves</b>") && named("Install <b>shelves</b>")->isEnabled());
+    server.silent = true;
+    named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(catalog->received() > 0);
+    write(base + "/hold", "");
+    write(base + "/repo/target/release/rpxrecomp",
+          ("#!/bin/sh\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n").toUtf8(), true);
+    nand->rebuildTitle(kSecond, "Second");
+    nand->showProgress();
+    CHECK(nand->busy() && catalog->installing().isEmpty() && !has("shelves", "1.10.0"));
+    CHECK(find("Stopped the download of a mod"));
+    CHECK(find("You can install mods when the current task finishes.") &&
+          !named("Install <b>shelves</b>")->isEnabled());
+    QFile::remove(base + "/hold");
+    CHECK(!nand->busy());
+    press(Qt::Key_Escape);
+    server.silent = false;
+    // A server that fails afterwards is named on the page.
+    CHECK(named("Install <b>shelves</b>")->isEnabled());
+    server.status = 500;
+    named("Install <b>shelves</b>")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(find("The mods are not available right now. Try again later.") && focused() == "Install");
+    press(Qt::Key_Escape);
+    CHECK(focused() == "Find mods" && mods->removeMod("dials"));
+    app.setApplicationVersion("1a2b3c4d");
+}
+
+// Names from titles and mods are shown as they are, never read as markup. An image in one would be fetched.
+void WindowTest::namesAsTheyAre() {
+    marked = (base + "/meta/3").toUtf8();
+    write(marked + "/meta.xml", "<menu><longname_en>&lt;b&gt;Name&lt;/b&gt;</longname_en>"
+                                "<product_code>&lt;b&gt;Code&lt;/b&gt;</product_code></menu>");
+    renamed[0] = titles[0], renamed[1] = {0x0005000010000002, marked.constData(), ""};
+    write(base + "/nand/mlc/usr/title/00050000/10000002/code/app.xml", "<app/>");
+    TitleLibrary::setTitles(renamed, 2);
+    settings(kSecond, 3);
+    CHECK(plain("<b>Code</b>"));
+    session->missing(0x0005000010000002, false);
+    CHECK(plain(markedName));
+    settings(kSecond);
+    write(base + "/marked/mod.toml", QByteArray("[mod]\nname = \"<b>Mod</b>\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+    CHECK(mods->importMod(base + "/marked"));
+    QTest::qWait(50);
+    CHECK(plain("<b>Mod</b>"));
+    write(base + "/versioned/mod.toml",
+          QByteArray("[mod]\nid = \"versioned\"\nversion = \"1.2.0\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+    CHECK(mods->importMod(base + "/versioned"));
+    QTest::qWait(50);
+    CHECK(find("Version 1.2.0. Changes nothing"));
+    // A mod for another program says that it is not used.
+    const QByteArray hash(64, 'a'), foreign(64, 'b');
+    write(base + "/foreign/mod.toml",
+          QByteArray("[mod]\nprograms = [\"") + foreign + "\"]\ntitle_ids = [\"" + kSecond + "\"]\n");
+    write(base + "/bundles/" + kSecond + "/game.so", "");
+    write(base + "/bundles/" + kSecond + "/game.sources", hash + "  /game.rpx\n");
+    qputenv("CAFE_PACKAGE_ROOT", base.toUtf8());
+    qputenv("CAFE_BUILD_ROOT", base.toUtf8());
+    CHECK(mods->importMod(base + "/foreign"));
+    QTest::qWait(50);
+    CHECK(find("Made for another version of this game, so it is not used. Changes nothing"));
+    qunsetenv("CAFE_PACKAGE_ROOT");
+    qunsetenv("CAFE_BUILD_ROOT");
+    CHECK(mods->removeMod("foreign"));
+}
+
+void WindowTest::nativeCodeMod() {
+    // Turning on native code asks first, and the answer at hand leaves it off.
+    write(base + "/plugged/mod.toml",
+          QByteArray("[mod]\nname = \"Plugged\"\nplugin = \"p.so\"\ntitle_ids = [\"") + kSecond + "\"]\n");
+    write(base + "/plugged/p.so", "code");
+    CHECK(mods->importMod(base + "/plugged"));
+    const auto plugged = [&] {
+        for (const auto &item : mods->modsForTitle(kSecond))
+            if (item.toMap()["id"] == "plugged") return item.toMap()["enabled"].toBool();
+        return true;
+    };
+    for (const bool accept : {false, true}) {
         QTest::qWait(50);
         with("label", "Plugged")->forceActiveFocus(Qt::TabFocusReason);
         press(Qt::Key_Return);
-        CHECK(!find("Turn on Plugged?") && !plugged());
-        // The presets of a Cemu pack are options under it. A choice keeps the focus while others come and go.
-        {
-            QByteArray rules =
-                QByteArray("[Definition]\nname = Pack\ntitleIds = ") + kSecond +
-                "\nversion = 6\n[Default]\n$fps = 60\n$mode = 0\n"
-                "[Preset]\nname = Normal\ncategory = Mode\n[Preset]\nname = Advanced\ncategory = Mode\n$mode = 1\n"
-                "[Preset]\nname = <b>60</b>\ncategory = Limit\ncondition = $mode == 0\n[Preset]\nname = 30\ncategory = Limit\ncondition = $mode == 0\n$fps = 30\n";
-            const auto pack = [&](const QString &folder, const QByteArray &text) {
-                write(base + "/" + folder + "/rules.txt", text);
-                write(base + "/" + folder + "/patch_a.asm", "[p]\nmoduleMatches=0\n0x1000 = .int $fps\n");
-                CHECK(mods->importMod(base + "/" + folder));
-            };
-            const auto chosen = [&](int option) {
-                return with("label", QString(option ? "Limit" : "Mode") + " of Pack");
-            };
-            pack("pack", rules);
-            mods->clearRebuildNeeded("");
-            CHECK(chosen(0) && chosen(1) && plain("<b>60</b> (default)") && !find("Reset to defaults") &&
-                  !find("Needs compiling again"));
-            CHECK(find("1 code patch. A change needs compiling again"));
-            chosen(1)->forceActiveFocus(Qt::TabFocusReason);
-            press(Qt::Key_Right);
-            CHECK(find("30") && find("Reset to defaults") && find("Needs compiling again") && find("Compile") &&
-                  chosen(1)->hasActiveFocus());
-            press(Qt::Key_Left);
-            CHECK(plain("<b>60</b> (default)") && !find("Reset to defaults") && !find("Needs compiling again") &&
-                  chosen(1)->hasActiveFocus());
-            // Pressing it opens the list, and the way up leads to the option above.
-            press(Qt::Key_Return);
-            press(Qt::Key_Down);
-            press(Qt::Key_Return);
-            CHECK(find("30") && chosen(1)->hasActiveFocus());
-            press(Qt::Key_Up);
-            CHECK(chosen(0)->hasActiveFocus());
-            press(Qt::Key_Right);
-            CHECK(find("Advanced") && !chosen(1) && chosen(0)->hasActiveFocus());
-            press(Qt::Key_Down);
-            CHECK(focused() == "Reset to defaults");
-            press(Qt::Key_Return);
-            CHECK(find("Normal (default)") && chosen(1) && !find("Reset to defaults") &&
-                  !find("Needs compiling again"));
-            CHECK(with("label", "Pack")->hasActiveFocus());
-            // Many options start folded.
-            for (const char *name : {"One", "Two", "Three"})
-                rules += QByteArray("[Preset]\nname = A\ncategory = ") + name +
-                         "\n[Preset]\nname = B\ncategory = " + name + "\n";
-            CHECK(mods->removeMod("pack"));
-            pack("pack", rules);
-            CHECK(find("5 options") && !chosen(0));
-            find("5 options")->forceActiveFocus(Qt::TabFocusReason);
-            press(Qt::Key_Return);
-            CHECK(chosen(0) && with("label", "Three of Pack") && focused() == "5 options");
-            press(Qt::Key_Down);
-            press(Qt::Key_Down);
-            press(Qt::Key_Right);
-            CHECK(find("5 options, 1 changed") && chosen(1)->hasActiveFocus());
-            // Down goes along all of them, on screen, at each size and in both modes.
-            const auto mode = preferences->values().value("mode");
-            for (const QSize size : {QSize(760, 480), QSize(960, 636)})
-                for (const int dark : {0, 1}) {
-                    preferences->set("mode", dark);
-                    window.resize(size);
-                    CHECK(QTest::qWaitFor([&] { return window.rootObject()->size() == size; }));
-                    settle();
-                    find("5 options, 1 changed")->forceActiveFocus(Qt::TabFocusReason);
-                    for (const char *label : {"Mode of Pack", "Limit of Pack", "One of Pack", "Two of Pack",
-                                              "Three of Pack", "Reset to defaults"}) {
-                        press(Qt::Key_Down);
-                        QTest::qWait(50);
-                        QQuickItem *item = view->activeFocusItem();
-                        CHECK(focused() == label || with("label", label) == item);
-                        CHECK(QRectF(QPointF(), size)
-                                  .contains(item->mapRectToScene(QRectF(0, 0, item->width(), item->height()))));
-                    }
-                }
-            preferences->set("mode", mode);
-            window.resize(1280, 720);
-            chosen(1)->forceActiveFocus(Qt::TabFocusReason);
-            // While a game runs they stay as they are.
-            session->launch(kSecond, name);
-            CHECK(!chosen(1)->isEnabled());
-            end({});
-            CHECK(chosen(1)->isEnabled() && mods->removeMod("pack"));
+        CHECK(find("Turn on Plugged?") && focused() == "Leave off" && !plugged());
+        if (accept) press(Qt::Key_Right);
+        press(Qt::Key_Return);
+        CHECK(!find("Turn on Plugged?") && plugged() == accept);
+    }
+    // Turning it off does not.
+    QTest::qWait(50);
+    with("label", "Plugged")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(!find("Turn on Plugged?") && !plugged());
+}
+
+void WindowTest::cemuPackOptions() {
+    // The presets of a Cemu pack are options under it. A choice keeps the focus while others come and go.
+    QByteArray rules =
+        QByteArray("[Definition]\nname = Pack\ntitleIds = ") + kSecond +
+        "\nversion = 6\n[Default]\n$fps = 60\n$mode = 0\n"
+        "[Preset]\nname = Normal\ncategory = Mode\n[Preset]\nname = Advanced\ncategory = Mode\n$mode = 1\n"
+        "[Preset]\nname = <b>60</b>\ncategory = Limit\ncondition = $mode == 0\n[Preset]\nname = 30\ncategory = Limit\ncondition = $mode == 0\n$fps = 30\n";
+    const auto pack = [&](const QString &folder, const QByteArray &text) {
+        write(base + "/" + folder + "/rules.txt", text);
+        write(base + "/" + folder + "/patch_a.asm", "[p]\nmoduleMatches=0\n0x1000 = .int $fps\n");
+        CHECK(mods->importMod(base + "/" + folder));
+    };
+    const auto chosen = [&](int option) { return with("label", QString(option ? "Limit" : "Mode") + " of Pack"); };
+    pack("pack", rules);
+    mods->clearRebuildNeeded("");
+    CHECK(chosen(0) && chosen(1) && plain("<b>60</b> (default)") && !find("Reset to defaults") &&
+          !find("Needs compiling again"));
+    CHECK(find("1 code patch. A change needs compiling again"));
+    chosen(1)->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Right);
+    CHECK(find("30") && find("Reset to defaults") && find("Needs compiling again") && find("Compile") &&
+          chosen(1)->hasActiveFocus());
+    press(Qt::Key_Left);
+    CHECK(plain("<b>60</b> (default)") && !find("Reset to defaults") && !find("Needs compiling again") &&
+          chosen(1)->hasActiveFocus());
+    // Pressing it opens the list, and the way up leads to the option above.
+    press(Qt::Key_Return);
+    press(Qt::Key_Down);
+    press(Qt::Key_Return);
+    CHECK(find("30") && chosen(1)->hasActiveFocus());
+    press(Qt::Key_Up);
+    CHECK(chosen(0)->hasActiveFocus());
+    press(Qt::Key_Right);
+    CHECK(find("Advanced") && !chosen(1) && chosen(0)->hasActiveFocus());
+    press(Qt::Key_Down);
+    CHECK(focused() == "Reset to defaults");
+    press(Qt::Key_Return);
+    CHECK(find("Normal (default)") && chosen(1) && !find("Reset to defaults") && !find("Needs compiling again"));
+    CHECK(with("label", "Pack")->hasActiveFocus());
+    // Many options start folded.
+    for (const char *name : {"One", "Two", "Three"})
+        rules +=
+            QByteArray("[Preset]\nname = A\ncategory = ") + name + "\n[Preset]\nname = B\ncategory = " + name + "\n";
+    CHECK(mods->removeMod("pack"));
+    pack("pack", rules);
+    CHECK(find("5 options") && !chosen(0));
+    find("5 options")->forceActiveFocus(Qt::TabFocusReason);
+    press(Qt::Key_Return);
+    CHECK(chosen(0) && with("label", "Three of Pack") && focused() == "5 options");
+    press(Qt::Key_Down);
+    press(Qt::Key_Down);
+    press(Qt::Key_Right);
+    CHECK(find("5 options, 1 changed") && chosen(1)->hasActiveFocus());
+    // Down goes along all of them, on screen, at each size and in both modes.
+    const auto mode = preferences->values().value("mode");
+    for (const QSize size : {QSize(760, 480), QSize(960, 636)})
+        for (const int dark : {0, 1}) {
+            preferences->set("mode", dark);
+            window.resize(size);
+            CHECK(QTest::qWaitFor([&] { return window.rootObject()->size() == size; }));
+            settle();
+            find("5 options, 1 changed")->forceActiveFocus(Qt::TabFocusReason);
+            for (const char *label : {"Mode of Pack", "Limit of Pack", "One of Pack", "Two of Pack", "Three of Pack",
+                                      "Reset to defaults"}) {
+                press(Qt::Key_Down);
+                QTest::qWait(50);
+                QQuickItem *item = view->activeFocusItem();
+                CHECK(focused() == label || with("label", label) == item);
+                CHECK(QRectF(QPointF(), size)
+                          .contains(item->mapRectToScene(QRectF(0, 0, item->width(), item->height()))));
+            }
         }
-        // The page and the popup name the game while it compiles.
-        write(base + "/hold", "");
-        write(base + "/repo/target/release/rpxrecomp",
-              ("#!/bin/sh\necho 'rpx-progress: stage 1 2 game'\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n")
-                  .toUtf8(),
-              true);
-        nand->rebuildTitle(kSecond, name);
-        nand->showProgress();
-        CHECK(find("Step 1 of 2: Compiling " + name) && find("Compiling " + name + "\u2026"));
-        CHECK(plain(name));
-        QFile::remove(base + "/hold");
-        CHECK(!nand->busy());
-        press(Qt::Key_Escape);
-        // A bundle to build again is named on the Storage page.
-        const auto bundles = host.library.bundles;
-        host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
-            static const CafeUiBundle stale[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/title.so", "outdated"}};
-            *list = stale;
-            *count = 1;
-        };
-        NandStore::nameOf = [](const QString &) { return QString("<b>Stale</b>"); };
+    preferences->set("mode", mode);
+    window.resize(1280, 720);
+    chosen(1)->forceActiveFocus(Qt::TabFocusReason);
+    // While a game runs they stay as they are.
+    session->launch(kSecond, markedName);
+    CHECK(!chosen(1)->isEnabled());
+    end({});
+    CHECK(chosen(1)->isEnabled() && mods->removeMod("pack"));
+}
+
+void WindowTest::namesWhileBusy() {
+    // The page and the popup name the game while it compiles.
+    write(base + "/hold", "");
+    write(base + "/repo/target/release/rpxrecomp",
+          ("#!/bin/sh\necho 'rpx-progress: stage 1 2 game'\nwhile [ -e " + base + "/hold ]; do sleep 0.05; done\n")
+              .toUtf8(),
+          true);
+    nand->rebuildTitle(kSecond, markedName);
+    nand->showProgress();
+    CHECK(find("Step 1 of 2: Compiling " + markedName) && find("Compiling " + markedName + "\u2026"));
+    CHECK(plain(markedName));
+    QFile::remove(base + "/hold");
+    CHECK(!nand->busy());
+    press(Qt::Key_Escape);
+    // A bundle to build again is named on the Storage page.
+    const auto bundles = host.library.bundles;
+    host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+        static const CafeUiBundle stale[] = {{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/title.so", "outdated"}};
+        *list = stale;
+        *count = 1;
+    };
+    NandStore::nameOf = [](const QString &) { return QString("<b>Stale</b>"); };
+    nand->recheck();
+    open(2);
+    CHECK(plain("<b>Stale</b>"));
+    host.library.bundles = bundles;
+    NandStore::nameOf = {};
+    nand->recheck();
+    // The running title, also in a library without titles.
+    session->launch(kSecond, markedName);
+    guest->show(true);
+    QTest::qWait(50);
+    press(Qt::Key_Escape);
+    TitleLibrary::setTitles(renamed, 0);
+    open(0);
+    CHECK(plain(markedName));
+    TitleLibrary::setTitles(titles, 2);
+    end({});
+}
+
+// Games that an update of Cafe made outdated: the Library counts them until none is left, and says first when
+// the dump that Cafe's own files are compiled from is missing.
+void WindowTest::outdatedGames() {
+    static std::vector<CafeUiBundle> found;
+    const auto bundles = host.library.bundles;
+    host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
+        *list = found.data(), *count = uint32_t(found.size());
+    };
+    host.library.rescan = [](void *, const CafeUiTitle **, uint32_t *count) { *count = 0; };
+    const CafeUiBundle first{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000001/game.so", "old"},
+        second{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/game.so", "old"},
+        iosu{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, root{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""},
+        oldRoot{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", "old"};
+    for (const char *low : {"10000001", "10000002"})
+        write(base + "/nand/mlc/usr/title/00050000/" + low + "/code/game.rpx", "rpx");
+    const auto show = [&](std::vector<CafeUiBundle> list) {
+        found = std::move(list);
+        TitleLibrary::reload();
         nand->recheck();
-        open(2);
-        CHECK(plain("<b>Stale</b>"));
-        host.library.bundles = bundles;
-        NandStore::nameOf = {};
-        nand->recheck();
-        // The running title, also in a library without titles.
-        session->launch(kSecond, name);
-        guest->show(true);
-        QTest::qWait(50);
-        press(Qt::Key_Escape);
-        TitleLibrary::setTitles(renamed, 0);
-        open(0);
-        CHECK(plain(name));
-        TitleLibrary::setTitles(titles, 2);
-        end({});
-    }
-    // Games that an update of Cafe made outdated: the Library counts them until none is left, and says first when
-    // the dump that Cafe's own files are compiled from is missing.
-    {
-        static std::vector<CafeUiBundle> found;
-        const auto bundles = host.library.bundles;
-        host.library.bundles = [](void *, const CafeUiBundle **list, uint32_t *count) {
-            *list = found.data(), *count = uint32_t(found.size());
-        };
-        host.library.rescan = [](void *, const CafeUiTitle **, uint32_t *count) { *count = 0; };
-        const CafeUiBundle first{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000001/game.so", "old"},
-            second{CAFE_UI_BUNDLE_TITLE, 0, "/b/0005000010000002/game.so", "old"},
-            iosu{CAFE_UI_BUNDLE_IOSU, 0, "/iosu/iosu.so", ""}, root{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", ""},
-            oldRoot{CAFE_UI_BUNDLE_ROOT, 0, "/root/root.so", "old"};
-        for (const char *low : {"10000001", "10000002"})
-            write(base + "/nand/mlc/usr/title/00050000/" + low + "/code/game.rpx", "rpx");
-        const auto show = [&](std::vector<CafeUiBundle> list) {
-            found = std::move(list);
-            TitleLibrary::reload();
-            nand->recheck();
-        };
-        const QString kept = nand->dumpsPath();
-        open(0);
-        show({first, second, iosu, root});
-        CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") &&
-              find("Needs compiling again") && find("Play") && find("Play")->isEnabled() && !find("Open Storage"));
-        // Without the dump, but with Cafe's own files ready, the games still compile.
-        nand->setDumpPath(base + "/no dump");
-        CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") &&
-              !find("Open Storage"));
-        show({first, iosu, oldRoot});
-        CHECK(!nand->playBlocked().isEmpty() &&
-              find("1 game needs compiling again before you can play. " + nand->playBlocked() + ".") &&
-              find("Open Storage"));
-        click(find("Open Storage"));
-        CHECK(shell->property("page").toInt() == 2);
-        nand->setDumpPath(kept);
-        show({first, iosu, root});
-        open(0);
-        CHECK(find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
-        // Not now hides it until Cafe restarts.
-        click(find("Not now"));
-        CHECK(!find("Not now") &&
-              !find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
-        preferences->setProperty("setupDismissed", false);
-        CHECK(find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
-        find("Not now")->forceActiveFocus(Qt::TabFocusReason);
-        CHECK(focused() == "Not now");
-        show({iosu, root});
-        CHECK(scrollerOf(window.contentItem())->hasActiveFocus());
-        CHECK(!find("1 game needs compiling again. It compiles when you play it. Your saves stay.") &&
-              find("Not compiled yet"));
-        host.library.bundles = bundles;
-        host.library.rescan = nullptr;
-        TitleLibrary::setTitles(titles, 2);
-        nand->recheck();
-        CHECK(find("Play") && find("Ready to play"));
-    }
+    };
+    const QString kept = nand->dumpsPath();
+    open(0);
+    show({first, second, iosu, root});
+    CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") &&
+          find("Needs compiling again") && find("Play") && find("Play")->isEnabled() && !find("Open Storage"));
+    // Without the dump, but with Cafe's own files ready, the games still compile.
+    nand->setDumpPath(base + "/no dump");
+    CHECK(find("2 games need compiling again. Each one compiles when you play it. Your saves stay.") &&
+          !find("Open Storage"));
+    show({first, iosu, oldRoot});
+    CHECK(!nand->playBlocked().isEmpty() &&
+          find("1 game needs compiling again before you can play. " + nand->playBlocked() + ".") &&
+          find("Open Storage"));
+    click(find("Open Storage"));
+    CHECK(shell->property("page").toInt() == 2);
+    nand->setDumpPath(kept);
+    show({first, iosu, root});
+    open(0);
+    CHECK(find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
+    // Not now hides it until Cafe restarts.
+    click(find("Not now"));
+    CHECK(!find("Not now") && !find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
+    preferences->setProperty("setupDismissed", false);
+    CHECK(find("1 game needs compiling again. It compiles when you play it. Your saves stay."));
+    find("Not now")->forceActiveFocus(Qt::TabFocusReason);
+    CHECK(focused() == "Not now");
+    show({iosu, root});
+    CHECK(scrollerOf(window.contentItem())->hasActiveFocus());
+    CHECK(!find("1 game needs compiling again. It compiles when you play it. Your saves stay.") &&
+          find("Not compiled yet"));
+    host.library.bundles = bundles;
+    host.library.rescan = nullptr;
+    TitleLibrary::setTitles(titles, 2);
+    nand->recheck();
+    CHECK(find("Play") && find("Ready to play"));
+}
+
+void WindowTest::closing() {
     // With nothing to lose the window closes and Cafe quits.
     CHECK(quits == 1);
     window.close();
@@ -2944,6 +3199,78 @@ int main(int argc, char **argv) {
     window.close();
     CHECK(!window.isVisible() && quits == 2);
     nand->cancel();
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    WindowTest test(argc, argv);
+    if (!test.start()) return 1;
+    // The sections share one window and each goes on where the one before it left off, so they run only all of
+    // them, in this order.
+    const struct {
+        const char *name;
+        void (WindowTest::*run)();
+    } sections[] = {
+        {"library icons", &WindowTest::libraryIcons},
+        {"key binding", &WindowTest::keyBinding},
+        {"controller settings", &WindowTest::controllerSettings},
+        {"controller buttons", &WindowTest::controllerButtons},
+        {"controller models", &WindowTest::controllerModels},
+        {"sliders and held keys", &WindowTest::slidersAndHeldKeys},
+        {"cache and mod removal", &WindowTest::cacheAndModRemoval},
+        {"unreadable mods folder", &WindowTest::unreadableModsFolder},
+        {"logs", &WindowTest::logView},
+        {"search", &WindowTest::librarySearch},
+        {"library names", &WindowTest::libraryNames},
+        {"starting and canceling", &WindowTest::startAndCancel},
+        {"menu over a game", &WindowTest::menuOverGame},
+        {"another title while one runs", &WindowTest::anotherTitle},
+        {"stopping and quitting", &WindowTest::stopAndQuit},
+        {"long names in a question", &WindowTest::longNames},
+        {"mods while a game runs", &WindowTest::modsWhileRunning},
+        {"save backups", &WindowTest::saveBackups},
+        {"restoring a backup", &WindowTest::restoreBackup},
+        {"game update", &WindowTest::gameUpdate},
+        {"options of one game", &WindowTest::gameOptions},
+        {"rows with a controller", &WindowTest::rowNavigation},
+        {"starting strip and back link", &WindowTest::stripAndBackLink},
+        {"missing HOME Menu", &WindowTest::missingHomeMenu},
+        {"compiling for the running game", &WindowTest::compileRequest},
+        {"shaders of a requested game", &WindowTest::compileShaders},
+        {"request behind another build", &WindowTest::queuedRequest},
+        {"changed game files", &WindowTest::changedFiles},
+        {"crash and refusal", &WindowTest::crashAndRefusal},
+        {"failed starts", &WindowTest::failedStarts},
+        {"save failures", &WindowTest::saveFailures},
+        {"playing during a build", &WindowTest::playDuringBuild},
+        {"GamePad window menu", &WindowTest::gamePadMenu},
+        {"Cafe replaced", &WindowTest::cafeReplaced},
+        {"storage setup", &WindowTest::storageSetup},
+        {"storage verify", &WindowTest::storageVerify},
+        {"console files", &WindowTest::consoleFiles},
+        {"storage reset", &WindowTest::storageReset},
+        {"rows below and overlay", &WindowTest::rowsAndOverlay},
+        {"empty library", &WindowTest::emptyLibrary},
+        {"first setup", &WindowTest::firstSetup},
+        {"dropped files", &WindowTest::droppedFiles},
+        {"quitting during tasks", &WindowTest::quitDuringTasks},
+        {"rebuild for changed mods", &WindowTest::modRebuild},
+        {"browsing the mod catalog", &WindowTest::catalogBrowse},
+        {"installing from the catalog", &WindowTest::catalogInstall},
+        {"catalog errors", &WindowTest::catalogErrors},
+        {"catalog and storage tasks", &WindowTest::catalogStorageTask},
+        {"names shown as they are", &WindowTest::namesAsTheyAre},
+        {"mod with native code", &WindowTest::nativeCodeMod},
+        {"options of a Cemu pack", &WindowTest::cemuPackOptions},
+        {"names while compiling and running", &WindowTest::namesWhileBusy},
+        {"games outdated by an update", &WindowTest::outdatedGames},
+        {"closing the window", &WindowTest::closing},
+    };
+    for (const auto &[name, run] : sections) {
+        currentSection = name;
+        (test.*run)();
+    }
     std::printf("window: ok\n");
     return 0;
 }
