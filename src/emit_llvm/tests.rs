@@ -974,6 +974,27 @@ fn run_random_paired_singles(march: &str) {
         words.push(0x4e800020);
         programs.add(&words);
     }
+    // f4 = f1 op f3 and f2, mtfsb1 of NI or a rounding bit, and the same into f5, which LLVM must not take from f4.
+    for (op, xo) in [
+        (63, 29),
+        (59, 29),
+        (59, 25),
+        (59, 21),
+        (59, 20),
+        (59, 18),
+        (4, 29),
+        (4, 25),
+        (4, 21),
+        (4, 20),
+        (4, 18),
+    ] {
+        let b = if xo == 25 { 0 } else { 3 };
+        let c = if matches!(xo, 25 | 29) { 2 } else { 0 };
+        for bit in 29..32 {
+            let [first, second] = [4, 5].map(|d| x_form(op, d, 1, b, xo) | c << 6);
+            programs.add(&[first, x_form(63, bit, 0, 0, 38), second, 0x4e800020]);
+        }
+    }
     // psq_st f1, 0x10c(r1), 0, qr0; blr
     programs.name(
         "reg_wrap",

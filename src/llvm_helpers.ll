@@ -1,3 +1,5 @@
+; What depends on FPSCR's rounding mode or NI reads inaccessible memory, where LLVM keeps the host's mode. With
+; memory(none), LLVM would reuse a result from before a change of the mode.
 declare double @ir_nan(i32) cold memory(none)
 declare i32 @ir_cut(double) cold memory(none)
 declare void @ir_fpscr(ptr, i32, i32, i32)
@@ -111,7 +113,7 @@ declare double @llvm.arithmetic.fence.f64(double)
 declare double @llvm.fabs.f64(double)
 ; LLVM merges a negation of the result into ARM64's fnmadd, which rounds after negating: wrong when FPSCR
 ; rounds up or down. The fence keeps them apart and costs no instruction.
-define internal double @fused(double %a, double %b, double %c) alwaysinline strictfp memory(none) {
+define internal double @fused(double %a, double %b, double %c) alwaysinline strictfp memory(inaccessiblemem: read) {
   %v = call double @llvm.experimental.constrained.fma.f64(double %a, double %b, double %c, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
   %arm64 = load i1, ptr @arm64
   br i1 %arm64, label %fence, label %done
@@ -474,7 +476,7 @@ fast:
   ret <2 x double> %v
 }
 ; Whether a lane of %v is not the single in %f, so that a store has to cut it.
-define internal i1 @inexact_pair(<2 x double> %v, <2 x float> %f) alwaysinline strictfp memory(none) {
+define internal i1 @inexact_pair(<2 x double> %v, <2 x float> %f) alwaysinline strictfp memory(inaccessiblemem: read) {
   %back = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
   %lanes = fcmp une <2 x double> %back, %v
   %loss = call i1 @either(<2 x i1> %lanes)
