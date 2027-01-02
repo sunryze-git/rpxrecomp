@@ -19,7 +19,9 @@ TESTS = {
 }
 TESTS.update(
     {
+        "tests/behavior/compare_test.py": "check-behavior",
         "tests/bench_monitor_test.py": "check-bench",
+        "tests/bundle_status_test.cpp": "check-compile",
         "tests/check_changed_test.py": "check-changed-select",
         "tests/display_test.cpp": "check-vulkan-hle",
         "tests/shader_hash_test.cpp": "check-shader-hashes",
@@ -29,6 +31,12 @@ TESTS.update(
         "tests/gx2_vk_plan_test.cpp": "check-vulkan-plan",
         "tests/gx2_vk_upload_test.cpp": "check-vulkan-upload",
         "tests/gx2_zero_alloc_test.cpp": "check-vulkan-zero-alloc",
+        "tests/latte_replay_test.cpp": "check-vulkan-replay",
+        "tests/object_cache_test.py": "check-compile",
+        "tests/ppc_diff_test.cpp": "check-ppc-diff",
+        "tests/ppc_helpers_test.cpp": "check-ppc-helpers",
+        "tests/render_lock_test.cpp": "check-surface",
+        "tests/windows_test.py": "check-windows",
         "tests/gx2_vk_prewarm_test.py": "check-vulkan-raster",
         "tests/gx2_vk_validation_test.py": "check-vulkan",
         "tests/fsa_race_test.cpp": "check-fsa-races",
@@ -39,10 +47,26 @@ TESTS.update(
 for target, names in {
     "check-ui": "buildprogress consolestore crashreport discord guestview label nandstore preferences "
     "session titles ui_logs window",
-    "check-latte": "latte latte_tcl",
+    "check-units": "audio bsp clock coreinit crash crypto gamepad geometry ios iosu isolation kernel logs nand "
+    "net process title_rules ucdb",
+    "check-latte": "latte latte_capture latte_tcl",
     "check-vulkan": "gx2_shader_abi gx2_vk_bindings gx2_vk_display gx2_vk_scan latte_cache latte_gpu",
 }.items():
     TESTS.update({f"tests/{name}_test.cpp": target for name in names.split()})
+# Cargo runs these. The unit tests in emit_llvm.rs compile the C++ ones.
+TESTS.update(
+    dict.fromkeys(
+        ["tests/homebrew.rs", "tests/nand_install.rs", "tests/nand_saves.rs"]
+        + [f"tests/ir_{name}_test.cpp" for name in ("edges", "integer", "pairs")],
+        "test-core",
+    )
+)
+TESTS.update(
+    {
+        f"tests/conformance/{name}_test.py": "check-conformance-tools"
+        for name in "depth_use downstream functional functional_report regression texture_use".split()
+    }
+)
 
 
 def checks_for(path):

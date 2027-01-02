@@ -22,6 +22,11 @@ class Selection(unittest.TestCase):
             "check-hash": ["tests/hash_test.cpp", "tests/gx2_page_table_test.cpp"],
             "check-surface": ["tests/surface_test.cpp", "tests/gx2_renderer_test.cpp"],
             "check-shader-hashes": ["tests/shader_hash_test.cpp", "tests/shader_hashes.txt"],
+            "check-units": ["tests/nand_test.cpp", "tests/process_test.cpp"],
+            "check-compile": ["tests/bundle_status_test.cpp", "tests/object_cache_test.py"],
+            "check-conformance-tools": ["tests/conformance/functional_test.py"],
+            "check-vulkan-replay": ["tests/latte_replay_test.cpp"],
+            "test-core": ["tests/homebrew.rs", "tests/ir_edges_test.cpp"],
             "check-modstore": ["tests/modstore_test.cpp"],
             "check-shot-diff": ["tests/shot_diff_test.py"],
             "check-vulkan-plan": ["tests/gx2_vk_plan_test.cpp"],
@@ -96,6 +101,9 @@ class Selection(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(select(["ui/Main.qml", path]), {"check"})
 
+    def test_mapped_tests_exist(self):
+        self.assertEqual([path for path in TESTS if not (REPO / path).is_file()], [])
+
     def test_all_targets_exist_in_tests_makefile(self):
         makefile = (REPO / "tests/Makefile").read_text()
         defined = set(re.findall(r"^([A-Za-z0-9_.-]+)\s*:", makefile, re.MULTILINE))
@@ -113,7 +121,8 @@ class Selection(unittest.TestCase):
                 "check-microbench-gpu",
             }
         )
-        missing = sorted(referenced - defined)
+        # test-core is in the root Makefile.
+        missing = sorted(referenced - defined - {"test-core"})
         self.assertEqual(missing, [], f"missing targets in tests/Makefile: {missing}")
 
 
