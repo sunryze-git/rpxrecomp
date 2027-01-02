@@ -16,7 +16,7 @@ extern "C" {
 extern uint8_t *const ir_mem_base = BASE;
 ppc_func_t **ppc_code_table;
 uint32_t ppc_code_base, ppc_code_size;
-uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+uint64_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
 // Disabled, so every gathered store reaches ppc_gather_store.
 static GatherPipe closed_pipes[3];
 GatherPipe *ppc_gather_pipes = closed_pipes;
@@ -35,7 +35,7 @@ size_t live_guest_jumps(void) { return t_records.count; }
 DEFAULT void ppc_no_process(const char *caller)
     UNEXPECTED("use of guest memory without map_guest_memory: %s", caller) DEFAULT ppc_func_t *ppc_lookup(uint32_t addr)
         UNEXPECTED("ppc_lookup of %08X", addr) DEFAULT ppc_func_t *ppc_lookup_slow(uint32_t addr)
-            UNEXPECTED("call to %08X", addr) DEFAULT uint32_t *ppc_reservation_table(void) {
+            UNEXPECTED("call to %08X", addr) DEFAULT uint64_t *ppc_reservation_table(void) {
     return ppc_reserve_versions;
 }
 DEFAULT uint64_t ppc_timebase(void) { return 0; }

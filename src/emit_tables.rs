@@ -243,7 +243,7 @@ pub fn write(modules: &[Module<'_>], hooks: &BTreeSet<u32>, title_id: u64) -> St
         "@ppc_code_table = hidden global ptr null\n\
          @ppc_code_base = hidden global i32 0\n\
          @ppc_code_size = hidden global i32 0\n\
-         @ppc_reserve_versions = hidden global [4096 x i32] zeroinitializer\n\
+         @ppc_reserve_versions = hidden global [4096 x i64] zeroinitializer\n\
          @ppc_gather_pipes = hidden global ptr null\n\
          @recomp_bundle = dllexport constant {{ {} }} {{\n  {}\n}}\n\
          @recomp_@ARCH@_level = dllexport constant i32 @LEVEL@\n\

@@ -276,22 +276,22 @@ divide:
   ret double %v
 }
 
-@ppc_reserve_versions = external hidden global [4096 x i32]
+@ppc_reserve_versions = external hidden global [4096 x i64]
 define internal ptr @slot(i32 %ea) alwaysinline memory(none) {
   %line = lshr i32 %ea, 5
   %index = and i32 %line, 4095
-  %p = getelementptr i32, ptr @ppc_reserve_versions, i32 %index
+  %p = getelementptr i64, ptr @ppc_reserve_versions, i32 %index
   ret ptr %p
 }
 define internal i32 @ir_reserve(ptr noalias %c, ptr noalias %mem, i32 %raw) alwaysinline {
   %ea = call i32 @ir_core(ptr %c, i32 %raw)
   %addr = getelementptr i8, ptr %c, i64 692
-  %version = getelementptr i8, ptr %c, i64 716
+  %version = getelementptr i8, ptr %c, i64 728
   %value = getelementptr i8, ptr %c, i64 696
   store i32 %ea, ptr %addr
   %slot = call ptr @slot(i32 %ea)
-  %seq = load atomic i32, ptr %slot acquire, align 4
-  store i32 %seq, ptr %version
+  %seq = load atomic i64, ptr %slot acquire, align 8
+  store i64 %seq, ptr %version
   %offset = zext i32 %ea to i64
   %p = getelementptr i8, ptr %mem, i64 %offset
   %v = load atomic i32, ptr %p acquire, align 4
@@ -299,16 +299,17 @@ define internal i32 @ir_reserve(ptr noalias %c, ptr noalias %mem, i32 %raw) alwa
   %out = call i32 @llvm.bswap.i32(i32 %v)
   ret i32 %out
 }
+; docs/internals.md, "Reservations", has the layout of a slot and why these two differ.
 define internal i8 @ir_conditional(ptr noalias %c, ptr noalias %mem, i32 %raw, i32 %v) alwaysinline {
 entry:
   %ea = call i32 @ir_core(ptr %c, i32 %raw)
   %addr = getelementptr i8, ptr %c, i64 692
-  %version = getelementptr i8, ptr %c, i64 716
+  %version = getelementptr i8, ptr %c, i64 728
   %value = getelementptr i8, ptr %c, i64 696
   %saved = load i32, ptr %addr
-  %seq = load i32, ptr %version
-  %odd = and i32 %seq, 1
-  %valid = icmp eq i32 %odd, 0
+  %seq = load i64, ptr %version
+  %writers = and i64 %seq, 255
+  %valid = icmp eq i64 %writers, 0
   %same = icmp eq i32 %ea, %saved
   br i1 %valid, label %address, label %busy
 address:
@@ -318,13 +319,13 @@ busy:
   br label %done
 check:
   %slot = call ptr @slot(i32 %ea)
-  %current = load atomic i32, ptr %slot monotonic, align 4
-  %match = icmp eq i32 %seq, %current
+  %current = load atomic i64, ptr %slot monotonic, align 8
+  %match = icmp eq i64 %seq, %current
   br i1 %match, label %claim, label %done
 claim:
-  %locked = add i32 %seq, 1
-  %take = cmpxchg ptr %slot, i32 %seq, i32 %locked acquire monotonic, align 4
-  %claimed = extractvalue {i32,i1} %take, 1
+  %locked = or i64 %seq, 1
+  %take = cmpxchg ptr %slot, i64 %seq, i64 %locked acquire monotonic, align 8
+  %claimed = extractvalue {i64,i1} %take, 1
   br i1 %claimed, label %try, label %done
 try:
   %prev = load i32, ptr %value
@@ -333,13 +334,48 @@ try:
   %be = call i32 @llvm.bswap.i32(i32 %v)
   %pair = cmpxchg ptr %p, i32 %prev, i32 %be acq_rel monotonic, align 4
   %success = extractvalue {i32,i1} %pair, 1
-  %step = select i1 %success, i32 2, i32 0
-  %new = add i32 %seq, %step
-  store atomic i32 %new, ptr %slot release, align 4
-  %result = trunc i32 %step to i8
+  %step = select i1 %success, i64 255, i64 -1
+  %old = atomicrmw add ptr %slot, i64 %step release, align 8
+  %result = select i1 %success, i8 2, i8 0
   br label %done
 done:
   %eq = phi i8 [ 0, %address ], [ 0, %busy ], [ 0, %check ], [ 0, %claim ], [ %result, %try ]
+  store i32 -1, ptr %addr
+  ret i8 %eq
+}
+define internal i8 @ir_conditional_value(ptr noalias %c, ptr noalias %mem, i32 %raw, i32 %v) alwaysinline {
+entry:
+  %ea = call i32 @ir_core(ptr %c, i32 %raw)
+  %addr = getelementptr i8, ptr %c, i64 692
+  %value = getelementptr i8, ptr %c, i64 696
+  %saved = load i32, ptr %addr
+  %same = icmp eq i32 %ea, %saved
+  br i1 %same, label %enter, label %done
+enter:
+  %slot = call ptr @slot(i32 %ea)
+  %first = atomicrmw add ptr %slot, i64 2 acquire, align 8
+  br label %check
+check:
+  %seen = phi i64 [ %first, %enter ], [ %again, %busy ]
+  %claimed = trunc i64 %seen to i1
+  br i1 %claimed, label %busy, label %try, !prof !0
+busy:
+  call void @ir_spin() strictfp
+  %again = load atomic i64, ptr %slot acquire, align 8
+  br label %check
+try:
+  %prev = load i32, ptr %value
+  %offset = zext i32 %ea to i64
+  %p = getelementptr i8, ptr %mem, i64 %offset
+  %be = call i32 @llvm.bswap.i32(i32 %v)
+  %pair = cmpxchg ptr %p, i32 %prev, i32 %be acq_rel monotonic, align 4
+  %success = extractvalue {i32,i1} %pair, 1
+  %step = select i1 %success, i64 254, i64 -2
+  %old = atomicrmw add ptr %slot, i64 %step release, align 8
+  %result = select i1 %success, i8 2, i8 0
+  br label %done
+done:
+  %eq = phi i8 [ 0, %entry ], [ %result, %try ]
   store i32 -1, ptr %addr
   ret i8 %eq
 }

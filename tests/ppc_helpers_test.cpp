@@ -652,14 +652,17 @@ static void test_guest_setjmp_scopes(void) {
 static void test_reservations(void) {
     PPCContext ctx = {};
     const uint32_t ea = 0x200;
-    uint32_t *slot = reserve_slot_(ea);
-    *slot = 1; // Another core has claimed the granule but has yet to store.
+    uint64_t *slot = reserve_slot_(ea);
+    *slot = PPC_RESERVE_CLAIM; // Another core has claimed the granule but has yet to store.
     lwarx_(&ctx, ea);
-    if (stwcx_(&ctx, ea, 5) || *slot != 1) ++failures;
-    *slot = 2;
+    if (stwcx_(&ctx, ea, 5) || *slot != PPC_RESERVE_CLAIM) ++failures;
+    *slot = PPC_RESERVE_WRITER; // Another core is storing, and may have changed the word already.
+    lwarx_(&ctx, ea);
+    if (stwcx_(&ctx, ea, 5) || *slot != PPC_RESERVE_WRITER) ++failures;
+    *slot = PPC_RESERVE_STORED;
     lwarx_(&ctx, ea);
     st32(ea, 7);
-    if (stwcx_(&ctx, ea, 6) || (*slot & 1)) ++failures;
+    if (stwcx_(&ctx, ea, 6) || *slot != PPC_RESERVE_STORED) ++failures;
     if (lwarx_(&ctx, ea) != 7 || !stwcx_(&ctx, ea, 8) || ld32(ea) != 8) ++failures;
 }
 

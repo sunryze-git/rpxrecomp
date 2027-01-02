@@ -2,6 +2,7 @@
 // OSSaveContext leaves its vehicle free for another context, and the vehicles of an exited process
 // end their host threads.
 #include "runtime.h"
+#include <atomic>
 #include <cassert>
 #include <dirent.h>
 #ifdef PPC_FIBERS
@@ -963,7 +964,7 @@ static bool test_exit_alone() {
 }
 
 static void test_host_atomics(Process &process) {
-    static uint32_t versions[PPC_RESERVE_SLOTS];
+    static uint64_t versions[PPC_RESERVE_SLOTS];
     RecompBundle bundle{.reserve_versions = versions};
     process.bundle = &bundle;
     constexpr uint32_t word = 0x1000;
@@ -1003,13 +1004,37 @@ static void test_host_atomics(Process &process) {
     impl_OSCompareAndSwapAtomic(&writer);
     assert(writer.r[3] && !stwcx_(&reader, word, 3) && ld32(word) == 2);
 
-    // Stop the writer after claiming the line and before changing the value.
+    // Stop the writer before and after it changes the value.
     assert(lwarx_(&reader, word) == 2);
     atomic_write(word, [&] {
         assert(!stwcx_(&reader, word, 3));
+        assert(lwarx_(&reader, word) == 2 && !stwcx_(&reader, word, 3));
         st32(word, 4);
+        assert(lwarx_(&reader, word) == 4 && !stwcx_(&reader, word, 3));
+        assert(lwarx_(&reader, word) == 4);
         return true;
     });
+    assert(!stwcx_(&reader, word, 3));
+
+    // One that gives up leaves the word and earlier reservations alone.
+    assert(lwarx_(&reader, word) == 4);
+    atomic_write(word, [] { return false; });
+    assert(stwcx_(&reader, word, 4));
+
+    // A writer waits for a conditional store that has checked its version.
+    uint64_t *slot = reserve_slot_(word);
+    __atomic_fetch_or(slot, PPC_RESERVE_CLAIM, __ATOMIC_RELAXED);
+    std::atomic<bool> wrote = false;
+    std::thread late([&] {
+        ProcessScope scope(&process);
+        atomic_write(word, [&] { return !(__atomic_load_n(slot, __ATOMIC_RELAXED) & PPC_RESERVE_CLAIM); });
+        wrote = true;
+    });
+    while (!wrote && !(__atomic_load_n(slot, __ATOMIC_RELAXED) & PPC_RESERVE_WRITER)) ppc_spin_wait();
+    assert(!wrote);
+    const uint64_t before = __atomic_fetch_sub(slot, PPC_RESERVE_CLAIM, __ATOMIC_RELEASE);
+    late.join();
+    assert(*slot == before - PPC_RESERVE_CLAIM - PPC_RESERVE_WRITER + PPC_RESERVE_STORED);
     assert(lwarx_(&reader, word) == 4 && lwarx_(&writer, word) == 4);
     assert(stwcx_(&reader, word, 5) && !stwcx_(&writer, word, 6) && ld32(word) == 5);
     process.bundle = nullptr;

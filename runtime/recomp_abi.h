@@ -73,7 +73,7 @@ typedef struct {
 
 // Changes whenever RecompBundle or the tables it points to change layout, or when older generated
 // code is no longer safe to run.
-#define RECOMP_ABI_VERSION 10
+#define RECOMP_ABI_VERSION 11
 
 // Everything the runtime reads from a recompiled program, exported as recomp_bundle.
 typedef struct {
@@ -108,7 +108,7 @@ typedef struct {
     uint32_t *code_base;
     uint32_t *code_size;
     // The bundle and host atomics must claim the same reservation granules.
-    uint32_t *reserve_versions;
+    uint64_t *reserve_versions;
     // The process's three write-gather pipes, which the runtime fills in.
     struct GatherPipe **gather_pipes;
 } RecompBundle;

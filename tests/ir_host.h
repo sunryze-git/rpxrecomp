@@ -16,7 +16,7 @@ uint8_t *map_guest_memory(void);
 extern uint8_t *const ir_mem_base;
 extern ppc_func_t **ppc_code_table;
 extern uint32_t ppc_code_base, ppc_code_size;
-extern uint32_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
+extern uint64_t ppc_reserve_versions[PPC_RESERVE_SLOTS];
 extern GatherPipe *ppc_gather_pipes;
 // The guest setjmps whose frames are live on this thread.
 size_t live_guest_jumps(void);

@@ -55,10 +55,8 @@ typedef struct PPCContext {
     // Set by the kernel stand-in, from other host threads, while an interrupt is pending on the
     // core this context runs on.
     uint8_t attention;
-    // The granule's version when lwarx_ took the reservation. It sits in what was
-    // tail padding, so the size and every other offset stay as they were.
-    uint32_t reserve_version;
     PPCFiberState *fiber;
+    uint64_t reserve_version; // the granule's slot when lwarx_ took the reservation
 } PPCContext;
 
 // Bundles and the host runtime are built apart and share this layout: changing it needs an ABI bump.
@@ -67,7 +65,7 @@ typedef struct PPCContext {
 #else
 #define PPC_LAYOUT(condition) _Static_assert(condition, #condition)
 #endif
-PPC_LAYOUT(sizeof(PPCContext) == 0x2D8);
+PPC_LAYOUT(sizeof(PPCContext) == 0x2E0);
 PPC_LAYOUT(offsetof(PPCContext, f) == 0x080);
 PPC_LAYOUT(offsetof(PPCContext, p1) == 0x180);
 PPC_LAYOUT(offsetof(PPCContext, lr) == 0x280);
@@ -76,8 +74,8 @@ PPC_LAYOUT(offsetof(PPCContext, fpscr) == 0x2AC);
 PPC_LAYOUT(offsetof(PPCContext, core) == 0x2B0);
 PPC_LAYOUT(offsetof(PPCContext, cr) == 0x2BC);
 PPC_LAYOUT(offsetof(PPCContext, attention) == 0x2C8);
-PPC_LAYOUT(offsetof(PPCContext, reserve_version) == 0x2CC);
 PPC_LAYOUT(offsetof(PPCContext, fiber) == 0x2D0);
+PPC_LAYOUT(offsetof(PPCContext, reserve_version) == 0x2D8);
 
 // A fiber can return on a different pthread. Its continuation uses the SysV ABI,
 // independent of libc's thread-specific jump buffers. Keep jmp_buf storage for
@@ -169,7 +167,7 @@ ppc_func_t *ppc_lookup(uint32_t addr);
 
 // Per-bundle versions of 32-byte reservation granules, hashed (lwarx_ and stwcx_).
 #define PPC_RESERVE_SLOTS 4096u
-uint32_t *ppc_reservation_table(void);
+uint64_t *ppc_reservation_table(void);
 
 static inline uint8_t ld8(uint32_t ea) { return *MEM(ea); }
 static inline uint16_t ld16(uint32_t ea) {
@@ -389,8 +387,12 @@ static inline void stswi_(PPCContext *c, uint32_t reg, uint32_t ea, uint32_t cou
         if ((i & 3) == 3) reg = (reg + 1) & 31;
     }
 }
-// Host atomics and conditional stores share the version. Plain stores are seen only through the value.
-static inline uint32_t *reserve_slot_(uint32_t ea) {
+// Host atomics and conditional stores share the slots. Plain stores are seen only through the value.
+// Bit 0 is a claim, bits 1 to 7 count the writers in progress and the rest count the stores made.
+#define PPC_RESERVE_CLAIM 1ull
+#define PPC_RESERVE_WRITER 2ull
+#define PPC_RESERVE_STORED 0x100ull
+static inline uint64_t *reserve_slot_(uint32_t ea) {
     return &ppc_reservation_table()[(ea >> 5) & (PPC_RESERVE_SLOTS - 1)];
 }
 static inline uint32_t lwarx_(PPCContext *c, uint32_t ea) {
@@ -399,18 +401,24 @@ static inline uint32_t lwarx_(PPCContext *c, uint32_t ea) {
     c->reserve_value = __atomic_load_n((uint32_t *)MEM(ea), __ATOMIC_ACQUIRE);
     return __builtin_bswap32(c->reserve_value);
 }
-// An odd version excludes other writers between validating the reservation and changing the word.
-// Do not contend for a stale slot or keep polling a descheduled owner on a busy spin lock.
+// Stores only if nothing else stored to the granule since lwarx_. A writer already in progress then may
+// have stored without counting it yet, and the claim keeps later ones off until the word has changed.
+// Do not contend for a stale slot or keep polling a descheduled writer on a busy spin lock.
 static inline int stwcx_(PPCContext *c, uint32_t ea, uint32_t v) {
-    uint32_t version = c->reserve_version, expected = c->reserve_value;
-    uint32_t *slot = reserve_slot_(ea);
+    uint64_t version = c->reserve_version;
+    uint32_t expected = c->reserve_value;
+    uint64_t *slot = reserve_slot_(ea);
     int stored = 0;
-    if (c->reserve_addr == ea && !(version & 1) && __atomic_load_n(slot, __ATOMIC_RELAXED) == version &&
-        __atomic_compare_exchange_n(slot, &version, version + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (version & (PPC_RESERVE_STORED - 1)) {
+        ppc_spin_wait();
+    } else if (c->reserve_addr == ea && __atomic_load_n(slot, __ATOMIC_RELAXED) == version &&
+               __atomic_compare_exchange_n(slot, &version, version | PPC_RESERVE_CLAIM, 0, __ATOMIC_ACQUIRE,
+                                           __ATOMIC_RELAXED)) {
         stored = __atomic_compare_exchange_n((uint32_t *)MEM(ea), &expected, __builtin_bswap32(v), 0, __ATOMIC_ACQ_REL,
                                              __ATOMIC_RELAXED);
-        __atomic_store_n(slot, version + 2u * stored, __ATOMIC_RELEASE);
-    } else if (version & 1) ppc_spin_wait();
+        // Writers may be waiting, so the slot is no longer the one claimed.
+        __atomic_fetch_add(slot, (stored ? PPC_RESERVE_STORED : 0) - PPC_RESERVE_CLAIM, __ATOMIC_RELEASE);
+    }
     c->reserve_addr = 0xFFFFFFFFu;
     return stored;
 }

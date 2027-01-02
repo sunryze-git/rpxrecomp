@@ -240,12 +240,21 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 
 ### Reservations
 
-- `lwarx` reads a version from a table of 4096 counters indexed by the 32-byte reservation granule.
-- `stwcx.` claims the version before comparing and exchanging the word. Host atomics and spin lock
-  ownership changes use the same table. An odd version means a writer has claimed the granule.
-- A successful atomic write cancels earlier reservations even when it restores the old word.
-  Ordinary stores still count only through the value of the reserved word. Two ordinary stores
-  that restore the value can go undetected.
+- `lwarx` reads the word and a slot from a table of 4096, indexed by the 32-byte reservation granule.
+  Host atomics and spin lock ownership changes use the same table. Bit 0 of a slot is a claim, bits 1
+  to 7 count the writers in progress, and the rest count the atomic stores made.
+- Usually nothing between `lwarx` and `stwcx.` reaches memory. The `stwcx.` is then an atomic compare
+  and exchange: if the word has its old value, the `lwarx` might as well have run just before it. Such
+  a writer adds itself to the slot, waits while the slot is claimed, tries the exchange, and leaves. It
+  counts a store only if the exchange worked.
+- With a load, a store, a call or a label in between, other memory can depend on the reservation. That
+  `stwcx.` fails if any atomic store to the granule was made or in progress since `lwarx`, even one
+  that restored the old word. It claims the slot during its own exchange, which makes writers wait.
+  The interpreter always does this.
+- The emitter chooses between the two. A lock taken with the second one can starve: each time another
+  core takes and releases the lock, the attempt fails.
+- Ordinary stores count only through the value of the reserved word. Two ordinary stores that restore
+  the value can go undetected.
 
 ### Division and link register
 

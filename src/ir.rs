@@ -234,6 +234,30 @@ impl Op {
         }
     }
 
+    /// Whether going on past the operation leaves guest memory alone and calls nothing. Cache hints and
+    /// barriers count, as they move no data a guest can see.
+    pub(crate) fn only_registers(self, i: Insn) -> bool {
+        match self {
+            Op::Alu(..)
+            | Op::Rotate { .. }
+            | Op::Overflow(..)
+            | Op::Link(..)
+            | Op::Mtctr(_)
+            | Op::Bdnz(_)
+            | Op::Branch(Flow::CondJump(_) | Flow::CondReturn) => true,
+            Op::Unknown => match i.op() {
+                // Compares, carrying and record forms, and rotates.
+                8 | 10..=13 | 20 | 21 | 23 | 28 | 29 => true,
+                // isync
+                19 => i.xo() == 150,
+                // Compares, andc, dcbst, sync and eieio.
+                31 => matches!(i.xo(), 0 | 32 | 60 | 54 | 598 | 854),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// The FP registers the operation writes: lane 0 in the low half, lane 1 in the high half.
     pub fn fp_writes(self) -> u64 {
         let lane = |n: u32| 1u64 << n;

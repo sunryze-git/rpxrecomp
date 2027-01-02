@@ -1050,6 +1050,182 @@ int main() {
         );
     }
 
+    /// The start of a program with three functions on the word at r4 and another thread's turn on that word.
+    const RESERVATIONS: &str = r#"
+#include <signal.h>
+#include <sys/mman.h>
+enum { WORD = 0x10000, OTHER = 0x20000 };
+static bool call(void (*fn)(PPCContext *), uint32_t value) {
+    PPCContext c = {};
+    c.r[4] = WORD;
+    c.r[5] = value;
+    c.r[7] = OTHER;
+    fn(&c);
+    return c.cr[0] & 2;
+}
+static bool take(uint32_t value) { return call(fn_00001000, value); }
+static bool load_between(uint32_t value) { return call(fn_00001014, value); }
+static bool swap(uint32_t value) { return call(fn_00001024, value); }
+static void (*volatile turn)();
+static unsigned turns;
+// Runs the turn at the first access to a protected page, which then goes on.
+static void on_fault(int, siginfo_t *info, void *) {
+    if (!turn || (info->si_addr != MEM(WORD) && info->si_addr != MEM(OTHER))) abort();
+    void (*now)() = turn;
+    turn = nullptr;
+    now();
+    turns++;
+    mprotect(MEM(WORD), 4096, PROT_READ | PROT_WRITE);
+    mprotect(MEM(OTHER), 4096, PROT_READ | PROT_WRITE);
+}
+static void stop_at(uint32_t page, int allowed, void (*then)()) {
+    turn = then;
+    mprotect(MEM(page), 4096, allowed);
+}
+static void start() {
+    map_guest_memory();
+    struct sigaction action = {};
+    action.sa_sigaction = on_fault;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, nullptr);
+    alarm(20);
+}
+"#;
+
+    fn run_reservations(test: &str) {
+        let take = [0x7C60_2028, 0x2C03_0000, 0x4082_0008, 0x7CA0_212D, BLR]; // lwarx, cmpwi, bne, stwcx.
+        let load_between = [0x7C60_2028, 0x80C7_0000, 0x7CA0_212D, BLR]; // lwarx, lwz r6,0(r7), stwcx.
+        let swap = [0x7C60_2028, 0x7CA0_212D, BLR]; // lwarx, stwcx.
+        let words = [&take[..], &load_between, &swap].concat();
+        let mut rpx = Rpx::from_code(0x1000, 0x1000, &words);
+        rpx.functions.extend([0x1014, 0x1024]);
+        Image::from(rpx).run(&format!("{RESERVATIONS}{test}"));
+    }
+
+    /// If each lock another core took and gave back canceled a reservation, a core that works between its
+    /// locks would hardly get one from cores that only poll it.
+    #[test]
+    fn a_free_lock_is_taken_whatever_other_cores_did_with_it() {
+        run_reservations(
+            r#"
+static void lock_and_unlock() {
+    mprotect(MEM(WORD), 4096, PROT_READ | PROT_WRITE);
+    if (!take(1) || take(1) || !swap(0)) abort();
+}
+int main() {
+    start();
+    // After lwarx read the slot and before it reads the word.
+    stop_at(WORD, PROT_NONE, lock_and_unlock);
+    if (!take(2) || turns != 1 || ld32(WORD) != 2) return 1;
+    st32(WORD, 0);
+    // In the middle of stwcx.
+    stop_at(WORD, PROT_READ, lock_and_unlock);
+    if (!take(3) || turns != 2 || ld32(WORD) != 3) return 2;
+    // A taken lock stays taken.
+    st32(WORD, 0);
+    stop_at(WORD, PROT_READ, [] {
+        mprotect(MEM(WORD), 4096, PROT_READ | PROT_WRITE);
+        if (!take(1)) abort();
+    });
+    return take(4) || turns != 3 || ld32(WORD) != 1;
+}
+"#,
+        );
+    }
+
+    /// What was loaded after lwarx may be out of date once another core has stored, even the same value
+    /// (the next node of a list whose first node was removed and added again).
+    #[test]
+    fn a_store_cancels_a_reservation_with_a_load_after_it() {
+        run_reservations(
+            r#"
+static PPCContext host;
+int main() {
+    start();
+    if (!load_between(0)) return 1;
+    stop_at(OTHER, PROT_NONE, [] { if (!swap(1) || !swap(0)) abort(); });
+    if (load_between(5) || turns != 1 || ld32(WORD) != 0) return 2;
+    stop_at(OTHER, PROT_NONE, [] {
+        lwarx_(&host, WORD);
+        if (!stwcx_(&host, WORD, 0)) abort();
+    });
+    if (load_between(5) || turns != 2 || ld32(WORD) != 0) return 3;
+    // The other core is in the middle of its stwcx. for all of this sequence.
+    stop_at(WORD, PROT_READ, [] {
+        mprotect(MEM(WORD), 4096, PROT_READ | PROT_WRITE);
+        if (load_between(5)) abort();
+        lwarx_(&host, WORD);
+        if (stwcx_(&host, WORD, 5)) abort();
+    });
+    if (!swap(0) || turns != 3 || ld32(WORD) != 0) return 4;
+    return !load_between(5) || ld32(WORD) != 5;
+}
+"#,
+        );
+    }
+
+    /// Without the wait, another core could store between the check of the version and the store.
+    #[test]
+    fn a_store_waits_for_one_that_has_checked_its_version() {
+        run_reservations(
+            r#"
+#include <atomic>
+#include <thread>
+static std::atomic<bool> claimed, waited;
+static PPCContext first;
+// Replaces the C library's.
+extern "C" int sched_yield() noexcept {
+    waited = true;
+    return 0;
+}
+int main() {
+    start();
+    for (bool from_host : {false, true}) {
+        claimed = waited = false;
+        st32(WORD, 0);
+        // A store that does not wait faults here on its own thread, without a turn to take.
+        std::thread other([] {
+            while (!claimed) {}
+            if (take(1)) abort();
+        });
+        stop_at(WORD, PROT_READ, [] {
+            claimed = true;
+            while (!waited) {}
+        });
+        if (from_host) {
+            lwarx_(&first, WORD);
+            if (!stwcx_(&first, WORD, 5)) return 1;
+        } else if (!load_between(5)) return 2;
+        other.join();
+        if (ld32(WORD) != 5 || *reserve_slot_(WORD) & (PPC_RESERVE_STORED - 1)) return 3;
+    }
+    return turns != 2;
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn only_a_straight_path_through_registers_compares_the_value_alone() {
+        let strict = |between: &[u32]| {
+            let words = [&[0x7C60_2028], between, &[0x7CA0_212D, BLR, BLR]].concat(); // lwarx, stwcx.
+            let code = Image::new(0x1000, &words).code();
+            let value = code.contains("call i8 @ir_conditional_value(");
+            assert_ne!(value, code.contains("call i8 @ir_conditional("));
+            !value
+        };
+        assert!(!strict(&[]));
+        assert!(!strict(&[0x38A3_0001])); // addi r5,r3,1
+        assert!(!strict(&[0x2C03_0000, 0x4082_000C])); // cmpwi r3,0; bne to the second blr
+        assert!(strict(&[0x80C7_0000])); // lwz r6,0(r7)
+        assert!(strict(&[0x90C7_0000])); // stw r6,0(r7)
+        assert!(strict(&[0x7CC0_382E])); // lwzx r6,0,r7
+        assert!(strict(&[0xBBC7_0000])); // lmw r30,0(r7)
+        assert!(strict(&[0xE0C7_0000])); // psq_l f6,0(r7)
+        assert!(strict(&[0x4800_000D])); // bl to the second blr
+        assert!(strict(&[0x4082_0004, 0x3884_0000, 0x4082_FFFC])); // bne back to the addi
+    }
+
     fn waits(words: &[u32]) -> bool {
         Image::new(0x1000, words)
             .polling()

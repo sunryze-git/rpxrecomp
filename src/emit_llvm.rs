@@ -312,6 +312,8 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
     writeln!(b.code, "  br label %L{entry}").unwrap();
     let replaced = replaced_lanes(program, f);
     let mut fall = None;
+    // Whether an lwarx led straight here through instructions that only use registers.
+    let mut reserved = false;
     for &pc in &f.body {
         let (i, records) = split_fp_record(Insn(program.word(pc).unwrap()));
         b.replaced = replaced.get(&pc).copied().unwrap_or_default();
@@ -333,6 +335,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             // The entry also joins when lower blocks come first: the arguments passed in
             // registers are dirty there, whatever those blocks stored.
             b.joins = f.body.first() != Some(&pc) || f.labels.contains(&pc);
+            reserved = false;
         } else if fall.is_none() {
             // Only reached if an instruction that never continues did.
             writeln!(b.code, "after{pc}:").unwrap();
@@ -469,8 +472,9 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 let ea = b.address(addr);
                 if store {
                     let v = b.read(4 * d, "i32");
+                    let compare = if reserved { "_value" } else { "" };
                     let eq = b.value(format!(
-                        "call i8 @ir_conditional(ptr %c, ptr %mem, i32 {ea}, i32 {v}) strictfp"
+                        "call i8 @ir_conditional{compare}(ptr %c, ptr %mem, i32 {ea}, i32 {v}) strictfp"
                     ));
                     let so = b.read(708, "i8");
                     let cr = b.value(format!("or i8 {eq}, {so}"));
@@ -641,6 +645,10 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             }
             Op::Branch(Flow::Next) => unreachable!("not a branch"),
         }
+        reserved = match op {
+            Op::Reservation(_, _, store) => !store,
+            _ => reserved && op.only_registers(i),
+        };
         if records {
             let fpscr = b.ptr(684);
             let v = b.value(format!("load i32, ptr {fpscr}"));
