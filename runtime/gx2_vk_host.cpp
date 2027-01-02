@@ -590,15 +590,6 @@ kernel::Compiled compile_title(uint64_t title) {
     return loop.quit ? kernel::Compiled::Stopped : *loop.compiled;
 }
 
-void stop() {
-    std::unique_lock guard(loop.mutex);
-    if (!loop.session) return;
-    loop.quit = true;
-    loop.changed.notify_all();
-    if (loop.ui) loop.ui->quit();
-    if (std::this_thread::get_id() != loop.main) loop.changed.wait(guard, [] { return loop.returned; });
-}
-
 const gx2::vk::Diagnostics &validation_results() { return loop.diagnostics; }
 
 void frame_ready() {

@@ -303,7 +303,6 @@ check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test ; $<
 check-vulkan-upload: $(BUILD)/gx2_vk_upload_test ; $<
 check-vulkan-hle: $(BUILD)/display_test
 	$<
-	$< stop
 	$< ui
 check-draw-lookups: $(BUILD)/gx2_vk_raster_test ; $< draw-address-lookups
 check-vulkan-resources: $(BUILD)/gx2_vk_raster_test

@@ -68,8 +68,6 @@ struct Graphics {
 Graphics open_vulkan(std::function<void(gx2::vk::Device &)> on_device = {});
 void frame_ready();
 const gx2::vk::Diagnostics &validation_results();
-// For exit handlers on another thread: wait for the main loop to return.
-void stop();
 // Releases the scan buffers, the window and the device.
 void close();
 

@@ -344,7 +344,6 @@ int main(int argc, char **argv) {
         return 94;
     }
     const bool ui = argc > 1 && !strcmp(argv[1], "ui");
-    const bool stop = argc > 1 && !strcmp(argv[1], "stop");
     CafeFrontend frontend{};
     frontend.environment = [](auto) {};
     frontend.extensions = [](uint32_t *count) {
@@ -366,16 +365,10 @@ int main(int argc, char **argv) {
         test_pointer();
         test_tv_position();
         test_bindings();
-        if (!stop) test_reexec();
-        std::thread worker([stop] {
+        test_reexec();
+        std::thread worker([] {
             auto graphics = display::open_vulkan();
             CHECK(!SDL_WasInit(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD));
-            if (stop) {
-                auto begin = std::chrono::steady_clock::now();
-                display::stop();
-                CHECK(std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(500));
-                return;
-            }
             test_scan_buffers(graphics);
             test_reused_process(graphics.device);
             test_ui_frames(graphics.device);
