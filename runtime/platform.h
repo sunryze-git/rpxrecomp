@@ -27,7 +27,16 @@ uint8_t *reserve_fixed(uint64_t at, uint64_t size);
 uint8_t *map_fixed(uint64_t at, uint64_t size);
 // Maps size bytes readable and writable anywhere, or returns null. Pages take memory when first touched.
 uint8_t *map(uint64_t size);
-// Makes reserved pages readable and writable.
+// The pages that hold any of [at, at + size).
+struct PageRange {
+    uint64_t begin, end;
+};
+constexpr PageRange covering_pages(uint64_t at, uint64_t size, uint64_t page_size) {
+    const uint64_t begin = at & ~(page_size - 1);
+    return {begin, size ? (at + size + page_size - 1) & ~(page_size - 1) : begin};
+}
+// Makes every host page that holds any of the reserved range readable and writable. Host pages can be
+// larger than the guest's 4 KiB ones, so this can reach past the range on both sides.
 bool commit(void *at, uint64_t size);
 // Releases what reserve_fixed, map_fixed or map returned.
 void unmap(void *at, uint64_t size);

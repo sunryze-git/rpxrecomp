@@ -45,7 +45,11 @@ uint8_t *map(uint64_t size) {
     return base == MAP_FAILED ? nullptr : (uint8_t *)base;
 }
 
-bool commit(void *at, uint64_t size) { return mprotect(at, size, PROT_READ | PROT_WRITE) == 0; }
+bool commit(void *at, uint64_t size) {
+    static const uint64_t page_size = sysconf(_SC_PAGESIZE);
+    const PageRange pages = covering_pages((uint64_t)at, size, page_size);
+    return mprotect((void *)pages.begin, pages.end - pages.begin, PROT_READ | PROT_WRITE) == 0;
+}
 
 void unmap(void *at, uint64_t size) { munmap(at, size); }
 

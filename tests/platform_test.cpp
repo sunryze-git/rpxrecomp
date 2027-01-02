@@ -1,5 +1,5 @@
 // What net_host.h and platform.h give the runtime, the same on Linux and Windows: truncated datagrams,
-// out-of-band data, SO_LINGER, and reads of untouched pages.
+// out-of-band data, SO_LINGER, reads of untouched pages, and commits of part of a page.
 #include "check.h"
 #include "net_host.h"
 #include "platform.h"
@@ -167,6 +167,51 @@ void test_untouched_pages() {
     CHECK(!platform::read_memory(memory, &word, sizeof word));
 }
 
+void test_covering_pages() {
+    auto covers = [](uint64_t at, uint64_t size, uint64_t page_size, uint64_t begin, uint64_t end) {
+        const platform::PageRange pages = platform::covering_pages(at, size, page_size);
+        return pages.begin == begin && pages.end == end;
+    };
+    constexpr uint64_t kBase = 0x100000000;
+    // Guest pages on a host with the same page size.
+    CHECK(covers(kBase + 0x1000, 0x1000, 0x1000, kBase + 0x1000, kBase + 0x2000));
+    CHECK(covers(kBase + 0x1FFF, 2, 0x1000, kBase + 0x1000, kBase + 0x3000));
+    // Guest pages on a host with 16 KiB pages.
+    CHECK(covers(kBase + 0x1000, 0x1000, 0x4000, kBase, kBase + 0x4000));
+    CHECK(covers(kBase + 0x3000, 0x2000, 0x4000, kBase, kBase + 0x8000));
+    CHECK(covers(kBase + 0x4000, 0x4000, 0x4000, kBase + 0x4000, kBase + 0x8000));
+    // The last guest page stays within the 4 GiB window.
+    CHECK(covers(kBase + 0xFFFFF000, 0x1000, 0x4000, kBase + 0xFFFFC000, kBase + 0x100000000));
+    CHECK(covers(kBase + 0x5000, 0, 0x4000, kBase + 0x4000, kBase + 0x4000));
+}
+
+void test_commit() {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const uint64_t page = info.dwPageSize;
+#else
+    const uint64_t page = sysconf(_SC_PAGESIZE);
+#endif
+    // Low enough for ARM64 hosts with 39-bit addresses.
+    uint8_t *memory = platform::reserve_fixed(0x700000000, 4 * page);
+    CHECK(memory != nullptr);
+    if (!memory) return;
+    // Two bytes across a page boundary commit both pages whole, and no others.
+    CHECK(platform::commit(memory + 2 * page - 1, 2));
+    uint8_t byte = 0xFF;
+    CHECK(platform::read_memory(memory + page, &byte, 1) && byte == 0);
+    CHECK(platform::read_memory(memory + 3 * page - 1, &byte, 1) && byte == 0);
+    CHECK(!platform::read_memory(memory + page - 1, &byte, 1));
+    CHECK(!platform::read_memory(memory + 3 * page, &byte, 1));
+    // Committing again keeps what the pages hold.
+    if (platform::read_memory(memory + page, &byte, 1)) {
+        memory[page] = 0x12;
+        CHECK(platform::commit(memory + page + page / 4, page / 4) && memory[page] == 0x12);
+    }
+    platform::unmap(memory, 4 * page);
+}
+
 } // namespace
 
 int main() {
@@ -187,6 +232,8 @@ int main() {
     CHECK(!location.symbol && !location.symbol_address);
 #endif
     test_untouched_pages();
+    test_covering_pages();
+    test_commit();
     if (g_failures) return 1;
     puts("platform_test: ok");
 }
