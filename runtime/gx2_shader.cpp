@@ -15,41 +15,41 @@ bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
         memcpy(&value, code.data() + index * 4, 4);
         return value;
     };
-    uint32_t pushes = 0, count = code.size() / 8;
+    uint32_t count = code.size() / 8;
     for (uint32_t pc = 0; pc < count; ++pc) {
         uint32_t hi = word(pc * 2 + 1);
-        if (hi & (1u << 29)) {
-            if (((hi >> 26) & 15) == 9) ++pushes;
-            continue;
-        }
+        if (hi & (1u << 29)) continue;
         uint32_t op = (hi >> 23) & 127;
         // The structured path restores POP masks directly and fetches attributes unconditionally.
         if (op == 0x0B || op == 0x0C || (op >= 0x0F && op <= 0x12) || op == 0x14 || op == 0x18 ||
             (op == 0x0E && (hi & ((1u << 30) | (1u << 22) | (3u << 8)))) || (op == 0x13 && (pc || (hi & (3u << 8)))))
             return true;
-        if (op == 4 || op == 6 || op == 7) ++pushes;
         if (hi & (1u << 21)) {
             count = pc + 1;
             break;
         }
     }
-    if (pushes <= 16) return false;
 
-    // Many disjoint branches can still fit the 16-entry stack. Bound both incoming paths at each join.
-    std::vector<uint32_t> incoming(count);
+    // The structured path resolves the mask stack during translation. It has 16 entries, and both paths to a join
+    // must arrive with the same depth.
+    constexpr uint32_t unset = ~0u;
+    std::vector<uint32_t> incoming(count, unset);
     struct Loop {
         uint32_t first, end, depth;
     };
     std::vector<Loop> loops;
     uint32_t depth = 0;
+    // A loop body can pop the entry that the loop pushed, because each iteration pushes it again, but no outer one.
+    const auto available = [&] { return loops.empty() ? depth : depth - loops.back().depth; };
     for (uint32_t pc = 0; pc < count; ++pc) {
-        depth = std::max(depth, incoming[pc]);
+        if (incoming[pc] != unset && incoming[pc] != depth) return true;
         uint32_t hi = word(pc * 2 + 1);
         if (hi & (1u << 29)) {
             uint32_t a = (hi >> 26) & 15;
             if (a == 9 && ++depth > 16) return true;
+            if (a == 15 && !depth) return true;
             if (a == 10 || a == 11) {
-                if (depth < a - 9) return true;
+                if (available() < a - 9) return true;
                 depth -= a - 9;
             }
             continue;
@@ -67,10 +67,12 @@ bool detail::shader_needs_dispatch(std::span<const uint8_t> code) {
             loops.pop_back();
         } else if (op == 0x0A || op == 0x0D) {
             uint32_t target = word(pc * 2);
-            if (target <= pc || target >= count || pop > depth) return true;
-            incoming[target] = std::max(incoming[target], depth - pop);
+            if (target <= pc || target >= count || pop > available() || (op == 0x0D && !depth)) return true;
+            auto &joined = incoming[target];
+            if (joined != unset && joined != depth - pop) return true;
+            joined = depth - pop;
         } else if (op == 0x0E) {
-            if (pop > depth) return true;
+            if (pop > available()) return true;
             depth -= pop;
         }
     }

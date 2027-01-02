@@ -14,9 +14,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <shaderc/shaderc.hpp>
 #include <span>
@@ -26,6 +28,7 @@
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -3706,6 +3709,161 @@ void test_stream_capture_plan_and_reflection() {
     std::puts("gx2_shader_abi_test: StreamCapture plan, reflection, ES/GS/Copy SPIR-V 1.5 passed");
 }
 
+// A random program of nested branches and loops that changes R2.x, with a model of what each vertex computes.
+class RandomFlow {
+    struct Lane {
+        uint32_t id, value = 0;
+    };
+    enum class Flow { Next, Break, Continue };
+    using Step = std::function<Flow(Lane &)>;
+    using Body = std::vector<Step>;
+
+    ProgramBuilder pb;
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> clauses;
+    std::mt19937 random;
+    Body program;
+    unsigned budget = 14;
+    bool dispatched;
+
+    uint32_t pick(uint32_t count) { return random() % count; }
+    uint32_t pc() const { return uint32_t(pb.words.size() / 2); }
+    void clause(uint32_t type, std::vector<uint32_t> words) {
+        clauses.emplace_back(pb.add_cf(0, (type << 26) | uint32_t(words.size() / 2 - 1) << 18), std::move(words));
+    }
+    // dst.x = src.x OP literal
+    static std::vector<uint32_t> op(uint32_t opcode, uint32_t dst, uint32_t src, uint32_t literal) {
+        return {alu_w0(src, 0, 253, 0, true), alu_op2_w1(opcode, dst, 0), literal, 0};
+    }
+    static std::vector<uint32_t> join(std::vector<uint32_t> a, const std::vector<uint32_t> &b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    }
+    // PRED_SETE_INT (id & bits), 0 into the execution mask.
+    static std::vector<uint32_t> test(uint32_t bits) {
+        return join(op(0x30, 1, 0, bits), {alu_w0(1, 0, 248, 0, true), alu_op2_w1(0x42, 1, 1, false) | 4u});
+    }
+    static Flow run(const Body &body, Lane &lane) {
+        for (const auto &step : body)
+            if (const auto flow = step(lane); flow != Flow::Next) return flow;
+        return Flow::Next;
+    }
+
+    void change(Body &body, uint32_t type = 8) {
+        const uint32_t flip = random(), add = random();
+        clause(type, join(op(0x32, 2, 2, flip), op(0x34, 2, 2, add)));
+        body.push_back([=](Lane &lane) {
+            lane.value = (lane.value ^ flip) + add;
+            return Flow::Next;
+        });
+    }
+    void branch(Body &body, unsigned depth, bool in_loop) {
+        const uint32_t bits = pick(5) ? 1u + pick(63) : 0, shape = pick(6);
+        Body yes, no;
+        // ALU_PUSH_BEFORE. Without a test, every vertex keeps its mask.
+        if (bits) clause(9, test(bits));
+        else change(body, 9);
+        if (shape == 0) { // No jumps, only the mask. ALU_ELSE_AFTER flips it.
+            change(yes, 15);
+            change(no, 10);      // ALU_POP_AFTER
+        } else if (shape == 5) { // Two entries that one clause pops.
+            const uint32_t more = 1u + pick(63);
+            clause(9, test(more));
+            change(no, 11); // ALU_POP2_AFTER
+            yes.push_back([=](Lane &lane) { return lane.id & more ? Flow::Next : run(no, lane); });
+            no.clear();
+        } else if (shape == 4) { // No jump around nested branches and loops either.
+            block(yes, depth + 1, in_loop);
+            change(yes, 10);
+        } else {
+            const uint32_t jump = pb.add_cf(0, (0x0Au << 23) | (shape == 1));
+            block(yes, depth + 1, in_loop);
+            if (in_loop && !pick(3)) {
+                const bool leave = pick(2);
+                pending.push_back(pb.add_cf(0, (leave ? 9u : 8u) << 23));
+                yes.push_back([=](Lane &) { return leave ? Flow::Break : Flow::Continue; });
+            }
+            if (shape == 1) {
+                // Vertices that jump and do not pop arrive with their mask off.
+                const bool pops = pick(2);
+                if (!pops) {
+                    pb.words[jump * 2 + 1] &= ~7u;
+                    pb.words[jump * 2] = pc();
+                    change(yes);
+                }
+                pb.add_cf(0, (0x0Eu << 23) | 1u);
+                if (pops) pb.words[jump * 2] = pc();
+            } else {
+                const uint32_t other = pb.add_cf(0, (0x0Du << 23) | (shape == 2));
+                pb.words[jump * 2] = other;
+                block(no, depth + 1, in_loop);
+                if (shape == 2) change(no, 10);
+                pb.words[other * 2] = pc();
+                if (shape == 3) {
+                    change(no);
+                    pb.add_cf(0, (0x0Eu << 23) | 1u);
+                }
+            }
+        }
+        body.push_back([=](Lane &lane) { return run(lane.id & bits ? no : yes, lane); });
+    }
+    void loop(Body &body, unsigned depth) {
+        const uint32_t counter = 3 + depth, turns = 1 + pick(3);
+        clause(8, op(0x30, counter, counter, 0));
+        const uint32_t start = pb.add_cf(0, 6u << 23);
+        // ALU_BREAK unless turns > counter.
+        clause(14, {alu_w0(253, 0, counter, 0, true), alu_op2_w1(0x43, 1, 1, false) | 4u, turns, 0});
+        clause(8, op(0x34, counter, counter, 1));
+        const auto outer = std::exchange(pending, {});
+        const uint32_t skip = pick(2) ? 1u + pick(63) : 0;
+        if (skip) clause(13, test(skip)); // ALU_CONTINUE
+        Body inner;
+        block(inner, depth + 1, true);
+        // The loop's own stack entry. The dispatch loop leaves a loop that ends with its mask off.
+        if (const uint32_t last = dispatched ? 0 : pick(3)) {
+            change(inner, last == 1 ? 15 : 10);
+            if (last == 1) clause(8, op(0x34, 2, 2, 1)); // ALU_ELSE_AFTER left no vertex to run this.
+        }
+        const uint32_t end = pb.add_cf(start + 1, 5u << 23);
+        pb.words[start * 2] = end + 1;
+        for (const uint32_t leave : pending) pb.words[leave * 2] = end;
+        pending = outer;
+        body.push_back([=](Lane &lane) {
+            for (uint32_t n = 0; n < turns; ++n)
+                if (!(lane.id & skip) && run(inner, lane) == Flow::Break) break;
+            return Flow::Next;
+        });
+    }
+    void block(Body &body, unsigned depth, bool in_loop) {
+        for (unsigned n = 1 + pick(3); n--;) {
+            const uint32_t kind = depth < 6 && budget ? pick(5) : 0;
+            budget -= kind > 1;
+            if (kind < 2) change(body);
+            else if (kind == 4) loop(body, depth);
+            else branch(body, depth, in_loop);
+        }
+    }
+    std::vector<uint32_t> pending; // the breaks and continues of the loop being built
+
+public:
+    RandomFlow(uint32_t seed, bool dispatched) : random(seed), dispatched(dispatched) {
+        if (dispatched) { // CF PUSH has no structured form.
+            pb.add_cf(1, 0x0Bu << 23);
+            pb.add_cf(0, (0x0Eu << 23) | 1u);
+        }
+        clause(8, {alu_w0(248, 0, 248, 0, true), alu_op2_w1(0x19, 2, 0)});
+        while (budget) block(program, 0, false);
+        pb.add_cf(2u << 15, (0x20u << 23) | (1u << 12)); // MEM_STREAM0: R2.x
+        pb.add_cf(cf_export_lo(60, 1, 2), cf_export_hi(true, 0, 1, 2, 3));
+        for (const auto &[at, words] : clauses) pb.words[at * 2] = pb.append_qwords(words);
+    }
+    std::vector<uint8_t> code() const { return pb.bytes(); }
+    uint32_t expected(uint32_t id) const {
+        Lane lane{id};
+        run(program, lane);
+        return lane.value;
+    }
+};
+
 void test_stream_capture_and_geometry_execution() {
     VkApplicationInfo app_info{
         VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "gx2_shader_abi_test", 1, "test", 1, VK_API_VERSION_1_3};
@@ -3878,6 +4036,42 @@ void test_stream_capture_and_geometry_execution() {
         assert(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
         assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
     };
+
+    // Random control flow, in structured form and through the dispatch loop.
+    for (uint32_t seed = 0; seed < 32; ++seed) {
+        const bool dispatched = seed % 4 == 3;
+        const RandomFlow flow(seed, dispatched);
+        const auto code = flow.code();
+        uint32_t regs[52]{};
+        gx2::VsTranslateInput vin{};
+        vin.code = code.data();
+        vin.size = static_cast<uint32_t>(code.size());
+        vin.regs = regs;
+        vin.vertex_id = true;
+        const auto sc = gx2::translate_stream_capture_program(vin);
+        assert(sc.recipe.error.empty() && sc.source_snapshot->dispatched == dispatched);
+        run_spirv_val(sc.recipe.spirv, "random_flow");
+        const VkPipeline pipe = make_compute_pipe(dev, pipe_layout, sc.recipe.spirv);
+
+        gx2::StreamCaptureTarget target{};
+        target.active_mask = 1;
+        target.stride = {1};
+        const auto disp =
+            gx2::pack_stream_capture_dispatch(sc.recipe.active_stream_mask, 64, 0, 0, buf_bda + 4096, target);
+        std::memset(buf_bytes, 0x55, 8192);
+        std::memcpy(buf_bytes, &disp.job, sizeof(disp.job));
+        gx2::abi::PushConstants pc{};
+        pc.job_records = gx2::abi::make_bda(buf_bda);
+        dispatch_compute(pipe, pc, disp.recipe.group_count[0]);
+        const auto *got = reinterpret_cast<const uint32_t *>(buf_bytes + 4096);
+        for (uint32_t id = 0; id < 64; ++id) {
+            if (got[id] != flow.expected(id))
+                std::fprintf(stderr, "random flow %u, vertex %u: %08x, want %08x\n", seed, id, got[id],
+                             flow.expected(id));
+            assert(got[id] == flow.expected(id));
+        }
+        vkDestroyPipeline(dev, pipe, nullptr);
+    }
 
     // 1. Plain Stream-Out: FetchRecord vertex pulling (base_vertex = -1), missing attribute default (0,0,0,1),
     //    sparse MEM_STREAM0 (offset=1, stride=4) + MEM_STREAM1 preserving sentinel 0x55555555.
@@ -6500,6 +6694,66 @@ void test_spirv_stays_lean() {
     std::puts("gx2_shader_abi_test: lean SPIR-V passed");
 }
 
+// The mask stack has a known depth in structured code, so a branch needs no run-time check of it, and a clause
+// that only runs with its mask set needs no test. Drivers nest the rest of a shader below an early return, so one
+// for each branch makes compile time grow faster than the shader.
+void test_structured_branches_stay_flat() {
+    const auto count = [](unsigned branches) {
+        ProgramBuilder pb;
+        const uint32_t test = 5 * branches + 1, set = test + 1;
+        for (unsigned n = 0; n < branches; ++n) {
+            const uint32_t pc = 5 * n;
+            pb.add_cf(test, 9u << 26);      // ALU_PUSH_BEFORE
+            pb.add_cf(pc + 3, 0x0Au << 23); // JUMP to the ELSE
+            pb.add_cf(set, cf_alu(1));
+            pb.add_cf(pc + 5, (0x0Du << 23) | 1u); // ELSE past the last clause, with a POP
+            pb.add_cf(set, 10u << 26);             // ALU_POP_AFTER
+        }
+        pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+        pb.append_qwords({alu_w0(0, 0, 248, 0, true), alu_op2_w1(0x20, 1, 0, false) | 4u}); // PRED_SETE R0.x, 0
+        pb.append_qwords({alu_w0(2, 0, 249, 0, true), alu_op2_w1(0x00, 2, 0)});             // R2.x += 1
+        const auto ps = translate_program(pb);
+        assert(ps.error.empty() && !ps.source_snapshot->dispatched);
+        run_spirv_val(ps.spirv, "flat_branches");
+        std::array<size_t, 3> out{0, 0, ps.spirv.size()};
+        for_each_inst(ps.spirv, [&](spv::Op op, const uint32_t *) {
+            out[0] += op == spv::Op::OpReturn;
+            out[1] += op == spv::Op::OpSelectionMerge;
+        });
+        return out;
+    };
+    const auto one = count(1), many = count(41);
+    assert(many[0] == one[0]);          // no early returns
+    assert(many[1] == one[1] + 40 * 2); // one selection for the JUMP and one for the ELSE
+    const size_t words = (many[2] - one[2]) / 40;
+    assert(words < 250);
+    std::printf("gx2_shader_abi_test: structured branches stay flat, %zu words each\n", words);
+}
+
+// Only the dispatch loop tracks a mask stack whose depth depends on the path.
+void test_unbalanced_mask_stack_uses_dispatch() {
+    const auto dispatched = [](std::initializer_list<std::pair<uint32_t, uint32_t>> flow) {
+        ProgramBuilder pb;
+        for (const auto &[w0, w1] : flow) pb.add_cf((w1 >> 29) & 1 ? uint32_t(flow.size()) + 1 : w0, w1);
+        pb.add_cf(cf_export_lo(0, 0, 2), cf_export_hi(true, 0, 1, 2, 3));
+        pb.append_qwords({alu_w0(2, 0, 249, 0, true), alu_op2_w1(0x00, 2, 0)}); // R2.x += 1
+        const auto ps = translate_program(pb);
+        assert(ps.error.empty());
+        return ps.source_snapshot->dispatched;
+    };
+    constexpr uint32_t push = 9u << 26, pop = 10u << 26, pop2 = 11u << 26, flip = 15u << 26;
+    constexpr uint32_t jump = 0x0Au << 23, loop = 4u << 23, end = 5u << 23;
+    assert(!dispatched({{0, push}, {3, jump | 1}, {0, pop}}));
+    assert(dispatched({{0, push}, {3, jump}, {0, pop}})); // joins at depths 1 and 0
+    assert(dispatched({{0, pop}}));
+    assert(dispatched({{0, push}, {0, pop2}}));
+    assert(dispatched({{0, flip}}));
+    assert(!dispatched({{3, loop}, {0, flip}, {1, end}}));
+    assert(!dispatched({{0, push}, {4, loop}, {0, pop}, {2, end}, {0, pop}}));
+    assert(dispatched({{0, push}, {4, loop}, {0, pop2}, {2, end}, {0, pop}})); // pops an entry from outside the loop
+    std::puts("gx2_shader_abi_test: unbalanced mask stacks use the dispatch loop");
+}
+
 void test_cube_address_folding() {
     auto has_op_name = [](const std::vector<uint32_t> &spv, const char *want) {
         bool found = false;
@@ -6782,6 +7036,8 @@ int main(int argc, char **argv) {
     test_step_rate_division_is_guarded();
     test_export_burst_past_last_register_is_rejected();
     test_spirv_stays_lean();
+    test_structured_branches_stay_flat();
+    test_unbalanced_mask_stack_uses_dispatch();
     test_cube_address_folding();
     test_ps_front_face_input();
     test_negative_mismatched_offset();

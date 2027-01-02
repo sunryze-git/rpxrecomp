@@ -548,6 +548,8 @@ struct DirectSpvTranslator {
     std::array<CubeTag, 4> cube_pv_tags{};
     CubeTag cube_ps_tag{};
     std::vector<uint32_t> cube_dirs;
+    // Cleared at the first branch. A fold moves the sample by a rounding step, so a change here changes images.
+    bool cube_folds = false;
 
     void clear_cube_tags() {
         cube_reg_tags = {};
@@ -1277,7 +1279,7 @@ struct DirectSpvTranslator {
             v_act = m.global_var(spv::StorageClass::Private, m.t_bool(), "act");
             v_pred = m.global_var(spv::StorageClass::Private, m.t_bool(), "pred");
             v_stk = m.global_var(spv::StorageClass::Private, m.t_arr(m.t_bool(), stack_depth), "stk");
-            v_sp = m.global_var(spv::StorageClass::Private, i32, "sp");
+            if (dispatched) v_sp = m.global_var(spv::StorageClass::Private, i32, "sp");
             v_loop_steps = m.global_var(spv::StorageClass::Private, m.t_u32(), "loop_steps");
         }
 
@@ -3839,7 +3841,7 @@ struct DirectSpvTranslator {
                         auto cvec = fn.res(m.t_v4f(), spv::Op::OpFunctionCall, get_fn_cube_addr(), cdir, coords);
                         uint32_t cid = 0;
                         // Only canonical operand pairs can be folded back to the original direction.
-                        if (act_known_true && !group_guard && source[0] == source[7] && source[2] == source[7] &&
+                        if (cube_folds && act_known_true && !group_guard && source[0] == source[7] && source[2] == source[7] &&
                             source[1] == source[6] && source[3] == source[4]) {
                             cid = uint32_t(cube_dirs.size()) + 1u;
                             cube_dirs.push_back(cdir);
@@ -5508,25 +5510,17 @@ struct DirectSpvTranslator {
         fn.label(l_d);
     }
 
-    void emit_pops(FnBuilder &fn, uint32_t n, uint32_t pc_var = 0, uint32_t break_lbl = 0) {
+    void emit_pops(FnBuilder &fn, uint32_t n, uint32_t pc_var, uint32_t break_lbl) {
         if (!n) return;
         uint32_t i32 = m.t_i32(), b_t = m.t_bool();
         uint32_t cur_sp = fn.load(i32, v_sp);
         uint32_t under = fn.res(b_t, spv::Op::OpSLessThan, cur_sp, m.c_i32(int32_t(n)));
-        if (pc_var) {
-            uint32_t l_bad = m.fresh(), l_ok = m.fresh();
-            fn.if_cond(under, l_ok, l_bad, l_ok);
-            fn.label(l_bad);
-            fn.store(pc_var, m.c_i32(-1));
-            fn.branch(break_lbl);
-            fn.label(l_ok);
-        } else if (snap.register_draw) {
-            uint32_t l_bad = m.fresh(), l_ok = m.fresh();
-            fn.if_cond(under, l_ok, l_bad, l_ok);
-            fn.label(l_bad);
-            fn.ret();
-            fn.label(l_ok);
-        }
+        uint32_t l_bad = m.fresh(), l_ok = m.fresh();
+        fn.if_cond(under, l_ok, l_bad, l_ok);
+        fn.label(l_bad);
+        fn.store(pc_var, m.c_i32(-1));
+        fn.branch(break_lbl);
+        fn.label(l_ok);
         uint32_t nsp = fn.res(i32, spv::Op::OpISub, cur_sp, m.c_i32(int32_t(n)));
         fn.store(v_sp, nsp);
         fn.store(v_act, fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, nsp)));
@@ -5538,64 +5532,92 @@ struct DirectSpvTranslator {
     }
 
     void emit_straight_line(FnBuilder &fn) {
-        struct Jump { uint32_t target, pop, else_lbl, merge_lbl; };
-        struct Loop { uint32_t first, end, hdr_lbl, counter, cont_lbl, merge_lbl, old_idx, old_sp, saved_act, if_merge; };
+        // What the translation knows of the execution mask. shader_needs_dispatch() leaves only programs here whose
+        // stack depth is the same on every path to an instruction.
+        struct Mask {
+            uint32_t depth = 0;
+            uint32_t known = 0;  // bit n: stack entry n is true
+            bool active = true;  // v_act is true
+        };
+        struct Jump { uint32_t target, pop, else_lbl, merge_lbl; Mask taken; };
+        struct Loop { uint32_t first, end, hdr_lbl, counter, cont_lbl, merge_lbl, old_idx, saved_act, if_merge; Mask outer; };
         std::vector<Jump> jumps;
         std::vector<Loop> loops;
         uint32_t i32 = m.t_i32(), b_t = m.t_bool();
-        bool act_known_true = true;
+        Mask mask;
         clear_cube_tags();
         cube_dirs.clear();
+        cube_folds = true;
+        auto stop_cube_folds = [&] {
+            clear_cube_tags();
+            cube_folds = false;
+        };
+        auto stack_entry = [&](uint32_t depth) {
+            return fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, m.c_i32(int32_t(depth)));
+        };
+        auto holds = [&](uint32_t pops) {
+            if (pops > mask.depth) error = "execution mask stack underflow";
+            return pops <= mask.depth;
+        };
+        auto push = [&] {
+            if (mask.depth == stack_depth) {
+                error = "execution mask stack overflow";
+                return;
+            }
+            fn.store(stack_entry(mask.depth), mask.active ? m.c_bool(true) : fn.load(b_t, v_act));
+            mask.known = (mask.known & ~(1u << mask.depth)) | uint32_t(mask.active) << mask.depth;
+            ++mask.depth;
+        };
+        auto pop = [&](uint32_t n) {
+            if (!n || !holds(n)) return;
+            mask.depth -= n;
+            mask.active = (mask.known >> mask.depth) & 1u;
+            fn.store(v_act, mask.active ? m.c_bool(true) : fn.load(b_t, stack_entry(mask.depth)));
+        };
+        auto meet = [&](const Mask &other) {
+            mask.known &= other.known;
+            mask.active &= other.active;
+        };
 
         for (uint32_t pc = 0; pc * 8 < snap.code.size(); ++pc) {
             while (!jumps.empty() && jumps.back().target == pc) {
-                act_known_true = false;
-                clear_cube_tags();
+                stop_cube_folds();
                 auto j = jumps.back();
                 jumps.pop_back();
+                fn.branch(j.merge_lbl);
                 if (j.pop) {
-                    if (!fn.terminated) fn.branch(j.merge_lbl);
                     fn.label(j.else_lbl);
-                    emit_pops(fn, j.pop);
-                    if (!fn.terminated) fn.branch(j.merge_lbl);
-                } else {
-                    if (!fn.terminated) fn.branch(j.merge_lbl);
+                    std::swap(mask, j.taken);
+                    pop(j.pop);
+                    fn.branch(j.merge_lbl);
                 }
+                meet(j.taken);
                 fn.label(j.merge_lbl);
             }
             uint32_t w0 = word(pc * 2), w1 = word(pc * 2 + 1);
             if ((w1 >> 29) & 1) {
                 uint32_t op = (w1 >> 26) & 15u;
                 bool loop_alu = snap.register_draw && !loops.empty() && (op == 13 || op == 14);
+                const bool was_active = mask.active;
                 uint32_t was_act = loop_alu ? fn.load(b_t, v_act) : 0u;
-                if (op == 9) {
-                    uint32_t spv = fn.load(i32, v_sp);
-                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spv), fn.load(b_t, v_act));
-                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, spv, m.c_i32(1)));
-                }
-                emit_alu_clause(fn, w0, w1, act_known_true);
+                if (op == 9) push();
+                emit_alu_clause(fn, w0, w1, mask.active);
                 if (loop_alu) {
-                    act_known_true = false;
-                clear_cube_tags();
+                    stop_cube_folds();
                     uint32_t test = fn.res(b_t, spv::Op::OpLogicalAnd, was_act, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)));
                     uint32_t l_br = m.fresh(), l_ok = m.fresh();
                     fn.if_cond(test, l_ok, l_br, l_ok);
                     fn.label(l_br);
                     fn.branch(op == 14 ? loops.back().merge_lbl : loops.back().cont_lbl);
                     fn.label(l_ok);
+                    // Invocations that lost their mask bit have left.
+                    mask.active = was_active;
                 }
-                if (op == 10 || op == 11) { act_known_true = false; clear_cube_tags(); emit_pops(fn, op - 9u); }
-                if (op == 15) {
-                    act_known_true = false;
-                clear_cube_tags();
-                    if (snap.register_draw) {
-                        uint32_t cur_sp = fn.load(i32, v_sp);
-                        uint32_t l_bad = m.fresh(), l_ok = m.fresh();
-                        fn.if_cond(fn.res(b_t, spv::Op::OpSLessThan, cur_sp, m.c_i32(1)), l_ok, l_bad, l_ok);
-                        fn.label(l_bad); fn.ret(); fn.label(l_ok);
-                    }
-                    uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
-                    uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
+                if (op == 10 || op == 11) { stop_cube_folds(); pop(op - 9u); }
+                if (op == 15 && holds(1)) {
+                    mask.active = false;
+                    stop_cube_folds();
+                    uint32_t top = fn.load(b_t, stack_entry(mask.depth - 1));
                     fn.store(v_act, fn.res(b_t, spv::Op::OpLogicalAnd, top, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act))));
                 }
                 continue;
@@ -5605,7 +5627,7 @@ struct DirectSpvTranslator {
             if ((w1 >> 28) & 1) {
                 if (op == 0x27 || op == 0x28) {
                     if (snap.register_draw) {
-                        bool need_guard = !act_known_true || whole_quad(w1) || (!snap.is_vertex && (w1 & (1u << 22)));
+                        bool need_guard = !mask.active || whole_quad(w1) || (!snap.is_vertex && (w1 & (1u << 22)));
                         if (need_guard) {
                             uint32_t l_in = m.fresh(), l_out = m.fresh();
                             fn.if_cond(emit_cf_mask(fn, w1), l_out, l_in, l_out);
@@ -5624,32 +5646,31 @@ struct DirectSpvTranslator {
                 }
             } else {
                 uint32_t count = (((w1 >> 10) & 7u) | (snap.register_draw ? ((w1 >> 16) & 8u) : 0u)) + 1u;
-                uint32_t pop = w1 & 7u, cf_const = (w1 >> 3) & 31u;
+                uint32_t pops = w1 & 7u, cf_const = (w1 >> 3) & 31u;
                 if ((op == 0x0A || op == 0x0D) && !jumps.empty() && w0 > jumps.back().target)
-                    share_branch_pops(snap.code, jumps.back().target, w0, pop);
+                    share_branch_pops(snap.code, jumps.back().target, w0, pops);
                 switch (op) {
                 case 0x00: break;
                 case 0x01: {
-                    bool mask = snap.register_draw && !snap.is_vertex && (w1 & ((1u << 30) | (1u << 22)));
+                    bool masked = snap.register_draw && !snap.is_vertex && (w1 & ((1u << 30) | (1u << 22)));
                     uint32_t saved = 0;
-                    if (mask) {
+                    if (masked) {
                         saved = fn.load(b_t, v_act);
                         fn.store(v_act, emit_cf_condition(fn, w1));
                     }
-                    emit_tex_clause(fn, w0, count, mask ? false : act_known_true);
-                    if (mask) fn.store(v_act, saved);
+                    emit_tex_clause(fn, w0, count, masked ? false : mask.active);
+                    if (masked) fn.store(v_act, saved);
                     break;
                 }
-                case 0x02: case 0x03: emit_tex_clause(fn, w0, count, act_known_true, true); break;
+                case 0x02: case 0x03: emit_tex_clause(fn, w0, count, mask.active, true); break;
                 case 0x15: case 0x16: case 0x17: emit_emit_vertex(fn, op); break;
                 case 0x04: case 0x06: case 0x07: {
-                    act_known_true = false;
-                clear_cube_tags();
+                    stop_cube_folds();
                     Loop lp{};
                     lp.first = pc + 1;
                     lp.end = w0 - 1;
                     lp.old_idx = fn.local_var(i32, fn.load(i32, v_aL));
-                    lp.old_sp = fn.local_var(i32, fn.load(i32, v_sp));
+                    lp.outer = mask;
                     lp.saved_act = fn.local_var(b_t, fn.load(b_t, v_act));
                     lp.if_merge = m.fresh();
                     uint32_t l_enter = m.fresh();
@@ -5690,16 +5711,14 @@ struct DirectSpvTranslator {
                         if (op == 4) fn.store(v_aL, fn.res(i32, spv::Op::OpIAdd, init_aL, fn.res(i32, spv::Op::OpIMul, i_val, step)));
                         lp.counter = v_i;
                     }
-                    uint32_t osp = fn.load(i32, lp.old_sp);
-                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, osp, m.c_i32(1)));
                     fn.store(v_act, m.c_bool(true));
-                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, osp), m.c_bool(true));
+                    mask.active = true;
+                    push();
                     loops.push_back(lp);
                     break;
                 }
                 case 0x05: {
-                    act_known_true = false;
-                clear_cube_tags();
+                    stop_cube_folds();
                     Loop lp = loops.back();
                     loops.pop_back();
                     if ((w1 >> 8) & 3u) {
@@ -5721,7 +5740,7 @@ struct DirectSpvTranslator {
                     fn.label(lp.merge_lbl);
                     fn.branch(lp.if_merge);
                     fn.label(lp.if_merge);
-                    fn.store(v_sp, fn.load(i32, lp.old_sp));
+                    mask = lp.outer;
                     fn.store(v_aL, fn.load(i32, lp.old_idx));
                     fn.store(v_act, fn.load(b_t, lp.saved_act));
                     break;
@@ -5732,48 +5751,40 @@ struct DirectSpvTranslator {
                     fn.label(l_br);
                     fn.branch(op == 8 ? loops.back().cont_lbl : loops.back().merge_lbl);
                     fn.label(l_ok);
+                    mask.active = false;
+                    stop_cube_folds();
                     break;
                 }
                 case 0x0A:
-                    act_known_true = false;
-                clear_cube_tags();
+                    stop_cube_folds();
                     if (snap.register_draw) {
-                        uint32_t l_then = m.fresh(), l_else = pop ? m.fresh() : 0u, l_merge = m.fresh();
-                        fn.if_cond(emit_cf_condition(fn, w1), l_merge, l_then, pop ? l_else : l_merge);
+                        uint32_t l_then = m.fresh(), l_else = pops ? m.fresh() : 0u, l_merge = m.fresh();
+                        fn.if_cond(emit_cf_condition(fn, w1), l_merge, l_then, pops ? l_else : l_merge);
                         fn.label(l_then);
-                        jumps.push_back({w0, pop, l_else, l_merge});
+                        jumps.push_back({w0, pops, l_else, l_merge, mask});
+                        // A whole quad can enter for the sake of one active pixel.
+                        mask.active |= !whole_quad(w1);
                     }
                     break;
-                case 0x0B: {
-                    uint32_t spv = fn.load(i32, v_sp);
-                    fn.store(fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spv), fn.load(b_t, v_act));
-                    fn.store(v_sp, fn.res(i32, spv::Op::OpIAdd, spv, m.c_i32(1)));
+                case 0x0B: push(); break;
+                case 0x0D: {
+                    stop_cube_folds();
+                    if (!holds(1)) break;
+                    uint32_t top = fn.load(b_t, stack_entry(mask.depth - 1));
+                    uint32_t nact = fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)),
+                                           snap.register_draw ? emit_cf_condition(fn, w1, top) : top);
+                    fn.store(v_act, nact);
+                    mask.active = false;
+                    if (snap.register_draw) {
+                        uint32_t l_then = m.fresh(), l_else = pops ? m.fresh() : 0u, l_merge = m.fresh();
+                        fn.if_cond(nact, l_merge, l_then, pops ? l_else : l_merge);
+                        fn.label(l_then);
+                        jumps.push_back({w0, pops, l_else, l_merge, mask});
+                        mask.active = true;
+                    }
                     break;
                 }
-                case 0x0D:
-                    act_known_true = false;
-                clear_cube_tags();
-                    if (!snap.register_draw) {
-                        uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
-                        uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
-                        fn.store(v_act, fn.res(b_t, spv::Op::OpLogicalAnd, top, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act))));
-                    } else {
-                        uint32_t cur_sp = fn.load(i32, v_sp);
-                        uint32_t l_bad = m.fresh(), l_ok = m.fresh();
-                        fn.if_cond(fn.res(b_t, spv::Op::OpSLessThan, cur_sp, m.c_i32(1)), l_ok, l_bad, l_ok);
-                        fn.label(l_bad); fn.ret(); fn.label(l_ok);
-                        uint32_t spm1 = fn.res(i32, spv::Op::OpISub, fn.load(i32, v_sp), m.c_i32(1));
-                        uint32_t top = fn.load(b_t, fn.ac(m.t_ptr(spv::StorageClass::Private, b_t), v_stk, spm1));
-                        uint32_t nact = fn.res(b_t, spv::Op::OpLogicalAnd, fn.res(b_t, spv::Op::OpLogicalNot, fn.load(b_t, v_act)),
-                                               emit_cf_condition(fn, w1, top));
-                        fn.store(v_act, nact);
-                        uint32_t l_then = m.fresh(), l_else = pop ? m.fresh() : 0u, l_merge = m.fresh();
-                        fn.if_cond(nact, l_merge, l_then, pop ? l_else : l_merge);
-                        fn.label(l_then);
-                        jumps.push_back({w0, pop, l_else, l_merge});
-                    }
-                    break;
-                case 0x0E: act_known_true = false; clear_cube_tags(); emit_pops(fn, pop); break;
+                case 0x0E: stop_cube_folds(); pop(pops); break;
                 case 0x13: clear_cube_tags(); fn.res(m.t_void(), spv::Op::OpFunctionCall, get_fn_fetch_attrs()); break;
                 case 0x14: break;
                 default: break;
