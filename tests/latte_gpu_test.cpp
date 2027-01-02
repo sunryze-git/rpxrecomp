@@ -2221,6 +2221,17 @@ void raster_registers() {
     gpu_word(ps + 28, (0x19 << 7) | (1 << 4));
     gpu_word(ps + 32, (1u << 31) | 258 | (1 << 9) | (1 << 10));
     gpu_word(ps + 36, (0x19 << 7) | (1 << 4) | (1 << 29));
+    // The same reads, with green 1 only for a relative read of the NaN 0x7FFFFFFF: SETE_INT, then AND_INT with 1.0.
+    // Vulkan leaves open what a NaN gives in a UNORM target.
+    constexpr uint32_t nan_ps = ps + 0x100;
+    std::memcpy(ram + nan_ps, ram + ps, 32);
+    gpu_word(nan_ps + 4, (8u << 26) | (4 << 18));
+    gpu_word(nan_ps + 32, (1u << 31) | 258 | (1 << 9) | (1 << 10) | (253 << 13));
+    gpu_word(nan_ps + 36, (0x3A << 7) | (1 << 4) | (1 << 29));
+    gpu_word(nan_ps + 40, 0x7FFFFFFF);
+    gpu_word(nan_ps + 44, 0);
+    gpu_word(nan_ps + 48, (1u << 31) | 254 | (1 << 10) | (249 << 13));
+    gpu_word(nan_ps + 52, (0x30 << 7) | (1 << 4) | (1 << 29));
     auto draw = [&](uint32_t address, float x, float red, float offset) {
         auto &out = state.color_buffers[0].surface;
         out = fixture_surface(address);
@@ -2239,6 +2250,9 @@ void raster_registers() {
     auto first = draw(target, 0, 0.25f, 0);
     auto clipped = draw(target + 0x1000, 4, 1, 1);
     auto last = draw(target + 0x2000, 0, 0.5f, 1);
+    state.pixel_shader = nan_ps;
+    regs.ps_size = 56;
+    auto inside = draw(target + 0x5000, 0, 1, 1);
     auto below = draw(target + 0x3000, 0, 1, -3);
     auto above = draw(target + 0x4000, 0, 1, 254);
     raster.flush();
@@ -2246,8 +2260,9 @@ void raster_registers() {
     expect_rgba(rec.readback(first), {64, 191, 0, 255});
     expect_rgba(rec.readback(clipped), {0, 0, 255, 255});
     expect_rgba(rec.readback(last), {128, 64, 0, 255});
-    expect_rgba(rec.readback(below), {255, 0, 0, 255});
-    expect_rgba(rec.readback(above), {255, 0, 0, 255});
+    expect_rgba(rec.readback(inside), {255, 0, 0, 255});
+    expect_rgba(rec.readback(below), {255, 255, 0, 255});
+    expect_rgba(rec.readback(above), {255, 255, 0, 255});
 }
 
 void write_floats(uint32_t address, std::initializer_list<float> values) {
