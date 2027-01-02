@@ -3,6 +3,7 @@
 Bug reports, tests, documentation, fixes and new features are welcome.
 
 - Search existing issues and pull requests before starting.
+- Read [Principles and goals](docs/principles.md) to see what the project values.
 - For a larger change, open an issue first to agree on the problem, scope and how to test it.
 - Small fixes can go straight to a pull request.
 

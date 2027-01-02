@@ -102,6 +102,7 @@ supported platform. The [Windows cross-build](docs/usage.md#windows) is experime
 | [Internals](docs/internals.md) | Source layout, and how code is found and translated |
 | [Console behavior](docs/console-behavior.md) | What a Wii U does in timing and order, how it was measured, and how ours differs |
 | **Develop** | |
+| [Principles and goals](docs/principles.md) | What the project values, its priorities and the proof a change needs |
 | [Contributing](CONTRIBUTING.md) | Branches, tests and pull requests |
 | [Runtime reference](docs/runtime.md) | Console storage, crash reports, tracing, input and IOSU |
 | [Environment variables](docs/environment.md) | Settings for a single run |

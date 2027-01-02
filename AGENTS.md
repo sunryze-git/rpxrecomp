@@ -1,5 +1,6 @@
 # Working on rpxrecomp
 
+Read [docs/principles.md](docs/principles.md) for what the project values and where it is going.
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) for branches, commits, checks, pull requests and merging.
 These are the extra rules for coding agents.
 
