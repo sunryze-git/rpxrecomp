@@ -17,8 +17,13 @@ name and returns. Pass it to `wait` later. A long wait can run in the background
 `wait` prints each change and ends with the result.
 
 `--host` defaults to `build/recomp/host/cafe`. The bundles, IOSU and root come from the folder of that build if it
-has them, or else from `build/recomp`. Name another with `--recomp`. Comparing images needs Pillow, which
-`scripts/shell.sh` has.
+has them, or else from the `recomp` folder of `config.json`, or else from `build/recomp`. The baseline runs those
+in the folder of `--base`, or the same as `--host` if that folder has no `bundles`. The result names what ran.
+
+To run one set on both sides, name its folder with `--recomp`. `--base-recomp` names one for the baseline alone.
+Without `--base`, it compares the code of two folders on the same host.
+
+Comparing images needs Pillow, which `scripts/shell.sh` has.
 
 ## Commands
 

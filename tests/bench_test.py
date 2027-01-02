@@ -28,6 +28,8 @@ from pathlib import Path
 from PIL import Image
 env = os.environ
 assert env["CAFE_BENCH_JOB"] and "SECRET" not in env and (Path(env["RECOMP_NAND"]) / "mlc").is_dir()
+code = Path(sys.argv[1]), Path(env["RECOMP_BUNDLES"], "fake/fake.so"), Path(env["RECOMP_IOSU"]), Path(env["RECOMP_ROOT"], "app.so")
+print("{MARK} runs", *(path.read_text() for path in code), file=sys.stderr)
 with open(env["FAKE_LOG"], "a") as log:
     log.write(f"start {MARK} {time.time()}\\n")
     log.flush()
@@ -68,6 +70,7 @@ assert settle == "2,10"
 assert not list(os.scandir(env["XDG_CACHE_HOME"])), "the caches are not empty"
 name = os.path.basename(os.getcwd())
 if name == env.get("FAKE_CRASH"): sys.exit("replay broke")
+if "FAKE_EDIT" in env: open(capture, "a").write("late")
 for n in range(3 + int(passes)):
     for f in range(14):
         cost = float(env.get("FAKE_COST", 2)) * (1 if n else 10) * (8 if f == 3 else 30 if n and f < 2 else 1)
@@ -603,6 +606,86 @@ class BenchTest(unittest.TestCase):
         self.wait(job, code=1)
         self.assertIn("changed after", self.load(job)["reason"])
 
+    def build(self, name):
+        """A build folder with a host and recompiled code of its own."""
+        for path in ("bundles/fake/fake.so", "iosu/iosu.so", "root/app.so"):
+            (self.dir / name / path).parent.mkdir(parents=True)
+            (self.dir / name / path).write_text(name)
+        (self.dir / name / "host").mkdir()
+        return self.host(f"{name}/host/cafe")
+
+    def test_each_side_runs_the_code_of_its_own_build(self):
+        new, old, lone = self.build("new"), self.build("old"), self.host("a/lone")
+        recomp = self.dir / "recomp"
+        (recomp / "bundles/fake/fake.so").write_text("other")
+        (recomp / "iosu/iosu.so").write_text("other")
+        (recomp / "root/app.so").write_text("other")
+        known = set()
+        for args, candidate, baseline in (
+            (["--base", old], "new", "old"),
+            (["--base", lone], "new", "new"),  # No code of its own.
+            (["--base", old, "--recomp", recomp], "other", "other"),
+            (["--base", old, "--base-recomp", recomp], "new", "other"),
+            (["--base-recomp", recomp], "new", "other"),
+        ):
+            with self.subTest(args=args[::2]):
+                fresh = ["--fresh", "--reason", "test"]
+                done = self.bench("submit", "shots", "fake", "--host", new, *fresh, *args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                job = self.state / "jobs" / done.stdout.strip()
+                self.wait(job.name)
+                base = str(args[1].relative_to(self.dir)) if args[0] == "--base" else "new/host/cafe"
+                sides = dict(candidate=("new/host/cafe", *[candidate] * 4), baseline=(base, *[baseline] * 4))
+                ran, warmed = {}, set()
+                for log in (job / "out").glob("*/log.txt"):
+                    host, _, *code = log.read_text().splitlines()[0].split()
+                    if log.parent.name.startswith("warmup-"):
+                        warmed.add((host, *code))
+                    else:
+                        ran[log.parent.name] = (host, *code)
+                self.assertEqual(ran, sides)
+                # Shader caches of an earlier case are used again.
+                self.assertEqual(warmed, set(sides.values()) - known)
+                known |= warmed
+                result = (job / "result.txt").read_text()
+                folders = [str(self.dir / {"other": "recomp"}.get(name, name)) for name in (candidate, baseline)]
+                text = f"candidate {folders[0]}" if candidate != baseline else folders[0]
+                self.assertRegex(result, f"recompiled code: .*{re.escape(text)}\n")
+
+    def test_a_baseline_without_the_title_is_an_error(self):
+        new, old = self.build("new"), self.build("old")
+        (self.dir / "old/bundles/fake/fake.so").unlink()
+        done = self.bench("submit", "shots", "fake", "--host", new, "--base", old)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn(f"{self.dir / 'old/bundles/fake/fake.so'}", done.stderr)
+
+    def test_code_that_changes_between_runs_stops_the_job(self):
+        new, old = self.build("new"), self.build("old")
+        # The new host comes first, and rebuilds the code that the old one is about to run.
+        iosu, text = self.dir / "old/iosu/iosu.so", new.read_text()
+        new.write_text(text.replace("code = ", f"Path({str(iosu)!r}).write_text('late')\ncode = ", 1))
+        job = self.bench("submit", "shots", "fake", "--host", new, "--base", old).stdout.strip()
+        self.wait(job, code=1)
+        self.assertIn(f"{self.dir / 'old'} changed after", self.load(job)["reason"])
+
+    def test_nothing_is_kept_of_a_run_whose_code_changed(self):
+        new = self.build("new")
+        iosu, text = self.dir / "new/iosu/iosu.so", new.read_text()
+        new.write_text(text.replace("code = ", f"Path({str(iosu)!r}).write_text('late')\ncode = ", 1))
+        for args in ([], ["--cold"]):  # Without a warm-up, the run that makes the images comes first.
+            iosu.write_text("new")
+            self.wait(self.bench("submit", "shots", "fake", "--host", new, *args).stdout.strip(), code=1)
+            for kind in ("captures", "seeds", "results"):
+                self.assertEqual(list((self.state / kind).glob("*")), [], kind)
+
+    def test_changed_code_of_the_baseline_stops_the_job(self):
+        new, old = self.build("new"), self.build("old")
+        with self.held_queue():
+            job = self.bench("submit", "shots", "fake", "--host", new, "--base", old).stdout.strip()
+            (self.dir / "old/iosu/iosu.so").write_text("changed")
+        self.wait(job, code=1)
+        self.assertIn(f"{self.dir / 'old'} changed after", self.load(job)["reason"])
+
     def test_images_and_reuse(self):
         old, same, new = self.host("old"), self.host("same", color=11), self.host("new", color=200)
         self.assertEqual(self.submit("shots", same, "--base", old, "--wait").returncode, 0)
@@ -699,6 +782,11 @@ class BenchTest(unittest.TestCase):
         self.assertEqual("".join(runs), "bccbbc")
         # The same question has its answer, until the capture changes.
         self.assertIn("same job exists", self.replay("--base-env", "A=1", "--host-env", "FAKE_COST=3").stderr)
+
+    def test_replay_of_a_capture_that_changes_stops(self):
+        done = self.replay("--host-env", "FAKE_EDIT=1")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("changed after the job was submitted", done.stdout)
 
     def test_replay_of_other_images_is_no_gain(self):
         for setting, text in (

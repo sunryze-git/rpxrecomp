@@ -788,9 +788,9 @@ def check_cover(storages):
 
 def sides(spec):
     """What each side of a job runs, as a spec of its own."""
-    # Older jobs have one set of settings.
+    # Older jobs have one set of settings, and like replays one set of recompiled code.
     env = spec.get("base_env", spec["env"])
-    old = dict(baseline=spec | dict(host=spec["base"], env=env)) if spec["base"] else {}
+    old = dict(baseline=spec | dict(host=spec["base"], env=env) | spec.get("base_code", {})) if spec["base"] else {}
     return old | dict(candidate=spec)
 
 
@@ -859,6 +859,15 @@ def watched(job, name):
         yield
     finally:
         check_kernel(job, name, started)
+
+
+def check_input(spec):
+    """Stop if the capture or the recompiled code of a side is no longer what the job was submitted for."""
+    if spec["kind"] == "replay":
+        if capture_digest(spec["title"]["capture"]) != spec["libraries"]:
+            raise Stopped(f"{spec['title']['capture']} changed after the job was submitted")
+    elif library_digests(spec["recomp"], spec["title"]["bundle"]) != spec["libraries"]:
+        raise Stopped(f"the libraries in {spec['recomp']} changed after the job was submitted")
 
 
 def launch(job, spec, out, cache, timed):
@@ -987,6 +996,7 @@ def launch(job, spec, out, cache, timed):
         raise Stopped(f"the title had ended before its CPU time was read, see {out / 'log.txt'}")
     if storages and covered != [True]:
         raise Stopped(f"the title may have used {', '.join(storages)} instead of its copy")
+    check_input(spec)  # The title read it in place.
     return summarize(rows, *marks, gpu, clock) if timed else None
 
 
@@ -1188,6 +1198,7 @@ def play(job, spec, name, hashes=False):
         after = reading()
     if proc.returncode:
         raise Stopped(f"the replay {failure(proc.returncode, out)}")
+    check_input(spec)  # It read the capture in place.
     passes, skipped = {}, 0
     for line in (out / "replay.txt").read_text().splitlines():
         if m := re.match(r"pass \d+ skipped (\d+) draws", line):
@@ -1631,11 +1642,8 @@ def supervise_submitted(job_id, alive):
     with supervise(job):
         job.enter()
         job.gpu = True
-        if spec["kind"] == "replay":
-            if capture_digest(spec["title"]["capture"]) != spec["libraries"]:
-                raise Stopped(f"{spec['title']['capture']} changed after the job was submitted")
-        elif library_digests(spec["recomp"], spec["title"]["bundle"]) != spec["libraries"]:
-            raise Stopped(f"the libraries in {spec['recomp']} changed after the job was submitted")
+        for side in sides(spec).values():
+            check_input(side)
         code, lines = dict(shots=shots_job, time=time_job, replay=replay_job)[spec["kind"]](job, spec)
         about = spec["machine"]
         lines += [
@@ -1645,6 +1653,11 @@ def supervise_submitted(job_id, alive):
             side: " ".join(f"{k}={v}" for k, v in sorted(one["env"].items())) or "none"
             for side, one in sides(spec).items()
         }
+        folders = {side: one["recomp"] for side, one in sides(spec).items()}
+        if len(set(folders.values())) > 1:
+            lines.append("recompiled code: " + ", ".join(f"{side} {path}" for side, path in folders.items()))
+        elif spec["recomp"]:
+            lines.append(f"recompiled code: {spec['recomp']}")
         if spec["kind"] != "shots":
             modes = [
                 (spec["title"].get("env", {}) | one["env"]).get("RECOMP_LATTE_RENDERER_MODE", RENDERER_MODE)
@@ -1673,6 +1686,17 @@ def library_digests(recomp, bundle):
         return {str(f.relative_to(recomp)): file_digest(f) for f in files}
     except OSError as error:
         raise SystemExit(f"bench: {error}. Name a build folder with bundles, iosu and root with --recomp") from None
+
+
+def recompiled_code(recomp, bundle):
+    """What a job records about the folder with the recompiled code of one side."""
+    storages = named_storages(recomp)
+    check_cover(storages)
+    return dict(
+        recomp=str(recomp.resolve()),
+        libraries=library_digests(recomp, bundle),
+        storages=[str(root) for root in storages],
+    )
 
 
 def capture_digest(path):
@@ -1832,8 +1856,8 @@ def make_spec(args):
     elif args.frames:
         title["shots"] = sorted(set(map(int, args.frames.split(","))))
     title.setdefault("shots", [title["frames"][1]])
-    # A setting for one side asks for a comparison, if need be of a build with itself.
-    base = args.base or (args.host if args.host_env or args.base_env else None)
+    # A setting or folder for one side asks for a comparison, if need be of a build with itself.
+    base = args.base or (args.host if args.host_env or args.base_env or args.base_recomp else None)
     if args.kind == "time" and (len(title["frames"]) != 2 or title["frames"][0] >= title["frames"][1]):
         raise SystemExit("bench: --frames needs FIRST-LAST for a timed job")
     if args.kind == "shots" and base:
@@ -1844,16 +1868,14 @@ def make_spec(args):
     pairs = args.pairs if args.kind == "time" else 1
     if args.kind == "time":
         check_timing(args)
-    recomp = args.recomp or next(
-        (
-            p
-            for p in (args.host.resolve().parents[1], Path(config()["recomp"] or REPO / "build/recomp"))
-            if (p / "bundles" / title["bundle"]).exists()
-        ),
-        REPO / "build/recomp",
-    )
-    storages = named_storages(recomp)
-    check_cover(storages)
+
+    usual = REPO / "build/recomp"
+    folders = (args.host.resolve().parents[1], Path(config()["recomp"] or usual))
+    recomp = args.recomp or next((p for p in folders if (p / "bundles" / title["bundle"]).exists()), usual)
+    code = recompiled_code(recomp, title["bundle"])
+    base_recomp = args.base_recomp or args.recomp or recomp
+    if base and base_recomp is recomp and not args.recomp and (base.resolve().parents[1] / "bundles").exists():
+        base_recomp = base.resolve().parents[1]  # Without this title it is an error, not a reason to use other code.
     return with_key(
         common_spec(args, base)
         | dict(
@@ -1861,11 +1883,10 @@ def make_spec(args):
             pairs=pairs,
             cold=args.cold,
             at=[int(args.at[0]), args.at[1]] if args.at else None,
-            recomp=str(recomp.resolve()),
-            libraries=library_digests(recomp, title["bundle"]),
             nand=nand_snapshot(),
-            storages=[str(root) for root in storages],
+            base_code=recompiled_code(base_recomp, title["bundle"]) if base else {},
         )
+        | code
     )
 
 
@@ -2023,7 +2044,8 @@ def main():
         if kind == "replay":
             p.add_argument("--timeout", type=float, default=300, help="seconds that one run may take")
             continue
-        p.add_argument("--recomp", type=Path, help="folder with bundles, iosu and root")
+        p.add_argument("--recomp", type=Path, help="folder with bundles, iosu and root, for both sides")
+        p.add_argument("--base-recomp", type=Path, help="such a folder for --base only")
         p.add_argument("--frames", help="FIRST-LAST to time, or a list such as 250,400 to capture")
         p.add_argument("--cold", action="store_true", help="start without shader caches")
         p.add_argument("--at", nargs=2, metavar=("FRAME", "COMMAND"), help="run a tool at a frame. {pid} is the host")
