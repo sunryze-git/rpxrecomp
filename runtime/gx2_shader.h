@@ -195,7 +195,6 @@ struct TranslatedVs {
     bool has_spirv_hash = false;
     // Names the stage's driver cache in the prepared set, when the SPIR-V came from there.
     std::optional<std::array<uint32_t, 8>> prepared;
-    std::string glsl;
     abi::VsReflection reflection{};
     abi::StageCompileOptions compile_options{};
     std::shared_ptr<const StageSourceSnapshot> source_snapshot;
@@ -209,7 +208,6 @@ struct TranslatedPs {
     bool has_spirv_hash = false;
     // Names the stage's driver cache in the prepared set, when the SPIR-V came from there.
     std::optional<std::array<uint32_t, 8>> prepared;
-    std::string glsl;
     abi::PsReflection reflection{};
     // Units whose numeric class affects constants without requiring an image binding.
     uint16_t typed_constant_mask = 0;
@@ -248,13 +246,6 @@ struct StreamCapturePlan {
 TranslatedVs analyze_vs(const VsTranslateInput &input);
 TranslatedPs analyze_ps(const PsTranslateInput &input);
 StreamCaptureKernel analyze_capture(const VsTranslateInput &input);
-
-// The names gx2_vk_raster.cpp calls the analyzers by. It also reads the empty `glsl` of the stages.
-inline TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool) { return analyze_vs(input); }
-inline TranslatedPs translate_ps_glsl(const PsTranslateInput &input, bool) { return analyze_ps(input); }
-inline StreamCaptureKernel translate_stream_capture_glsl(const VsTranslateInput &input, bool) {
-    return analyze_capture(input);
-}
 
 // Stream capture dispatch layout and guest publication targets (host-side metadata).
 struct StreamCaptureTarget {

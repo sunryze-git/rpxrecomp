@@ -796,8 +796,6 @@ struct KernelRecipe {
     bool operator==(const KernelRecipe &) const = default;
 };
 
-enum class SpirvEmitter : uint8_t { Direct };
-
 struct FetchLayout {
     uint32_t format{}, selectors{};
     constexpr bool operator==(const FetchLayout &) const = default;
@@ -808,7 +806,6 @@ enum class RegisterBinding : uint8_t { Checked, Stage, Push };
 
 struct StageCompileOptions {
     uint32_t abi_version = kShaderAbiVersion;
-    SpirvEmitter emitter = SpirvEmitter::Direct;
     bool use_demote = false;
     bool omit_soft_border = false;
     bool minor_axis = false;

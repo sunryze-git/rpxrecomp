@@ -182,7 +182,7 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `gx2_fetch.h`, `gx2_surface.cpp` | Read vertex layouts, and lay out and untile surfaces |
 | `gx2_page_table.h`, `gx2_texture_tracker.h`, `gx2_hash.h` | Know which guest pages are in use and which have changed |
 | `gx2_flat_map.h`, `gx2_frame_arena.h`, `render_lock.h` | Containers, memory and the lock used for each draw |
-| `gx2_shader.*` | Reads the console's shaders and translates them to GLSL |
+| `gx2_shader.*` | Reads the console's shaders and finds what each one uses |
 | `gx2_shader_spv.h` | Translates them to SPIR-V directly |
 | `gx2_shader_abi.h`, `gx2_shader_vk.cpp` | What shaders and renderer agree on, and shader compilation |
 | `shader_files.*`, `gx2_vk_prepare.cpp`, `gx2_vk_prepared.*` | Find a title's shaders in its files, compile them in advance and store the result |

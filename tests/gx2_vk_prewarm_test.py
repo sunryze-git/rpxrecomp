@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
 with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     env = dict(os.environ, RECOMP_LATTE_CACHE_DIR=cache_dir, RECOMP_VK_VALIDATION="1", RECOMP_LATTE_SHADER_TIMES="1")
     cold = run("prewarm-seed", env)
-    assert "Latte direct VS " in cold, cold
+    assert "Latte VS " in cold, cold
     (recipe,) = pathlib.Path(cache_dir).glob("vulkan/*-0.recipes")
     assert emitter_id in recipe.name, recipe.name
     vkcaches = list(pathlib.Path(cache_dir).glob("vulkan/*.vkcache"))
@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(dir=binary.parent) as cache_dir:
     assert all(path.stat().st_size > 0 for path in vkcaches), vkcaches
     recipe.rename(recipe.with_name(recipe.name.replace("-" + emitter_id, "")))
     cold = run("prewarm-seed", env)
-    assert "Latte direct VS " in cold, cold
+    assert "Latte VS " in cold, cold
     assert recipe.read_bytes() == original
     damaged = bytearray(original)
     damaged[-1] ^= 1

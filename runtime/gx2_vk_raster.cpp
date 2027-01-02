@@ -713,20 +713,12 @@ struct WarmArchive {
     }
 };
 
-bool use_direct_emitter() {
-    const char *emitter = std::getenv("RECOMP_SHADER_EMITTER");
-    return !emitter || std::string_view(emitter) != "shaderc";
-}
-
-abi::StageCompileOptions compile_options(const Device &device, bool has_snapshot, bool use_demote = false) {
+abi::StageCompileOptions compile_options(const Device &device, bool use_demote = false) {
     abi::StageCompileOptions options;
     options.fast_math = fast_shader_math();
     options.exact_muladd = exact_multiply_add();
-    if (has_snapshot && use_direct_emitter()) {
-        options.emitter = abi::SpirvEmitter::Direct;
-        options.use_demote = use_demote;
-        options.float_controls2 = device.float_controls2;
-    }
+    options.use_demote = use_demote;
+    options.float_controls2 = device.float_controls2;
     return options;
 }
 
@@ -763,11 +755,10 @@ struct CaptureProgram {
     StreamCaptureKernel kernel;
     // Empty when the kernel writes no stream.
     std::shared_ptr<CapturePipeline> pipeline;
-    CaptureProgram(const Device &device, const VsTranslateInput &input)
-        : kernel(translate_stream_capture_glsl(input, !use_direct_emitter())) {
+    CaptureProgram(const Device &device, const VsTranslateInput &input) : kernel(analyze_capture(input)) {
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
         if (!kernel.recipe.active_stream_mask) return;
-        compile_stage(kernel, compile_options(device, bool(kernel.source_snapshot)));
+        compile_stage(kernel, compile_options(device));
         if (!kernel.recipe.error.empty()) throw std::invalid_argument(kernel.recipe.error);
     }
 };
@@ -1770,14 +1761,12 @@ StageOptions stage_options(const Device &device, const Program &program, const P
     // Avoid making the driver inline the software border taps only to specialize them away.
     const auto options = [&device](const auto &stage, bool border, abi::InlineBlocks &layout) {
         using S = std::decay_t<decltype(stage)>;
-        auto opt = compile_options(device, bool(stage.source_snapshot),
-                                   std::is_same_v<S, TranslatedPs> && device.shader_demote);
+        auto opt = compile_options(device, std::is_same_v<S, TranslatedPs> && device.shader_demote);
         opt.quad_derivatives = std::is_same_v<S, TranslatedPs> && device.fragment_quad_ops;
-        const bool direct = opt.emitter == abi::SpirvEmitter::Direct;
-        opt.omit_soft_border = !border && direct && !stage.reflection.textures.empty();
-        layout = direct ? abi::inline_blocks(stage.reflection.caps) : abi::InlineBlocks{};
+        opt.omit_soft_border = !border && !stage.reflection.textures.empty();
+        layout = abi::inline_blocks(stage.reflection.caps);
         opt.inline_blocks = layout.mask != 0;
-        if (direct && stage.reflection.caps.alu_vector_count)
+        if (stage.reflection.caps.alu_vector_count)
             opt.register_binding = device.push_registers ? abi::RegisterBinding::Push : abi::RegisterBinding::Stage;
         return opt;
     };
@@ -2477,42 +2466,40 @@ struct Raster::Impl {
             counts.stages += !stored;
             auto promise = std::make_shared<std::promise<Stage>>();
             task->future = promise->get_future().share();
-            post(
-                held, [this, stored, stage = source, options, digest, measure = shader_times, promise, task]() mutable {
-                    try {
-                        if (stored) stage.spirv = prepared_shaders->spirv(digest);
-                        if (!stage.spirv.empty()) {
-                            stage.spirv_hash = hash_spirv_words(stage.spirv);
-                            stage.has_spirv_hash = true;
-                            stage.prepared = digest;
-                            stage.compile_options = options;
-                            promise->set_value(std::move(stage));
-                            task->complete();
-                            return;
-                        }
-                        if (stored && task->lose()) throw std::runtime_error("a prepared stage is damaged");
-                        const auto start = measure ? SDL_GetTicksNS() : 0;
-                        compile_stage(stage, options);
-                        if (!stage.error.empty()) throw std::invalid_argument(stage.error);
-                        if (measure)
-                            std::fprintf(stderr, "Latte %s %s bytes=%zu ms=%.3f\n",
-                                         options.emitter == abi::SpirvEmitter::Direct ? "direct" : "shaderc",
-                                         std::is_same_v<Stage, TranslatedVs> ? "VS" : "PS",
-                                         stage.glsl.empty() ? stage.spirv.size() * sizeof(uint32_t) : stage.glsl.size(),
-                                         (SDL_GetTicksNS() - start) / 1e6);
-                        promise->set_value(std::move(stage));
-                    } catch (...) {
-                        promise->set_exception(std::current_exception());
-                    }
-                    task->complete();
-                });
+            post(held,
+                 [this, stored, stage = source, options, digest, measure = shader_times, promise, task]() mutable {
+                     try {
+                         if (stored) stage.spirv = prepared_shaders->spirv(digest);
+                         if (!stage.spirv.empty()) {
+                             stage.spirv_hash = hash_spirv_words(stage.spirv);
+                             stage.has_spirv_hash = true;
+                             stage.prepared = digest;
+                             stage.compile_options = options;
+                             promise->set_value(std::move(stage));
+                             task->complete();
+                             return;
+                         }
+                         if (stored && task->lose()) throw std::runtime_error("a prepared stage is damaged");
+                         const auto start = measure ? SDL_GetTicksNS() : 0;
+                         compile_stage(stage, options);
+                         if (!stage.error.empty()) throw std::invalid_argument(stage.error);
+                         if (measure)
+                             std::fprintf(stderr, "Latte %s bytes=%zu ms=%.3f\n",
+                                          std::is_same_v<Stage, TranslatedVs> ? "VS" : "PS",
+                                          stage.spirv.size() * sizeof(uint32_t), (SDL_GetTicksNS() - start) / 1e6);
+                         promise->set_value(std::move(stage));
+                     } catch (...) {
+                         promise->set_exception(std::current_exception());
+                     }
+                     task->complete();
+                 });
         }
         return it->second.task;
     }
 
     PipelineSet &pipelines_for(Program &program, const FetchInputs::Layout *layout) {
         const auto &semantics = program.vs.reflection.attribute_semantics;
-        if (!layout || !layout->code || !program.vs.glsl.empty() || semantics.size() > 16) return program.generic;
+        if (!layout || !layout->code || semantics.size() > 16) return program.generic;
         // Specialize one layout. Buffer addresses and strides are in the fetch records.
         // The generic pipeline handles every other layout without multiplying shader variants.
         auto &fixed = program.specialized;
@@ -3003,8 +2990,7 @@ struct Raster::Impl {
             ++counts.programs;
             out.clip_distances = uint8_t(clips);
             out.fragment_clip = fragment_clip;
-            const bool emit_glsl = !use_direct_emitter();
-            out.vs = translate_vs_glsl(v, emit_glsl);
+            out.vs = analyze_vs(v);
             PsTranslateInput f{code(ps),
                                uint32_t(ps.code->bytes.size()),
                                ps.regs.data(),
@@ -3017,7 +3003,7 @@ struct Raster::Impl {
                                false,
                                dual};
             f.clip_distances = fragment_clip ? clips : 0;
-            out.ps = translate_ps_glsl(f, emit_glsl);
+            out.ps = analyze_ps(f);
             if (dual && out.ps.error.empty() && !out.ps.reflection.caps.uses_dual_source_blend)
                 out.ps.error = "GX2 dual-source draw lacks a second fragment export";
             for (const auto *list : {&out.vs.unsupported, &out.ps.unsupported})
@@ -6232,14 +6218,12 @@ class Preparation {
     // Builds the stopgap libraries of one pair.
     Outcome pair(const Item &item) {
         const auto &ps = pixel[item.ps];
-        const bool emit_glsl = !use_direct_emitter();
         Program program;
-        program.vs = translate_vs_glsl(vertex[item.vs].vertex(), emit_glsl);
+        program.vs = analyze_vs(vertex[item.vs].vertex());
         std::array<abi::NumericClass, 8> numeric{};
         if (item.integer_target) numeric[0] = abi::NumericClass::UInt;
-        program.ps = translate_ps_glsl({ps.code(), ps.size(), ps.input.regs.data(), 41, program.vs.reflection.varyings,
-                                        ps.dims.data(), ps.input.views.data(), numeric.data(), true, false, 0},
-                                       emit_glsl);
+        program.ps = analyze_ps({ps.code(), ps.size(), ps.input.regs.data(), 41, program.vs.reflection.varyings,
+                                 ps.dims.data(), ps.input.views.data(), numeric.data(), true, false, 0});
         if (!program.vs.error.empty() || !program.ps.error.empty())
             throw std::invalid_argument(program.vs.error + program.ps.error);
         const auto compatibility = check_gpl_pair_compatibility(program.vs.reflection, program.ps.reflection,
