@@ -39,6 +39,7 @@ uint64_t title_id() { return 0x0005000012345678ull; }
 uint32_t read_register(uint32_t, uint32_t) { abort(); }
 void write_register(uint32_t, uint32_t, uint32_t) { abort(); }
 bool kernel::log_enabled() { return false; }
+void log_line(const char *, ...) { abort(); }
 void kernel::log(const char *, ...) { abort(); }
 bool kernel::exit_process() { abort(); }
 void kernel::register_drivers(PPCContext *) {}

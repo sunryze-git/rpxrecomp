@@ -1413,11 +1413,20 @@ extern "C" void ppc_unwound(uintptr_t below) {
 }
 
 // A loop back-edge at `addr` saw its core flagged (ppc.h). With interrupts disabled the source stays
-// pending for system call 0x4A00, as the kernel leaves it.
+// pending for system call 0x4A00, as the kernel leaves it. The recompiled code around the test keeps registers
+// in host registers and does not read them again (`interrupted` in llvm_helpers.ll).
 extern "C" void ppc_interrupt(PPCContext *c, uint32_t addr) {
     Vehicle *v = self("an interrupt test");
+    uint8_t before[offsetof(PPCContext, pc)]; // r, f, p1, LR and CTR
+    memcpy(before, c, sizeof before);
     jmp_buf point;
-    if (ppc_setjmp(c, point)) return;
+    if (ppc_setjmp(c, point)) {
+        static std::atomic_flag logged;
+        if (memcmp(before, c, sizeof before) && !logged.test_and_set())
+            log_line("the program changed the registers of a thread that was interrupted at %08X, which it can miss",
+                     addr);
+        return;
+    }
     sched_enter();
     set_attention(v, false);
     Core &core = g_cores->core[c->core];

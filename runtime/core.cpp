@@ -38,6 +38,7 @@
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #if defined(__aarch64__) && defined(__linux__)
 #include <sys/auxv.h>
@@ -137,12 +138,21 @@ void print_import_summaries() {
     for (const Process *process : g_processes) print_import_summary(*process);
 }
 
-// The address space the generated code was built for.
+constexpr uint64_t kGuestSpace = 1ull << 32;
+
+// The address space the generated code was built for. Address spaces can be next to each other and then share the guard
+// between them, so guards stay reserved.
 uint8_t *reserve_guest_memory(uint64_t at) {
-    uint8_t *base = platform::reserve_fixed(at, 1ull << 32);
-    if (!base) fatal("cannot reserve the guest address space at %#llx", (unsigned long long)at);
-    return base;
+    static std::unordered_set<uint64_t> guarded;
+    bool reserved = true;
+    for (uint64_t end : {at, at + kGuestSpace})
+        if (guarded.insert(end).second) reserved &= !!platform::reserve_fixed(end - PPC_MEM_GUARD, 2 * PPC_MEM_GUARD);
+    reserved &= !!platform::reserve_fixed(at + PPC_MEM_GUARD, kGuestSpace - 2 * PPC_MEM_GUARD);
+    if (!reserved) fatal("cannot reserve the guest address space at %#llx", (unsigned long long)at);
+    return (uint8_t *)at;
 }
+
+void release_guest_memory(uint8_t *mem) { platform::unmap(mem + PPC_MEM_GUARD, kGuestSpace - 2 * PPC_MEM_GUARD); }
 
 void map_sections(const RecompBundle &bundle) {
     for (uint32_t i = 0; i < bundle.section_count; i++) mem_commit(bundle.sections[i].addr, bundle.sections[i].size);
@@ -1138,7 +1148,7 @@ Process *create_program(const RecompBundle *bundle) {
         shutdown_mods(*old);
         gx2::release_process(*old);
         if (g_summary) print_import_summary(*old);
-        platform::unmap(old->mem, 1ull << 32);
+        release_guest_memory(old->mem);
         delete old;
         break;
     }
@@ -1165,7 +1175,7 @@ Process *create_program(const RecompBundle *bundle) {
         problem = load_mods(*process);
     }
     if (problem.empty()) return process;
-    platform::unmap(process->mem, 1ull << 32);
+    release_guest_memory(process->mem);
     delete process;
     // crash_process ends the running process, of which a run that only starts has none.
     if (!tls_process || !kernel::crash_process) fatal("%s", problem.c_str());
@@ -1579,7 +1589,7 @@ void reset_guest_session() {
     while (!g_processes.empty()) {
         Process *process = g_processes.back();
         if (g_summary) print_import_summary(*process);
-        platform::unmap(process->mem, 1ull << 32);
+        release_guest_memory(process->mem);
         delete process;
     }
     g_coldboot_choice = 0;

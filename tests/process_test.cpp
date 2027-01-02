@@ -100,7 +100,9 @@ static void check_mapped_ranges(Process &title) {
     assert(!mapped_memory(base, UINT32_MAX));
     mem_commit(base + size, 4096);
     assert(mapped_memory(base + size - 4, 5) == title.mem + base + size - 4);
-    assert(mapped_memory(UINT32_MAX, 1) == title.mem + UINT32_MAX);
+    assert(mapped_memory(PPC_CORE_AREA, 1) == title.mem + PPC_CORE_AREA);
+    assert(!mapped_memory(uint32_t(0) - PPC_MEM_GUARD, 1));
+    assert(!mapped_memory(UINT32_MAX, 1));
     assert(!mapped_memory(UINT32_MAX, 2));
 }
 

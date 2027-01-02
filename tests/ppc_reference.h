@@ -90,9 +90,9 @@ static void ref_w64(uint8_t *mem, uint32_t ea, uint64_t v) {
 }
 
 // An access whose address does not come from r1 alone reaches core n's copy of the last 256 bytes, which is
-// n * 256 bytes after 0xFFFFFC00.
+// n * 256 bytes after 0xFFFE0000.
 static uint32_t ref_map(const PPCContext *c, uint32_t ea) {
-    return ea < 0xFFFFFF00u ? ea : 0xFFFFFC00u + (c->core & 3u) * 256u + (ea & 255u);
+    return ea < 0xFFFFFF00u ? ea : 0xFFFE0000u + (c->core & 3u) * 256u + (ea & 255u);
 }
 
 // One store of an instruction. The write-gather pipe's addresses are no memory.
@@ -885,10 +885,10 @@ static uint32_t ref_step(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8
 }
 
 static void ref_run_program(RefCpu *cpu, RefCpu **peers, unsigned peer_count, uint8_t *mem, uint32_t base,
-                            uint32_t entry, const uint32_t *words, uint32_t count) {
+                            uint32_t entry, const uint32_t *words, uint32_t count, uint32_t until = SENTINEL_LR) {
     uint32_t pc = entry;
     for (unsigned step = 0; step < 4000; step++) {
-        if (pc == SENTINEL_LR || cpu->trap) return;
+        if (pc == until || cpu->trap) return;
         if (pc < base || pc >= base + count * 4u || (pc & 3u) != 0u) {
             fprintf(stderr, "ref: pc 0x%08X out of program [0x%08X..0x%08X)\n", pc, base, base + count * 4u);
             abort();

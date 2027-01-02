@@ -1,17 +1,7 @@
 // Runs the single and paired-single programs that src/emit_llvm/tests.rs generates.
 #include "console_singles.h"
 
-static bool interrupt_check;
-static double interrupt_seen[2];
-extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) {
-    c->attention = 0;
-    if (interrupt_check) {
-        interrupt_seen[0] = c->f[1];
-        interrupt_seen[1] = c->p1[1];
-        c->f[1] = 7.5;
-        c->p1[1] = -3.25;
-    }
-}
+extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) { take_interrupt(c, pc); }
 
 // Integer loads would turn a NaN that may differ into a number, so their rounds start without any.
 static bool numbers;
@@ -42,12 +32,13 @@ enum { WINDOW = 64 };
 static bool run_random(const Program &program, unsigned round) {
     // Ordinary, up to and inside the gather pipe, after it, and the per-core page.
     static const uint32_t bases[] = {0x4000, 0x4002, 0xfc29ffdc, 0xfc2a0000, 0xfc300000, 0xfffffee0, 0xffffff20};
+    static const uint32_t plain[] = {0x4000, 0x4002, 0xfc300000};
     static const uint32_t types[] = {0, 4, 5, 6, 7};
     PPCContext start = {};
     start.core = 1;
     start.attention = round % 3 == 0;
     start.fpscr = round % 8;
-    start.r[3] = bases[round % 7];
+    start.r[3] = program.special ? bases[round % 7] : plain[round % 3];
     start.r[10] = 4 * (next() % 4);
     for (uint8_t &field : start.cr) field = next() % 16;
     start.gqr[2] = (next() & 0x3f003f00) | types[next() % 5] << 16;
@@ -173,8 +164,7 @@ int main() {
         CHECK(!memcmp(mem + 0x4000, memory[REFERENCE] + 0x4000, 8));
     }
     {
-        // An interrupt sees and can change both lanes that a loop keeps in host registers.
-        interrupt_check = true;
+        // An interrupt finds both lanes that a loop keeps in host registers.
         PPCContext c = {};
         c.core = c.attention = 1;
         c.f[1] = 2.0;
@@ -182,19 +172,17 @@ int main() {
         c.f[2] = 1.5;
         c.p1[2] = 0.5;
         run_program(reg_interrupt, c);
-        interrupt_check = false;
-        CHECK(!c.attention && interrupt_seen[0] == 3.5 && interrupt_seen[1] == 4.5);
-        CHECK(c.f[1] == 9.0 && c.p1[1] == -2.75);
+        CHECK(!c.attention && interrupted.f[1] == 3.5 && interrupted.p1[1] == 4.5);
+        CHECK(c.f[1] == 5.0 && c.p1[1] == 5.0);
     }
     {
-        interrupt_check = true;
         PPCContext c = {};
         c.core = c.attention = 1;
         c.f[1] = 2.0;
         c.f[2] = 1.0;
         run_program(reg_argument, c);
-        interrupt_check = false;
-        CHECK(!c.attention && c.f[2] == 10.5 && c.p1[2] == 10.5);
+        CHECK(!c.attention && interrupted.f[1] == 2.0 && interrupted.f[2] == 3.0 && interrupted.p1[2] == 3.0);
+        CHECK(c.f[2] == 5.0 && c.p1[2] == 5.0);
     }
     {
         PPCContext c = {};

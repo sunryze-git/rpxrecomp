@@ -267,6 +267,36 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 - Ordinary stores count only through the value of the reserved word. Two ordinary stores that restore
   the value can go undetected.
 
+### Addresses that are not plain memory
+
+Loads and stores become single host instructions, with the displacement in the instruction. Two ranges would
+give wrong results that way:
+
+| Guest addresses | What they are |
+|---|---|
+| `0xFC2A0000` to `0xFC2FFFFF` | The write-gather pipe: each store appends to the GPU's command stream |
+| From `0xFFFFFF00` | The per-core words: each core sees its own copy, stored from `PPC_CORE_AREA` on |
+
+- Only modules that use them test each address: `gx2`, and modules that name a per-core word by its address, as
+  `coreinit` does (`special_memory` in [emit.rs](../src/emit.rs)).
+- Nothing is mapped at either range, so an access from another module faults. The report names the guest address.
+  If a program needs such an access, add its module to `special_memory`.
+- A displacement does not wrap at 4 GiB, unlike on the console. `PPC_MEM_GUARD` bytes on both sides of both ends
+  of the address space are never mapped, so an address that leaves it faults too.
+- Stores outside the stack are volatile: other cores and the GPU can read them in order.
+
+### Interrupts
+
+A backward branch tests whether an interrupt is pending. The code around the test keeps its registers in host
+registers, so the test costs a compare and a branch.
+
+- Before it takes an interrupt, the code stores the registers that differ from the context and are read again
+  later. The others can be out of date in the interrupted thread's `OSContext`.
+- It does not read those registers back. If a program changes the registers in the `OSContext` of an interrupted
+  thread, the thread can miss the change, and the runtime prints a warning once. With another SRR0, the thread
+  starts there with the registers of its `OSContext`.
+- The runtime can call the program from an interrupt, so `r1`, `r2` and `r13` are always up to date.
+
 ### Division and link register
 
 - The manual leaves `divw` by zero or `0x80000000 / -1` and `divwu` by zero undefined. Both give 0.

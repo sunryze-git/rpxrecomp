@@ -30,7 +30,6 @@ extern "C" void ppc_gather_store(uint32_t ea, uint64_t value, unsigned size) {
 extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) {
     assert(pc == 0x2004 && c->ctr == 2 && c->r[3] == 1);
     c->attention = 0;
-    c->r[3] = 10;
     interrupts++;
 }
 static void indirect(PPCContext *c) {
@@ -131,9 +130,12 @@ int main() {
     c.ctr = 3;
     c.attention = 1;
     fn_00002000(&c);
-    assert(interrupts == 1 && c.r[3] == 12 && !c.ctr);
+    assert(interrupts == 1 && c.r[3] == 3 && !c.ctr);
     fn_00003000(&c);
-    assert(c.r[3] == 19 && c.lr == 0x3004);
+    assert(c.r[3] == 10 && c.lr == 0x3004);
+    c.r[3] = 1;
+    fn_00027000(&c);
+    assert(c.r[3] == 4 && c.ctr == 0x27024);
     ppc_func_t *table[] = {indirect};
     ppc_code_table = table;
     ppc_code_base = c.ctr = 0x8000;

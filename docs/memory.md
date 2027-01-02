@@ -15,7 +15,8 @@ A PowerPC program uses 32-bit addresses for both data and code.
 
 1. The [recompiler](../src/emit.rs) chooses a base address from the program's slot, such as
    `root` or `master`, and records it in the [bundle](usage.md#what-a-bundle-holds).
-2. [The loader](../runtime/core.cpp) reserves 4 GiB at that base, enough for every 32-bit offset.
+2. [The loader](../runtime/core.cpp) reserves 4 GiB at that base, enough for every 32-bit offset, and keeps
+   [both ends](internals.md#addresses-that-are-not-plain-memory) unmapped.
 3. `map_sections` commits the ranges listed in the bundle and loads each module's image.
 4. `build_code_table` allocates one slot per four-byte instruction from the lowest compiled
    entry address to the highest. Only the function entries in the bundle get pointers.

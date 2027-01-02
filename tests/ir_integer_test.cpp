@@ -1,7 +1,6 @@
 // Runs the integer, CR and memory programs that src/emit_llvm/tests.rs generates.
 
-// Only recompiled code tests for interrupts. It loads its registers again after one, which shows any it did not store.
-extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) { c->attention = 0; }
+extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) { take_interrupt(c, pc); }
 static uint64_t ticks;
 extern "C" uint64_t ppc_timebase(void) { return ticks += 0x123456789; }
 
@@ -20,6 +19,8 @@ struct State {
 int main() {
     // Ordinary, up to and inside the gather pipe, after it, and up to and inside the per-core page.
     static const uint32_t bases[] = {0x4000, 0xfc29ffe0, 0xfc2a0000, 0xfc2fffe0, 0xfc300000, 0xfffffee0, 0xffffff20};
+    // Up to the gather pipe and the per-core page. Programs reach less than 32 bytes past r3.
+    static const uint32_t plain[] = {0x4000, 0xfc29ff00, 0xfc300000};
     map_sides();
     unsigned n = 0;
     for (const Program &program : programs) {
@@ -36,7 +37,7 @@ int main() {
             for (uint8_t &cr : start.cr) cr = next() & 15;
             for (unsigned i = 1; i < 6; i++) start.f[i] = ref_bits_f64((uint64_t)word() << 32 | word());
             start.ctr = word();
-            start.r[3] = bases[round % 7];
+            start.r[3] = program.special ? bases[round % 7] : plain[round % 3];
             start.r[10] = 4 * (next() % 3);
             // Programs move r3 up, and past the end of the address space it starts again at 0.
             const uint32_t near = start.r[3] - 256;

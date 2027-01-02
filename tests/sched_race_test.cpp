@@ -50,6 +50,7 @@ std::vector<Process *> g_live;  // under the runtime lock
 constexpr uint64_t kNow = 1000; // guest time stands still, so a timer set for it is due
 } // namespace
 
+void log_line(const char *, ...) {}
 void fatal(const char *format, ...) {
     va_list args;
     va_start(args, format);
