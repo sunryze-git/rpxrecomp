@@ -340,6 +340,7 @@ On aarch64 Linux:
 - Guest rounding setup clears default-NaN mode so a single NaN operand keeps its payload.
   Invalid operations such as the square root of a negative number can still produce a different
   NaN sign on the two CPUs. Operations with multiple NaNs can select different payloads.
+- A division sets ZX only for a divisor that is zero, not for a denormal one that `FZ` flushes.
 - Other arithmetic on denormal doubles can differ from x86 when `NI` is set.
 
 ### OS interface

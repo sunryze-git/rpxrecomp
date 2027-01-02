@@ -204,6 +204,7 @@ done:
 
 declare double @llvm.experimental.constrained.nearbyint.f64(double,metadata,metadata)
 declare double @llvm.experimental.constrained.fdiv.f64(double,double,metadata,metadata)
+declare i1 @llvm.experimental.constrained.fcmp.f64(double,double,metadata,metadata)
 declare void @ir_zero_divide(ptr) cold
 
 define internal double @ir_convert(double %v, i32 %truncate) alwaysinline strictfp {
@@ -251,14 +252,21 @@ define internal i32 @ir_compare(ptr noalias %c, double %a, double %b) alwaysinli
   ret i32 %cc
 }
 
+; NI flushes results only, but ARM64 also compares a denormal operand as zero, so ZX takes the bits. LLVM
+; would fold them after a plain fcmp.
 define internal double @ir_div(ptr noalias %c, double %a, double %b) alwaysinline strictfp {
-  %zero = fcmp oeq double %b, 0.0
+  %zero = call i1 @llvm.experimental.constrained.fcmp.f64(double %b, double 0.0, metadata !"oeq", metadata !"fpexcept.ignore") strictfp
   br i1 %zero, label %check, label %divide, !prof !0
 check:
-  %mag = call double @llvm.fabs.f64(double %a)
-  %finite = fcmp olt double %mag, 0x7FF0000000000000
-  %nonzero = fcmp one double %a, 0.0
-  %zx = and i1 %finite, %nonzero
+  %abits = bitcast double %a to i64
+  %bbits = bitcast double %b to i64
+  %amag = shl i64 %abits, 1
+  %bmag = shl i64 %bbits, 1
+  %finite = icmp ult i64 %amag, -9007199254740992
+  %nonzero = icmp ne i64 %amag, 0
+  %exact = icmp eq i64 %bmag, 0
+  %raises = and i1 %finite, %nonzero
+  %zx = and i1 %raises, %exact
   br i1 %zx, label %raise, label %divide
 raise:
   call void @ir_zero_divide(ptr %c) strictfp

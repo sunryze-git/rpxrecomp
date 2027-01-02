@@ -295,6 +295,41 @@ static unsigned long run_standard_cases(void) {
     return checks;
 }
 
+// A division sets ZX for a zero divisor alone. NI leaves denormal operands as they are.
+static unsigned long run_zero_divides(void) {
+    static const double kOperands[] = {0.0,      -0.0,      0x1p-1074, -0x1.ffffffffffffep-1023, 0x1p-1022, 1.0, -2.5,
+                                       INFINITY, -INFINITY, NAN};
+    unsigned long checks = 0;
+    for (uint32_t i = 0; i < g_diff_case_count; i++) {
+        const DiffCase *dc = &g_diff_cases[i];
+        if (strcmp(dc->name, "fdiv") != 0 && strcmp(dc->name, "fdivs") != 0) continue;
+        uint32_t base = dc->base, entry = dc->entry;
+#ifdef DIFF_INTERPRET
+        base = entry = INTERPRET_BASE;
+#endif
+        for (double a : kOperands)
+            for (double b : kOperands)
+                for (uint32_t ni : {0u, FPSCR_NI}) {
+                    PPCContext recomp;
+                    init_context(&recomp, 0, dc->flags);
+                    recomp.f[2] = a, recomp.f[3] = b, recomp.fpscr = ni;
+                    RefCpu ref;
+                    memset(&ref, 0, sizeof ref);
+                    ref.ctx = recomp;
+                    RefCpu *self_list[1] = {&ref};
+                    run_case(dc, &recomp);
+                    ppc_apply_rounding(0);
+                    ref_run_program(&ref, self_list, 1, g_ref_mem, base, entry, dc->words, dc->word_count);
+                    if (!compare_states(dc->name, checks, &recomp, &ref.ctx, g_recomp_mem, g_ref_mem, dc->flags)) {
+                        fprintf(stderr, "%a / %a with NI %u\n", a, b, ni != 0);
+                        exit(1);
+                    }
+                    checks++;
+                }
+    }
+    return checks;
+}
+
 // An estimate gives the same bits in every rounding mode, and the division after it still follows RN and NI.
 // This compares runs with each other, because the reference could share a mistake.
 static unsigned long run_estimate_modes(void) {
@@ -490,7 +525,7 @@ static unsigned long run_reservation_interleaving(void) {
 
 int main() {
     map_guest_memory();
-    unsigned long std_checks = run_standard_cases() + run_estimate_modes();
+    unsigned long std_checks = run_standard_cases() + run_zero_divides() + run_estimate_modes();
 #ifdef DIFF_INTERPRET
     printf("ppc_interpreter_test: PASS (%lu checks)\n", std_checks + run_reservation_interleaving());
     return 0;

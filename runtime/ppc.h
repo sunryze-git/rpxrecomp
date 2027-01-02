@@ -476,7 +476,8 @@ static inline void mtfsb1_(PPCContext *c, uint32_t bit) {
 }
 
 static inline double fdiv_(PPCContext *c, double a, double b) {
-    if (b == 0.0 && a != 0.0 && isfinite(a)) mtfsb1_(c, 0x04000000u); // ZX
+    // NI flushes results only, but ARM64 also compares a denormal operand as zero, so ZX takes the bits.
+    if (!(f64_bits(b) << 1) && f64_bits(a) << 1 && isfinite(a)) mtfsb1_(c, 0x04000000u); // ZX
     return a / b;
 }
 
