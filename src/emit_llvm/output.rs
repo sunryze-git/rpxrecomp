@@ -1,7 +1,7 @@
 //! Writes lowered functions as LLVM IR, and passes registers directly between functions that call each other.
 use super::Builder;
-use super::context::{Boundary, Effects, load, slot, ty};
-use super::float::offsets;
+use super::context::{Boundary, Effects, FP_ARGUMENTS, FP_RESULTS, Narrow, load, slot, ty};
+use super::float::{narrow, offsets, widen};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -29,7 +29,8 @@ impl Body {
         let fp = b.fp
             || b.events.iter().any(|point| {
                 matches!(point.boundary, Boundary::Direct(t)
-                    if direct.inline.get(&t).is_some_and(|callee| callee.fp))
+                    if direct.inline.get(&t).is_some_and(|callee| callee.fp)
+                        || direct.sigs.get(&t).is_some_and(DirectSig::has_singles))
             });
         let attr = if fp { " strictfp" } else { "" };
         let mut r = Render {
@@ -44,6 +45,9 @@ impl Body {
         }
         for off in offsets(b.float_slots) {
             writeln!(r.out, "  %s{off} = alloca float").unwrap();
+        }
+        for off in offsets(b.carried_slots) {
+            writeln!(r.out, "  %n{off} = alloca float\n  %x{off} = alloca i1").unwrap();
         }
         for &off in b.regs.keys() {
             if !self.promoted.contains(&off) {
@@ -93,10 +97,21 @@ impl Body {
                             r.store(off, &format!("%in{off}"));
                         }
                     }
+                    for &off in point.singles.keys() {
+                        let v = if my_sig.is_some_and(|sig| sig.single_in.contains(&off)) {
+                            Narrow {
+                                value: format!("%single{off}"),
+                                special: Some("%special".to_string()),
+                            }
+                        } else {
+                            r.narrow(off)
+                        };
+                        v.store(off, &mut r.out);
+                    }
                 }
                 Boundary::Return => {
                     r.save(dirty & written_mask & !out_mask, false);
-                    r.ret(my_sig);
+                    r.ret(my_sig, &point.singles);
                 }
                 Boundary::Direct(t) => match (direct.sigs.get(&t), reload) {
                     (Some(sig), false) => {
@@ -104,17 +119,30 @@ impl Body {
                         let flush = dirty & sig.effects.inputs & !sig.in_mask;
                         dirty &= !flush;
                         r.save(flush & written_mask, false);
-                        returned = r.call(t, sig, attr);
+                        returned = r.call(t, sig, attr, &point.singles);
                     }
                     (Some(sig), true) => {
                         let clobbered = sig.effects.clobbers & !sig.out_mask;
                         dirty &= !clobbered;
                         r.reload(clobbered);
+                        let mut singles = BTreeMap::new();
                         if let Some(returned) = returned.take() {
-                            r.unpack(sig, &returned);
+                            singles = r.unpack(sig, &returned);
                             for &off in sig.out_regs.iter().filter(|o| self.promoted.contains(o)) {
                                 dirty |= slot(off);
                             }
+                        }
+                        for (&off, known) in &point.singles {
+                            let v = if let Some(single) = singles.remove(&off) {
+                                single
+                            } else if let Some(known) = known
+                                && sig.effects.clobbers & slot(off) == 0
+                            {
+                                r.unchanged(known)
+                            } else {
+                                r.narrow(off)
+                            };
+                            v.store(off, &mut r.out);
                         }
                     }
                     (None, false) => {
@@ -126,6 +154,9 @@ impl Body {
                     (None, true) => {
                         dirty = 0;
                         r.reload(u128::MAX);
+                        for &off in point.singles.keys() {
+                            r.narrow(off).store(off, &mut r.out);
+                        }
                     }
                 },
                 Boundary::Full | Boundary::Helper(_) => {
@@ -174,15 +205,24 @@ pub(super) struct DirectSig {
     pub(super) effects: Effects,
     pub(super) in_regs: Vec<u32>,
     pub(super) out_regs: Vec<u32>,
+    /// The arguments that also travel as singles, before a flag for any that is none.
+    single_in: Vec<u32>,
+    /// The results that travel as singles instead, and whether they may be signaling NaNs or denormals.
+    single_out: BTreeMap<u32, bool>,
     in_mask: u128,
     out_mask: u128,
 }
 
 impl DirectSig {
-    fn from_effects(effects: Effects, local_regs: u128, local_written: u128) -> Self {
+    fn new(builder: &Builder, effects: Effects) -> Self {
         const INT_IN: [u32; 9] = [12, 16, 20, 24, 4, 28, 32, 36, 40];
-        const FP_IN: [u32; 4] = [136, 144, 152, 160];
-        const OUT: [u32; 4] = [12, 16, 136, 144];
+        let (mut local_regs, mut local_written) = (0, 0);
+        for (&off, &written) in &builder.regs {
+            local_regs |= slot(off);
+            if written {
+                local_written |= slot(off);
+            }
+        }
         let all = effects == Effects::ALL;
         let mut in_regs = Vec::new();
         for off in INT_IN {
@@ -194,14 +234,14 @@ impl DirectSig {
             }
         }
         if !all {
-            for off in FP_IN {
+            for off in FP_ARGUMENTS {
                 if effects.inputs & slot(off) != 0 {
                     in_regs.push(off);
                 }
             }
         }
         let mut out_regs = Vec::new();
-        for off in OUT {
+        for off in [12, 16].into_iter().chain(FP_RESULTS) {
             if out_regs.len() == 2 {
                 break;
             }
@@ -214,22 +254,53 @@ impl DirectSig {
         }
         let in_mask = in_regs.iter().fold(0u128, |m, &o| m | slot(o));
         let out_mask = out_regs.iter().fold(0u128, |m, &o| m | slot(o));
+        // The first point is the entry.
+        let mut single_in = in_regs.clone();
+        single_in.retain(|off| builder.events[0].singles.contains_key(off));
+        let returns = builder.events.iter();
+        let returns: Vec<_> = returns
+            .filter(|point| matches!(point.boundary, Boundary::Return))
+            .collect();
+        let mut single_out = BTreeMap::new();
+        for &off in &out_regs {
+            let ways: Option<Vec<&Narrow>> = returns
+                .iter()
+                .map(|point| point.singles.get(&off)?.as_ref())
+                .collect();
+            if let Some(ways) = ways.filter(|ways| !ways.is_empty()) {
+                single_out.insert(off, ways.iter().any(|single| single.special.is_some()));
+            }
+        }
         Self {
             effects,
             in_regs,
             out_regs,
+            single_in,
+            single_out,
             in_mask,
             out_mask,
+        }
+    }
+
+    fn out_ty(&self, off: u32) -> &'static str {
+        if self.single_out.contains_key(&off) {
+            "float"
+        } else {
+            ty(off)
         }
     }
 
     fn ret_ty(&self) -> String {
         match self.out_regs[..] {
             [] => "void".to_string(),
-            [one] => ty(one).to_string(),
-            [a, b] => format!("{{{},{}}}", ty(a), ty(b)),
+            [one] => self.out_ty(one).to_string(),
+            [a, b] => format!("{{{},{}}}", self.out_ty(a), self.out_ty(b)),
             _ => unreachable!("more than two results: {:?}", self.out_regs),
         }
+    }
+
+    fn has_singles(&self) -> bool {
+        !self.single_in.is_empty() || !self.single_out.is_empty()
     }
 
     /// Whether all that the function may read or change travels in the call.
@@ -250,6 +321,12 @@ impl DirectSig {
         for &off in &self.in_regs {
             write!(s, ", {}", ty(off)).unwrap();
         }
+        for _ in &self.single_in {
+            s.push_str(", float");
+        }
+        if !self.single_in.is_empty() {
+            s.push_str(", i1");
+        }
         s
     }
 
@@ -257,6 +334,12 @@ impl DirectSig {
         let mut s = String::from("ptr noalias %c, ptr %mem");
         for &off in &self.in_regs {
             write!(s, ", {} %in{off}", ty(off)).unwrap();
+        }
+        for off in &self.single_in {
+            write!(s, ", float %single{off}").unwrap();
+        }
+        if !self.single_in.is_empty() {
+            s.push_str(", i1 %special");
         }
         s
     }
@@ -274,6 +357,30 @@ impl<'a> Render<'a> {
     fn number(&mut self) -> u32 {
         self.next += 1;
         self.next
+    }
+
+    fn value(&mut self, expr: &str) -> String {
+        let n = self.number();
+        writeln!(self.out, "  %v{n} = {expr}").unwrap();
+        format!("%v{n}")
+    }
+
+    /// The single of a lane, from its double.
+    fn narrow(&mut self, off: u32) -> Narrow {
+        let double = self.load(off);
+        narrow(|expr| self.value(&expr), &double)
+    }
+
+    /// A single that a call left alone. The call may have set FPSCR[NI], as in `mode_changes`.
+    fn unchanged(&mut self, v: &Narrow) -> Narrow {
+        let mut special = self.value(&format!("call i1 @flushes(float {})", v.value));
+        if let Some(before) = &v.special {
+            special = self.value(&format!("or i1 {before}, {special}"));
+        }
+        Narrow {
+            value: v.value.clone(),
+            special: Some(special),
+        }
     }
 
     /// The slot's local, or its place in the context.
@@ -333,11 +440,37 @@ impl<'a> Render<'a> {
     }
 
     /// Calls a direct entry and returns the value that holds its results, if it has any.
-    fn call(&mut self, target: u32, sig: &DirectSig, attr: &str) -> Option<String> {
+    fn call(
+        &mut self,
+        target: u32,
+        sig: &DirectSig,
+        attr: &str,
+        known: &BTreeMap<u32, Option<Narrow>>,
+    ) -> Option<String> {
         let mut args = String::from("ptr %c, ptr %mem");
         for &off in &sig.in_regs {
             let value = self.load(off);
             write!(args, ", {} {value}", ty(off)).unwrap();
+        }
+        let mut any: Option<String> = None;
+        for &off in &sig.single_in {
+            let narrowed;
+            let v = if let Some(Some(known)) = known.get(&off) {
+                known
+            } else {
+                narrowed = self.narrow(off);
+                &narrowed
+            };
+            write!(args, ", float {}", v.value).unwrap();
+            if let Some(special) = &v.special {
+                any = Some(match any {
+                    Some(any) => self.value(&format!("or i1 {any}, {special}")),
+                    None => special.clone(),
+                });
+            }
+        }
+        if !sig.single_in.is_empty() {
+            write!(args, ", i1 {}", any.as_deref().unwrap_or("false")).unwrap();
         }
         let ret = sig.ret_ty();
         let call = format!("call fastcc {ret} @direct_{target:08X}({args}){attr}");
@@ -350,9 +483,10 @@ impl<'a> Render<'a> {
         Some(format!("%v{n}"))
     }
 
-    /// Stores the results of a call in their slots.
-    fn unpack(&mut self, sig: &DirectSig, returned: &str) {
+    /// Stores the results of a call in their slots, and gives those that are singles.
+    fn unpack(&mut self, sig: &DirectSig, returned: &str) -> BTreeMap<u32, Narrow> {
         let ret = sig.ret_ty();
+        let mut singles = BTreeMap::new();
         for (k, &off) in sig.out_regs.iter().enumerate() {
             let value = if sig.out_regs.len() == 1 {
                 returned.to_string()
@@ -361,11 +495,19 @@ impl<'a> Render<'a> {
                 writeln!(self.out, "  %v{n} = extractvalue {ret} {returned}, {k}").unwrap();
                 format!("%v{n}")
             };
-            self.store(off, &value);
+            let Some(&loaded) = sig.single_out.get(&off) else {
+                self.store(off, &value);
+                continue;
+            };
+            let double = self.value(&widen(&value, loaded));
+            self.store(off, &double);
+            let special = loaded.then(|| self.value(&format!("call i1 @flushes(float {value})")));
+            singles.insert(off, Narrow { value, special });
         }
+        singles
     }
 
-    fn ret(&mut self, sig: Option<&DirectSig>) {
+    fn ret(&mut self, sig: Option<&DirectSig>, singles: &BTreeMap<u32, Option<Narrow>>) {
         let Some(sig) = sig.filter(|sig| !sig.out_regs.is_empty()) else {
             self.out.push_str("  ret void\n");
             return;
@@ -373,11 +515,14 @@ impl<'a> Render<'a> {
         let ret = sig.ret_ty();
         let mut result = "poison".to_string();
         for (k, &off) in sig.out_regs.iter().enumerate() {
-            let value = self.load(off);
+            let value = match singles.get(&off) {
+                Some(Some(single)) if sig.single_out.contains_key(&off) => single.value.clone(),
+                _ => self.load(off),
+            };
             result = if sig.out_regs.len() == 1 {
                 value
             } else {
-                let (n, t) = (self.number(), ty(off));
+                let (n, t) = (self.number(), sig.out_ty(off));
                 writeln!(
                     self.out,
                     "  %v{n} = insertvalue {ret} {result}, {t} {value}, {k}"
@@ -431,7 +576,6 @@ impl Chunk {
     pub fn direct_entries(chunks: &[Self]) -> DirectEntries {
         let mut callers = BTreeMap::<u32, Vec<u32>>::new();
         let mut summaries = BTreeMap::new();
-        let mut local_regs = BTreeMap::<u32, (u128, u128)>::new();
         for chunk in chunks {
             for (&entry, body) in &chunk.bodies {
                 let b = &body.builder;
@@ -440,15 +584,6 @@ impl Chunk {
                     // A conditional definition may pass the old value through.
                     effects.inputs |= effects.clobbers & !b.defined;
                     summaries.insert(entry, effects);
-                    let mut regs = 0u128;
-                    let mut written = 0u128;
-                    for (&off, &w) in &b.regs {
-                        regs |= slot(off);
-                        if w {
-                            written |= slot(off);
-                        }
-                    }
-                    local_regs.insert(entry, (regs, written));
                 }
                 for point in &b.events {
                     if let Boundary::Direct(t) = point.boundary
@@ -478,11 +613,11 @@ impl Chunk {
             }
         }
         summaries.retain(|t, _| callers.contains_key(t));
-        let sigs = summaries
-            .into_iter()
-            .map(|(entry, effects)| {
-                let (regs, written) = local_regs.get(&entry).copied().unwrap_or_default();
-                (entry, DirectSig::from_effects(effects, regs, written))
+        let bodies = chunks.iter().flat_map(|chunk| &chunk.bodies);
+        let sigs = bodies
+            .filter_map(|(&entry, body)| {
+                let effects = *summaries.get(&entry)?;
+                Some((entry, DirectSig::new(&body.builder, effects)))
             })
             .collect();
         let mut direct = DirectEntries {
@@ -531,37 +666,19 @@ impl Chunk {
             let inline = if scope { " noinline" } else { "" };
             writeln!(code,"define hidden void @{prefix}_{entry:08X}(ptr noalias %c){inline}{attr} {{\n  %mem = load ptr, ptr @ir_mem_base").unwrap();
             if let Some(sig) = my_sig {
-                let mut args = String::from("ptr %c, ptr %mem");
-                for &off in &sig.in_regs {
-                    let t = ty(off);
-                    writeln!(code, "  %wp{off} = getelementptr i8, ptr %c, i64 {off}\n  %wa{off} = load {t}, ptr %wp{off}").unwrap();
-                    write!(args, ", {t} %wa{off}").unwrap();
+                // Nothing has a local here, so this loads and stores the context.
+                let (regs, promoted) = (BTreeMap::new(), BTreeSet::new());
+                let mut r = Render {
+                    out: String::new(),
+                    next: 0,
+                    regs: &regs,
+                    promoted: &promoted,
+                };
+                if let Some(returned) = r.call(entry, sig, attr, &BTreeMap::new()) {
+                    r.unpack(sig, &returned);
                 }
-                let ret_ty = sig.ret_ty();
-                if sig.out_regs.is_empty() {
-                    writeln!(
-                        code,
-                        "  tail call fastcc void @direct_{entry:08X}({args}){attr}\n  ret void\n}}"
-                    )
-                    .unwrap();
-                } else {
-                    writeln!(
-                        code,
-                        "  %wret = call fastcc {ret_ty} @direct_{entry:08X}({args}){attr}"
-                    )
-                    .unwrap();
-                    for (k, &off) in sig.out_regs.iter().enumerate() {
-                        let t = ty(off);
-                        let val = if sig.out_regs.len() == 1 {
-                            "%wret".to_string()
-                        } else {
-                            writeln!(code, "  %wr{k} = extractvalue {ret_ty} %wret, {k}").unwrap();
-                            format!("%wr{k}")
-                        };
-                        writeln!(code, "  %wo{off} = getelementptr i8, ptr %c, i64 {off}\n  store {t} {val}, ptr %wo{off}").unwrap();
-                    }
-                    code.push_str("  ret void\n}\n");
-                }
+                code.push_str(&r.out);
+                code.push_str("  ret void\n}\n");
                 let inline = direct.inline.contains_key(&entry);
                 let definition = sig.definition(entry, inline, body.fp);
                 writeln!(code, "define hidden {definition}").unwrap();

@@ -1,5 +1,7 @@
 //! The parts of the guest's context that lowering keeps in values, and what code reads and writes of them.
 
+use std::collections::BTreeMap;
+
 // Only slots cached by the emitter participate. FPSCR, GQR and reservation
 // state are always accessed through the context.
 pub(super) fn slot(off: u32) -> u128 {
@@ -46,12 +48,27 @@ pub(super) enum Boundary {
     Direct(u32),
 }
 
+/// A double as the single that arithmetic takes.
+#[derive(Clone)]
+pub(super) struct Narrow {
+    pub(super) value: String,
+    /// Whether the arithmetic has to take the double instead, unless that is known not to be.
+    pub(super) special: Option<String>,
+}
+
 pub(super) struct SyncPoint {
     pub(super) at: usize,
     pub(super) reload: bool,
     pub(super) dirty: u128,
     pub(super) boundary: Boundary,
+    /// The FP lanes that have locals with their singles after an entry or a direct call. Before a direct call, those
+    /// that are known then. Before a return, the results that are singles.
+    pub(super) singles: BTreeMap<u32, Option<Narrow>>,
 }
+
+/// The FP registers that travel in direct calls, by their first lanes.
+pub(super) const FP_ARGUMENTS: [u32; 4] = [136, 144, 152, 160];
+pub(super) const FP_RESULTS: [u32; 2] = [136, 144];
 
 // A read of a context slot, with what every writer guarantees about the byte.
 pub(super) fn load(off: u32, ptr: char) -> String {

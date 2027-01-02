@@ -14,8 +14,11 @@ pub use output::{Body, Chunk, DirectEntries};
 use crate::analysis::{Function, Program};
 use crate::ir::{Binary, Op, Operand};
 use crate::ppc::{self, Flow, Insn};
-use context::{Boundary, Effects, SyncPoint, load, slot, ty};
-use float::{FpValue, Singles, live_at_labels, replaced_lanes, singles_at_labels};
+use context::{Boundary, Effects, FP_ARGUMENTS, Narrow, SyncPoint, load, slot, ty};
+use float::{
+    FpValue, Singles, lanes, live_at_labels, offsets, replaced_lanes, singles_at_labels,
+    wanted_lanes,
+};
 use integer::mnemonic;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -70,6 +73,8 @@ struct Builder {
     entry_live: BTreeMap<u32, u64>,
     /// Lanes that ever hold a single, each in a local of its own.
     float_slots: u64,
+    /// Lanes that ever have their single, and whether the double has to stand in for it, in locals: %n and %x.
+    carried_slots: u64,
     guards: BTreeMap<u32, String>,
     cold_stores: bool,
     /// The code here rarely runs.
@@ -125,6 +130,14 @@ impl Builder {
         self.boundary(reload, Boundary::Full);
     }
     fn boundary(&mut self, reload: bool, boundary: Boundary) {
+        self.boundary_with(reload, boundary, BTreeMap::new());
+    }
+    fn boundary_with(
+        &mut self,
+        reload: bool,
+        boundary: Boundary,
+        singles: BTreeMap<u32, Option<Narrow>>,
+    ) {
         // The registers that a helper transfers are integers.
         if !matches!(boundary, Boundary::Helper(_)) {
             self.flush(!0);
@@ -143,6 +156,7 @@ impl Builder {
             reload,
             boundary,
             dirty: if self.joins { !0 } else { self.dirty },
+            singles,
         });
         self.dirty = 0;
         self.joins = false;
@@ -333,13 +347,16 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             && matches!(ppc::flow(program.word(pc).unwrap(), pc),
                 Flow::Call(t) | Flow::CondCall(t) if t != pc + 4 && module.jump_record(t).is_some())
     });
-    b.boundary(true, Boundary::Entry);
+    let wanted = wanted_lanes(program, f);
+    b.carried_slots = wanted[&entry] & lanes(FP_ARGUMENTS);
+    let arguments = offsets(b.carried_slots).map(|off| (off, None)).collect();
+    b.boundary_with(true, Boundary::Entry, arguments);
     if module.longjmps.contains(&entry) {
         b.longjmp = Some((b.read(640, "i32"), b.read(4, "i32")));
     }
     writeln!(b.code, "  br label %L{entry}").unwrap();
     let replaced = replaced_lanes(program, f);
-    b.entry_singles = singles_at_labels(program, f);
+    b.entry_singles = singles_at_labels(program, f, &wanted);
     b.entry_live = live_at_labels(program, f);
     let mut fall = None;
     // Whether an lwarx led straight here through instructions that only use registers.
@@ -593,8 +610,9 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                         b.invoke(pc, &format!("@{name}"), pad);
                         b.refs.insert(name);
                     } else {
-                        b.boundary(false, Boundary::Direct(t));
-                        b.boundary(true, Boundary::Direct(t));
+                        // Where the call is skipped, the locals are not written.
+                        let carried = before.past_call(wanted[&next]);
+                        b.call_direct(t, if pred.is_some() { 0 } else { carried });
                     }
                     if pred.is_some() {
                         writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
@@ -697,6 +715,11 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 }
             }
             Op::Branch(Flow::Next) => unreachable!("not a branch"),
+        }
+        if let Op::Branch(Flow::Call(_) | Flow::CondCall(_) | Flow::IndirectCall) = op {
+            for off in offsets(before.past_call(wanted[&next]) & !b.singles.narrow()) {
+                b.carry(off);
+            }
         }
         if !transfer {
             b.singles.learn_doubles(before, i, op);

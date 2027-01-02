@@ -837,6 +837,14 @@ numbers:
   %differs = fcmp one double %back, %v
   ret i1 %differs
 }
+; A double as a single, and whether that changed it.
+define internal {float,i1} @narrowed(double %v) alwaysinline strictfp memory(inaccessiblemem: read) {
+  %f = call float @llvm.experimental.constrained.fptrunc.f32.f64(double %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %changed = call i1 @changed(double %v, float %f) strictfp
+  %single = insertvalue {float,i1} poison, float %f, 0
+  %result = insertvalue {float,i1} %single, i1 %changed, 1
+  ret {float,i1} %result
+}
 define internal i1 @changed_pair(<2 x double> %v, <2 x float> %f) alwaysinline strictfp memory(inaccessiblemem: read) {
   %back = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
   %arm64 = load i1, ptr @arm64

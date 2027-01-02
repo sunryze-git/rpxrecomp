@@ -1,4 +1,5 @@
 //! Lowers floating-point and paired-single instructions.
+use super::context::{Boundary, FP_ARGUMENTS, FP_RESULTS, Narrow};
 use super::integer::mnemonic;
 use super::{Builder, split_fp_record, supports};
 use crate::analysis::{Function, Program};
@@ -44,6 +45,8 @@ pub(super) struct Singles {
     loaded: u64,
     /// The registers whose lanes hold the same single, by the bit of their first lane.
     equal: u64,
+    /// Others whose single is in a local, with whether it stands for the double. See `carry`.
+    carried: u64,
     /// Results of double precision. Most other doubles turn out to be singles, such as the arguments of a function.
     double: u64,
 }
@@ -71,6 +74,29 @@ impl Singles {
         self.loaded &= !lane(off);
         self.equal &= !(1 << ((off - 128) / 8 % 32));
         self.double &= !lane(off);
+        self.carried &= !lane(off);
+    }
+    /// Any single may be a denormal for a new FPSCR[NI], which flushes it on ARM64.
+    fn mode_changes(&mut self) {
+        self.loaded = self.single;
+        self.carried = 0;
+    }
+    /// The lanes to carry past a call, of those that code after it wants. A call may return singles.
+    pub(super) fn past_call(self, wanted: u64) -> u64 {
+        wanted & (self.narrow() | lanes(FP_RESULTS))
+    }
+    /// The lanes whose single is at hand.
+    pub(super) fn narrow(self) -> u64 {
+        self.single | self.carried
+    }
+    pub(super) fn carried(self) -> u64 {
+        self.carried
+    }
+    fn carrying(carried: u64) -> Self {
+        Self {
+            carried,
+            ..Self::default()
+        }
     }
     fn set_double(&mut self, off: u32) {
         self.forget(off);
@@ -92,6 +118,7 @@ impl Singles {
             single,
             loaded: (self.loaded | other.loaded) & single,
             equal: self.equal & other.equal,
+            carried: self.narrow() & other.narrow() & !single,
             double: self.double & other.double,
         }
     }
@@ -144,7 +171,7 @@ impl Singles {
                     *self = self.meet(other);
                 }
             }
-            Op::Fpscr { .. } => self.loaded = self.single,
+            Op::Fpscr { .. } => self.mode_changes(),
             Op::Syscall => *self = Self::default(),
             // It stops the program.
             Op::Unknown if !supports(i.0) => *self = Self::default(),
@@ -162,7 +189,7 @@ impl Singles {
                 (4, x) if matches!(x & 63, 6 | 38) => self.set_pair(i.d(), true),
                 (63, 40 | 72 | 136 | 264) => self.copy(d[0], old, b[0]),
                 // mcrfs
-                (63, 64) => self.loaded = self.single,
+                (63, 64) => self.mode_changes(),
                 (4, _) if fp_writes(i, op) != 0 => self.set_pair(i.d(), false),
                 (59, _) => self.set_equal(i.d(), false),
                 (63, _) if fp_writes(i, op) != 0 => self.set_double(d[0]),
@@ -202,12 +229,7 @@ impl Builder {
                 loaded: true,
                 ..
             } if self.cold => self.cold_widen("", &value),
-            FpValue::Single {
-                value,
-                loaded: true,
-                ..
-            } => self.value(format!("call double @widen(float {value}) strictfp")),
-            FpValue::Single { value, .. } => self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {value}, metadata !\"fpexcept.ignore\") strictfp")),
+            FpValue::Single { value, loaded, .. } => self.value(widen(&value, loaded)),
         }
     }
     /// The doubles of any singles, in code that rarely runs and so should be short.
@@ -328,6 +350,11 @@ impl Builder {
             } == expected,
             "{label:08X} expects singles that are none"
         );
+        for off in offsets(live & expected.carried & self.singles.single) {
+            if let Some(v) = self.known(off) {
+                self.store_narrow(off, &v);
+            }
+        }
         self.flush(live & !expected.single);
         let split = self.singles.equal & !expected.equal;
         for reg in (0..32).filter(|reg| split & 1 << reg != 0) {
@@ -338,6 +365,54 @@ impl Builder {
                 self.write_float(high, &value);
             }
         }
+    }
+    /// Keeps a double's single in a local, as `store_narrow` does.
+    pub(super) fn carry(&mut self, off: u32) {
+        let double = self.read(off, "double");
+        let v = narrow(|expr| self.value(expr), &double);
+        self.store_narrow(off, &v);
+        self.singles.carried |= lane(off);
+    }
+    fn store_narrow(&mut self, off: u32, v: &Narrow) {
+        self.carried_slots |= lane(off);
+        v.store(off, &mut self.code);
+    }
+    /// The single of a lane, if something here knows it.
+    fn known(&mut self, off: u32) -> Option<Narrow> {
+        if let Some([single]) = self.singles([off]) {
+            let special = self.flushes([&single]);
+            return Some(Narrow {
+                value: single.value,
+                special,
+            });
+        }
+        (self.singles.carried & lane(off) != 0).then(|| Narrow {
+            value: self.value(format!("load float, ptr %n{off}")),
+            special: Some(self.value(format!("load i1, ptr %x{off}"))),
+        })
+    }
+    /// A call that passes registers directly. These lanes stay carried, or become so.
+    pub(super) fn call_direct(&mut self, target: u32, carried: u64) {
+        let before: BTreeMap<_, _> = offsets(carried | lanes(FP_ARGUMENTS))
+            .map(|off| (off, self.known(off)))
+            .collect();
+        let mut after = before.clone();
+        after.retain(|&off, _| carried & lane(off) != 0);
+        self.boundary_with(false, Boundary::Direct(target), before);
+        self.boundary_with(true, Boundary::Direct(target), after);
+        self.carried_slots |= carried;
+        self.singles.carried = carried;
+    }
+    /// The results that are singles on this way out.
+    pub(super) fn single_results(&mut self) -> BTreeMap<u32, Option<Narrow>> {
+        let singles = FP_RESULTS
+            .into_iter()
+            .filter(|&off| self.singles.holds(off));
+        let singles: Vec<u32> = singles.collect();
+        singles
+            .into_iter()
+            .map(|off| (off, self.known(off)))
+            .collect()
     }
     /// What the code at a label may still read or leave to others.
     pub(super) fn live_lanes(&self, label: u32) -> u64 {
@@ -360,7 +435,7 @@ impl Builder {
     }
     /// A change of FPSCR[NI] can turn a result that is denormal into one that ARM64 flushes.
     pub(super) fn mode_changes(&mut self) {
-        self.singles.loaded = self.singles.single;
+        self.singles.mode_changes();
         for v in self.pending_fp.values_mut() {
             if let FpValue::Single { loaded, .. } = v {
                 *loaded = true;
@@ -445,6 +520,15 @@ impl Builder {
     fn narrowed(&mut self, lanes: [u32; 2], pair: &str, double: String) -> Operand {
         let (value, special) = if let Some(known) = self.narrowed.get(&lanes) {
             known.clone()
+        } else if (pair.is_empty() || lanes[0] == lanes[1])
+            && let Some(Narrow { value, special }) = self.known(lanes[0])
+        {
+            let value = if pair.is_empty() {
+                value
+            } else {
+                self.vector("float", [&value, &value])
+            };
+            (value, special.unwrap_or_else(|| "false".to_string()))
         } else {
             let value = if pair.is_empty() {
                 self.round(&double)
@@ -920,10 +1004,57 @@ pub(super) fn signs(xo: u32) -> (bool, bool) {
 fn lane(off: u32) -> u64 {
     1 << ((off - 128) / 8)
 }
+pub(super) fn lanes<const N: usize>(offsets: [u32; N]) -> u64 {
+    offsets.into_iter().fold(0, |lanes, off| lanes | lane(off))
+}
+/// The FP slots with these bits.
+pub(super) fn offsets(lanes: u64) -> impl Iterator<Item = u32> {
+    (0..64)
+        .filter(move |n| lanes & 1 << n != 0)
+        .map(|n| 128 + 8 * n)
+}
+
+impl Narrow {
+    /// Into the locals of its lane.
+    pub(super) fn store(&self, off: u32, out: &mut String) {
+        let special = self.special.as_deref().unwrap_or("false");
+        let value = &self.value;
+        writeln!(
+            out,
+            "  store float {value}, ptr %n{off}\n  store i1 {special}, ptr %x{off}"
+        )
+        .unwrap();
+    }
+}
+/// `value` names what an expression gives.
+pub(super) fn narrow(mut value: impl FnMut(String) -> String, double: &str) -> Narrow {
+    let both = value(format!(
+        "call {{float,i1}} @narrowed(double {double}) strictfp"
+    ));
+    Narrow {
+        value: value(format!("extractvalue {{float,i1}} {both}, 0")),
+        special: Some(value(format!("extractvalue {{float,i1}} {both}, 1"))),
+    }
+}
+/// The double of a single.
+pub(super) fn widen(value: &str, loaded: bool) -> String {
+    if loaded {
+        format!("call double @widen(float {value}) strictfp")
+    } else {
+        format!(
+            "call double @llvm.experimental.constrained.fpext.f64.f32(float {value}, metadata !\"fpexcept.ignore\") strictfp"
+        )
+    }
+}
 
 /// Which lanes hold singles at each label, whichever way the function gets there.
-pub(super) fn singles_at_labels(program: &Program<'_>, f: &Function) -> BTreeMap<u32, Singles> {
-    let mut at: BTreeMap<u32, Singles> = BTreeMap::from([(f.entry, Singles::default())]);
+pub(super) fn singles_at_labels(
+    program: &Program<'_>,
+    f: &Function,
+    wanted: &BTreeMap<u32, u64>,
+) -> BTreeMap<u32, Singles> {
+    let arguments = Singles::carrying(wanted[&f.entry] & lanes(FP_ARGUMENTS));
+    let mut at: BTreeMap<u32, Singles> = BTreeMap::from([(f.entry, arguments)]);
     loop {
         let before = at.clone();
         // None where no known way leads.
@@ -949,7 +1080,7 @@ pub(super) fn singles_at_labels(program: &Program<'_>, f: &Function) -> BTreeMap
             let op = Op::decode(i.0, pc);
             match op {
                 Op::Branch(Flow::Call(_) | Flow::CondCall(_) | Flow::IndirectCall) => {
-                    now = Singles::default();
+                    now = Singles::carrying(now.past_call(wanted[&(pc + 4)]));
                 }
                 Op::Bdnz(_) | Op::Return | Op::Branch(_) => {
                     let flow = ppc::flow(i.0, pc);
@@ -979,13 +1110,6 @@ pub(super) fn singles_at_labels(program: &Program<'_>, f: &Function) -> BTreeMap
             return at;
         }
     }
-}
-
-/// The FP slots with these bits.
-pub(super) fn offsets(lanes: u64) -> impl Iterator<Item = u32> {
-    (0..64)
-        .filter(move |n| lanes & 1 << n != 0)
-        .map(|n| 128 + 8 * n)
 }
 
 /// Both lanes of a register.
@@ -1045,15 +1169,58 @@ fn fp_reads(i: Insn, op: Op) -> u64 {
 
 /// The lanes that the code at each label may read, or leave to other code, before it writes them.
 pub(super) fn live_at_labels(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
+    lanes_at_labels(program, f, !0, |i, op, live| match op {
+        Op::Bdnz(_) | Op::Branch(_) | Op::Return => !0,
+        _ if shows_registers(i, op) => !0,
+        _ => live & !fp_writes(i, op) | fp_reads(i, op),
+    })
+}
+
+/// The lanes whose single scalar arithmetic may take before they change, at each label and after each call.
+pub(super) fn wanted_lanes(program: &Program<'_>, f: &Function) -> BTreeMap<u32, u64> {
+    lanes_at_labels(program, f, 0, |i, op, wanted| match op {
+        Op::Return | Op::Branch(Flow::Return | Flow::IndirectJump) | Op::Fpscr { .. } => 0,
+        Op::Bdnz(_) | Op::Branch(_) => wanted,
+        _ => wanted & !fp_writes(i, op) | scalar_operands(i, op),
+    })
+}
+
+fn scalar_operands(i: Insn, op: Op) -> u64 {
+    let [a, b, c] = [i.a(), i.b(), i.c()].map(both);
+    match op {
+        Op::Float {
+            single: true,
+            paired: false,
+            left,
+            right,
+            ..
+        } => lanes([both(left)[0], both(right)[0]]),
+        Op::PairSum { left, right, .. } => lanes([both(left)[0], both(right)[1]]),
+        Op::Unknown => match (i.op(), i.xo() & 31) {
+            (59, 18) => lanes([a[0], b[0]]),
+            (59, 28..=31) => lanes([a[0], b[0], c[0]]),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Follows lanes from where they matter back to each label and call. `step` gives those before an instruction from
+/// those after it, and `elsewhere` is what code outside the function makes of them.
+fn lanes_at_labels(
+    program: &Program<'_>,
+    f: &Function,
+    elsewhere: u64,
+    step: impl Fn(Insn, Op, u64) -> u64,
+) -> BTreeMap<u32, u64> {
     let mut at = BTreeMap::new();
     loop {
         let before: BTreeMap<u32, u64> = at.clone();
-        // Unknown code follows the body.
-        let mut live = !0;
+        let mut live = elsewhere;
         let mut next = None;
         for &pc in f.body.iter().rev() {
             if next != Some(pc + 4) {
-                live = !0;
+                live = elsewhere;
             }
             next = Some(pc);
             let (i, _) = split_fp_record(Insn(
@@ -1064,17 +1231,20 @@ pub(super) fn live_at_labels(program: &Program<'_>, f: &Function) -> BTreeMap<u3
                 if f.labels.contains(t) && f.body.contains(t) {
                     before.get(t).copied().unwrap_or_default()
                 } else {
-                    !0
+                    elsewhere
                 }
             };
             live = match op {
                 Op::Bdnz(_) | Op::Branch(_) | Op::Return => match ppc::flow(i.0, pc) {
                     Flow::Jump(t) => target(&t),
                     Flow::CondJump(t) => live | target(&t),
-                    _ => !0,
+                    Flow::Call(_) | Flow::CondCall(_) | Flow::IndirectCall => {
+                        at.insert(pc + 4, live);
+                        step(i, op, live)
+                    }
+                    _ => step(i, op, live),
                 },
-                _ if shows_registers(i, op) => !0,
-                _ => live & !fp_writes(i, op) | fp_reads(i, op),
+                _ => step(i, op, live),
             };
             if pc == f.entry || f.labels.contains(&pc) {
                 at.insert(pc, live);

@@ -1,6 +1,7 @@
 //! Lowers calls, returns, traps and the other ways out of a function.
 use super::Builder;
 use super::context::{Boundary, Effects};
+use super::float::offsets;
 use std::fmt::Write;
 
 impl Builder {
@@ -34,6 +35,9 @@ impl Builder {
         self.sync(true);
         self.resume_fp(before);
         self.reload_singles(live);
+        for off in offsets(before.0.carried() & live) {
+            self.carry(off);
+        }
         writeln!(self.code, "  br label %resume{pc}{tag}\nresume{pc}{tag}:").unwrap();
         self.joins = true;
     }
@@ -109,7 +113,8 @@ impl Builder {
     }
     pub(super) fn return_to_caller(&mut self) {
         if self.longjmp.is_none() && !self.scope {
-            self.boundary(false, Boundary::Return);
+            let singles = self.single_results();
+            self.boundary_with(false, Boundary::Return, singles);
         } else {
             self.tail = true;
             self.sync(false);

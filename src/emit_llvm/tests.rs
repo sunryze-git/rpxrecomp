@@ -596,6 +596,11 @@ fn pairs() -> Vec<(
         ),
     ]
 }
+/// lfs f1, 0(r3); bl; fadds f1, f1, f1; stfs f1, 0(r3); blr, then the callee: fmuls f1, f1, f1; blr. Its argument and
+/// its result stay singles.
+const SINGLE_CALL: [u32; 7] = [
+    0xc0230000, 0x48000011, 0xec21082a, 0xd0230000, 0x4e800020, 0xec210072, 0x4e800020,
+];
 fn add_function(ir: &mut String, entry: u32, words: &[u32], prefix: &'static str) {
     let mut image = Image::new(entry, words).polling();
     image.prefix = prefix;
@@ -648,6 +653,7 @@ fn arm64_code_uses_its_own_instructions() {
     for (entry, words, ..) in pairs() {
         add_function(&mut ir, entry, &words, "");
     }
+    add_function(&mut ir, 0x42000, &SINGLE_CALL, "");
     std::fs::write(scratch.path.join("edges.ll"), ir).unwrap();
     let runtime = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
     let out = Command::new("make")
@@ -722,6 +728,7 @@ fn arm64_code_uses_its_own_instructions() {
             &["fcvt\t", "fmadd", "fmsub", "fnm", "bl\tfma", "bl\tsqrt"],
         );
     }
+    assert!(!body("fn_00042000").contains("fcvt\ts"));
     // A pair with a denormal or a NaN takes the slow path.
     let load = body("fn_00040000");
     assert!(
@@ -750,6 +757,7 @@ fn edge_cases_have_their_exact_results() {
     for (entry, words, ..) in pairs() {
         add_function(&mut ir, entry, &words, "");
     }
+    add_function(&mut ir, 0x42000, &SINGLE_CALL, "");
     #[cfg(target_arch = "x86_64")]
     ir.push_str(
         r#"
@@ -817,6 +825,7 @@ fn check_x86_assembly(ir: &str) {
             }],
         );
     }
+    assert!(!function(&asm_text, "fn_00042000").contains("sd2ss"));
     let helper_body = |helper: &str| {
         asm_text
             .split_once(helper)
@@ -902,7 +911,7 @@ impl Programs {
 }
 
 /// Random code whose lanes hold singles on some ways to a label and doubles on others. It has branches, a loop that
-/// polls, and often a call.
+/// polls, and calls to a function that is inlined or too long for that.
 fn branching_singles(below: &mut impl FnMut(u32) -> u32) -> Vec<u32> {
     const BODY: u32 = 3;
     // mflr r9; li r5, 3; mtctr r5
@@ -917,14 +926,22 @@ fn branching_singles(below: &mut impl FnMut(u32) -> u32) -> Vec<u32> {
                 let skip = 1 + below(BODY + length - at);
                 (16 << 26) | ((4 + 8 * below(2)) << 21) | (below(32) << 16) | (skip * 4)
             }
-            2..=5 if at == BODY + length / 2 => (18 << 26) | ((callee - at) * 4) | 1,
+            2 => (18 << 26) | ((callee - at) * 4) | 1,
+            // beql or bnel
+            3 => {
+                (16 << 26)
+                    | ((4 + 8 * below(2)) << 21)
+                    | (below(32) << 16)
+                    | ((callee - at) * 4)
+                    | 1
+            }
             _ => scalar_single(below),
         });
     }
     // Back to some place in the body.
     words.push(0x42000000 | (((1 + below(length)) * 4).wrapping_neg() & 0xfffc));
     words.extend([0x7d2803a6, 0x4e800020]);
-    for _ in 0..1 + below(4) {
+    for _ in 0..if below(3) == 0 { 25 } else { 1 + below(4) } {
         words.push(scalar_single(below));
     }
     words.push(0x4e800020);
@@ -1144,6 +1161,18 @@ fn run_random_paired_singles(march: &str) {
             x_form(4, 4, 1, 1, 21),
             x_form(59, 1, 3, 3, 21),
             0x4200fff4,
+            0x4e800020,
+        ],
+    );
+    // li r5, 2; mtctr r5; loop: fadds f2, f2, f1; bdnz loop; blr
+    // The single of the argument outlives the poll, which may change the argument.
+    programs.name(
+        "reg_argument",
+        &[
+            0x38a00002,
+            0x7ca903a6,
+            x_form(59, 2, 2, 1, 21),
+            0x4200fffc,
             0x4e800020,
         ],
     );

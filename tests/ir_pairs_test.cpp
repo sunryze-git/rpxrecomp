@@ -187,6 +187,16 @@ int main() {
         CHECK(c.f[1] == 9.0 && c.p1[1] == -2.75);
     }
     {
+        interrupt_check = true;
+        PPCContext c = {};
+        c.core = c.attention = 1;
+        c.f[1] = 2.0;
+        c.f[2] = 1.0;
+        run_program(reg_argument, c);
+        interrupt_check = false;
+        CHECK(!c.attention && c.f[2] == 10.5 && c.p1[2] == 10.5);
+    }
+    {
         PPCContext c = {};
         c.core = c.attention = 1;
         c.f[3] = 4.0;

@@ -229,6 +229,8 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
     instructions stay in double.
   - An interrupt in a loop saves the registers and gives them back as they were. In what it saves, an FP register that the
     loop overwrites before reading it can hold an older value.
+  - Direct calls pass f1 to f4 in registers where the callee reads them, also as singles if its scalar arithmetic may
+    take those. Of f1 and f2, a result that travels in a register does so as a float if it is always a single.
 - `mtfsf`, `mtfsfi`, `mtfsb0`, `mtfsb1` and `mcrfs` go through `mtfpscr_`:
   - It keeps FEX and VX as summaries of the exception and enable bits.
   - It applies FPSCR[RN] as the host rounding mode.
