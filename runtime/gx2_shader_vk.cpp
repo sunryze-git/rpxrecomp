@@ -1339,19 +1339,6 @@ abi::PreRasterGplKey make_pre_raster_gpl_key(const abi::VsReflection &vs, const 
     return key;
 }
 
-PreRasterGplRecipe make_pre_raster_gpl_recipe(const abi::VsReflection &vs, const std::array<uint32_t, 8> &vs_hash,
-                                              uint32_t spec_z_remap, uint32_t spec_z_clamp, uint32_t view_mask,
-                                              uint32_t dynamic_state_mask, const PreRasterStaticState &static_state,
-                                              uint32_t spec_soft_border) {
-    PreRasterGplRecipe out{};
-    out.key = make_pre_raster_gpl_key(vs, vs_hash, spec_z_remap, spec_z_clamp, view_mask, dynamic_state_mask,
-                                      static_state, spec_soft_border);
-    out.view_mask = view_mask;
-    out.spec_values = {out.key.spec_z_remap, out.key.spec_z_clamp};
-    out.output_components = vs.caps.built_in_components + vs.caps.declared_varying_components;
-    return out;
-}
-
 abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &ps,
                                                        const std::array<uint32_t, 8> &ps_hash, uint32_t view_mask,
                                                        uint32_t dynamic_state_mask, uint32_t depth_stencil_bits,
@@ -1370,22 +1357,6 @@ abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &
     key.inputs = ps.inputs;
     key.outputs = ps.outputs;
     return key;
-}
-
-FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection &ps,
-                                                        const std::array<uint32_t, 8> &ps_hash, uint32_t view_mask,
-                                                        uint32_t dynamic_state_mask, uint32_t depth_stencil_bits,
-                                                        uint32_t multisample_samples, uint32_t spec_alpha_test,
-                                                        uint32_t spec_soft_border) {
-    FragmentShaderGplRecipe out{};
-    out.key = make_fragment_shader_gpl_key(ps, ps_hash, view_mask, dynamic_state_mask, depth_stencil_bits,
-                                           multisample_samples, spec_alpha_test, spec_soft_border);
-    out.view_mask = view_mask;
-    out.include_multisample_state = ps.caps.uses_sample_shading;
-    out.multisample_samples = out.key.multisample_samples;
-    out.input_components = ps.caps.built_in_components + ps.caps.declared_varying_components;
-    out.attachment_count = ps.attachment_count();
-    return out;
 }
 
 abi::FragmentOutputGplKey make_fragment_output_gpl_key(const abi::PsReflection &ps, uint32_t color_attachment_count,

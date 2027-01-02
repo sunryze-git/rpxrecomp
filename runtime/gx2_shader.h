@@ -287,23 +287,6 @@ struct PreRasterStaticState {
     float line_width = 1.0f;
 };
 
-struct PreRasterGplRecipe {
-    abi::PreRasterGplKey key{};
-    uint32_t view_mask = 0;
-    std::array<uint32_t, 2> spec_ids{abi::kSpecIdZRemap, abi::kSpecIdZClamp};
-    std::array<uint32_t, 2> spec_values{};
-    uint32_t output_components = 0;
-};
-
-struct FragmentShaderGplRecipe {
-    abi::FragmentShaderGplKey key{};
-    uint32_t view_mask = 0;
-    bool include_multisample_state = false;
-    uint32_t multisample_samples = 0;
-    uint32_t input_components = 0;
-    uint32_t attachment_count = 0;
-};
-
 // Full Vulkan 1.3 / SPIR-V 1.5 translation and deferred stage compilation entry points (implemented in
 // gx2_shader_vk.cpp).
 void compile_stage(TranslatedVs &stage, const abi::StageCompileOptions &options = {});
@@ -382,22 +365,11 @@ abi::PreRasterGplKey make_pre_raster_gpl_key(const abi::VsReflection &vs, const 
                                              uint32_t dynamic_state_mask = 0,
                                              const PreRasterStaticState &static_state = {},
                                              uint32_t spec_soft_border = 0);
-PreRasterGplRecipe make_pre_raster_gpl_recipe(const abi::VsReflection &vs, const std::array<uint32_t, 8> &vs_hash,
-                                              uint32_t spec_z_remap, uint32_t spec_z_clamp, uint32_t view_mask = 0,
-                                              uint32_t dynamic_state_mask = 0,
-                                              const PreRasterStaticState &static_state = {},
-                                              uint32_t spec_soft_border = 0);
 abi::FragmentShaderGplKey make_fragment_shader_gpl_key(const abi::PsReflection &ps,
                                                        const std::array<uint32_t, 8> &ps_hash, uint32_t view_mask = 0,
                                                        uint32_t dynamic_state_mask = 0, uint32_t depth_stencil_bits = 0,
                                                        uint32_t multisample_samples = 0, uint32_t spec_alpha_test = 0,
                                                        uint32_t spec_soft_border = 0, bool alpha_to_coverage = false);
-FragmentShaderGplRecipe make_fragment_shader_gpl_recipe(const abi::PsReflection &ps,
-                                                        const std::array<uint32_t, 8> &ps_hash, uint32_t view_mask = 0,
-                                                        uint32_t dynamic_state_mask = 0,
-                                                        uint32_t depth_stencil_bits = 0,
-                                                        uint32_t multisample_samples = 0, uint32_t spec_alpha_test = 0,
-                                                        uint32_t spec_soft_border = 0);
 abi::FragmentOutputGplKey make_fragment_output_gpl_key(const abi::PsReflection &ps, uint32_t color_attachment_count,
                                                        std::span<const abi::FragmentOutputAttachmentKey> attachments,
                                                        uint32_t depth_format = 0, uint32_t stencil_format = 0,

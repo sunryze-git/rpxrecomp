@@ -1064,8 +1064,8 @@ void test_compute_kernels_and_gpl_keys() {
     static_pr.cull_mode = 2;
     static_pr.provoking_last = 1;
     static_pr.line_width = 2.0f;
-    auto pr_recipe = gx2::make_pre_raster_gpl_recipe(vs_ref, hash, 1, 0, 0, 0x10u, static_pr);
-    auto fs_recipe = gx2::make_fragment_shader_gpl_recipe(ps_ref, hash, 0, 0, 0, 4);
+    auto pr_key = gx2::make_pre_raster_gpl_key(vs_ref, hash, 1, 0, 0, 0x10u, static_pr);
+    auto fs_key = gx2::make_fragment_shader_gpl_key(ps_ref, hash, 0, 0, 0, 4);
     auto vi_key = gx2::make_vertex_input_gpl_key(3, 1, 0x3u);
     std::array<gx2::abi::FragmentOutputAttachmentKey, 1> fo_atts{{
         {VK_FORMAT_R8G8B8A8_UNORM, 0xFu, 1u, {1u, 5u, 0u, 1u, 5u, 0u}},
@@ -1073,17 +1073,17 @@ void test_compute_kernels_and_gpl_keys() {
     auto fo_key = gx2::make_fragment_output_gpl_key(ps_ref, 1, fo_atts, VK_FORMAT_D24_UNORM_S8_UINT,
                                                     VK_FORMAT_D24_UNORM_S8_UINT, 4, false, 0.0f, false, 0, 0);
     std::vector<uint32_t> pr_words, fs_words, vi_words, fo_words;
-    pr_recipe.key.serialize(pr_words);
-    fs_recipe.key.serialize(fs_words);
+    pr_key.serialize(pr_words);
+    fs_key.serialize(fs_words);
     vi_key.serialize(vi_words);
     fo_key.serialize(fo_words);
     assert(pr_words[0] == gx2::abi::kShaderAbiVersion);
     assert(fs_words[0] == gx2::abi::kShaderAbiVersion);
     assert(vi_words[0] == gx2::abi::kShaderAbiVersion);
     assert(fo_words[0] == gx2::abi::kShaderAbiVersion);
-    assert(pr_recipe.key.static_provoking_last == 1u);
-    assert(pr_recipe.spec_values[0] == 1u && pr_recipe.spec_values[1] == 0u);
-    assert(!fs_recipe.include_multisample_state && fs_recipe.multisample_samples == 0);
+    assert(pr_key.static_provoking_last == 1u);
+    assert(pr_key.spec_z_remap == 1u && pr_key.spec_z_clamp == 0u);
+    assert(fs_key.multisample_samples == 0);
     // Alpha-to-mask offsets and alpha to coverage reach the fragment library keys.
     auto key_words = [](const auto &key) {
         std::vector<uint32_t> w;
