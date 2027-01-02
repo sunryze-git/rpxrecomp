@@ -219,7 +219,7 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 
 ### Floating point
 
-- Floating point runs in host doubles.
+- Floating point runs in host doubles. Fused single-precision instructions [round once](console-behavior.md#single-precision-results).
 - `mtfsf`, `mtfsfi`, `mtfsb0`, `mtfsb1` and `mcrfs` go through `mtfpscr_`:
   - It keeps FEX and VX as summaries of the exception and enable bits.
   - It applies FPSCR[RN] as the host rounding mode.

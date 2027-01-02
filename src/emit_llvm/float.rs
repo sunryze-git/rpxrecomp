@@ -127,10 +127,14 @@ impl Builder {
         self.value(format!("call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> {v}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"))
     }
     pub(super) fn write_rounded_pair(&mut self, reg: u32, v: &str) {
-        self.pairs = true;
         let f = self.narrow_pair(v);
+        self.write_single_pair(reg, &f);
+    }
+    /// The singles that a paired instruction gives.
+    pub(super) fn write_single_pair(&mut self, reg: u32, f: &str) {
+        self.pairs = true;
         let wide = self.value(format!("call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> {f}, metadata !\"fpexcept.ignore\") strictfp"));
-        let singles = self.lanes("float", &f);
+        let singles = self.lanes("float", f);
         let wides = self.lanes("double", &wide);
         for (off, (wide, single)) in [128, 384].into_iter().zip(wides.into_iter().zip(singles)) {
             self.write_fp(off + 8 * reg, FpValue::Rounded { wide, single });
@@ -219,6 +223,10 @@ impl Builder {
     }
     pub(super) fn round(&mut self, v: &str) -> String {
         let f=self.value(format!("call float @llvm.experimental.constrained.fptrunc.f32.f64(double {v}, metadata !\"round.dynamic\", metadata !\"fpexcept.ignore\") strictfp"));
+        self.single(f)
+    }
+    /// The double of a single that an instruction gives.
+    pub(super) fn single(&mut self, f: String) -> String {
         let wide=self.value(format!("call double @llvm.experimental.constrained.fpext.f64.f32(float {f}, metadata !\"fpexcept.ignore\") strictfp"));
         self.rounded = Some((wide.clone(), f));
         wide

@@ -18,11 +18,13 @@ the console.
 | [GPU completion](#gpu-completion) | Not known | Up to two submissions reported early | None |
 | [Free space and quotas](#free-space-and-quotas) | Not known | Fixed values | None |
 | [Volume tiling](#volume-tiling) | Four slices per tile in modes 3 and 7 | Same | Measured |
+| [Single-precision results](#single-precision-results) | Fused operations round once, then negate | Same, except near the smallest normal number with NI set | Measured |
 | [IOSU threads](#iosu-threads) | By priority | By priority, switching only at system calls | Notes in our code |
 
 ## How the numbers were measured
 
-"Measured" means, except for [volume tiling](#volume-tiling) and [GamePad samples](#gamepad-samples), that `tests/homebrew/cafe_behavior.c` ran on a retail Wii
+"Measured" means, except for [volume tiling](#volume-tiling), [GamePad samples](#gamepad-samples) and
+[single-precision results](#single-precision-results), that `tests/homebrew/cafe_behavior.c` ran on a retail Wii
 U on 2026-12-25. Results are the range over four runs: two with log version 3 and two with version 4. The file results
 come only from the two with version 4, because no GamePad was paired and version 3 stops without one. "Not known" means
 that nobody has measured it.
@@ -202,6 +204,24 @@ Where slices share bytes, the host stores drawn layers in ascending slice order.
 Our code: `slice_group` and `for_each_element` in `runtime/gx2_surface.cpp`, and `tiling_glsl` in
 `runtime/gx2_shader_vk.cpp`. `tests/console_tiling.h` holds a digest of the console's texels for each case, which
 `surface_test` checks for the CPU path and `gx2_vk_raster_test tiling-parity` for the GPU kernel.
+
+## Single-precision results
+
+A program ran `fmadds`, `fmsubs`, `fnmadds`, `fnmsubs`, `fmuls`, `fadds`, `fsubs`, `fdivs`, `ps_madd`, `ps_mul` and
+`ps_add` on 4096 triples of singles on a retail Wii U on 2027-01-02, once in each of the four rounding modes with
+FPSCR[NI] clear and set. The triples aim at halfway cases, the smallest normal number, denormals, infinities and NaNs.
+
+- **Fused operations round once.** A double result that is rounded again differs where it lands halfway between two singles.
+- **The negated forms negate what they have rounded**, so rounding up gives the lower neighbor of the negated sum.
+- **NI flushes results, not operands.** A result is flushed if it is below the smallest normal number before rounding.
+- **Paired instructions** gave the same results as the scalar ones: `ps_madd` in both lanes, and `ps_mul` and `ps_add` in
+  the first one, the only one read. That the other paired instructions do so too is inferred.
+
+Ours gives the same, with one exception: x86-64 flushes after rounding. With NI set, a result just below the smallest
+normal number can round up to it there, where the console gives zero. Which NaN an operation returns was not compared.
+
+`tests/console_singles.h` holds 16 of the triples with their results. `check-ppc-diff`, `check-ppc-interpreter` and
+`cargo test` compare our code with them.
 
 ## IOSU threads
 

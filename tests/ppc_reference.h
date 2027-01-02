@@ -252,21 +252,29 @@ static double ref_fp_binop(int kind, double a, double b, double c_op, uint32_t f
     case 26: res = 1.0 / sqrt(vb); break;
     case 28: res = fma(va, vc, -vb); break;
     case 29: res = fma(va, vc, vb); break;
-    // Store the rounded product and sum before the negation, even on FNMADD hosts.
-    case 30:
-        res = fma(va, vc, -vb);
-        res = -res;
-        break;
-    case 31:
-        res = fma(va, vc, vb);
-        res = -res;
-        break;
+    case 30: res = fma(va, vc, -vb); break;
+    case 31: res = fma(va, vc, vb); break;
     default: abort();
+    }
+    // The console rounds a fused single once (console_singles.h). Cut the sum toward zero and
+    // note in the last bit whether that lost something, so that the second rounding sees a value on the right side.
+    if (single && kind >= 28 && isfinite(res)) {
+        const double addend = kind & 1 ? b : -b;
+        ppc_apply_rounding((fpscr & ~3u) | 1u);
+        volatile double vd = addend, cut = fma(va, vc, vd);
+        ppc_apply_rounding((fpscr & ~3u) | 2u);
+        volatile double up = fma(va, vc, vd);
+        ppc_apply_rounding((fpscr & ~3u) | 3u);
+        volatile double down = fma(va, vc, vd);
+        ppc_apply_rounding(fpscr);
+        if (up != down) res = ref_bits_f64(ref_f64_bits(cut) | 1u);
     }
     if (single) {
         volatile float f = (float)res;
         res = (double)f;
     }
+    // The console negates what it has rounded.
+    if (kind >= 30) res = -res;
     ppc_apply_rounding(0);
     return res;
 }

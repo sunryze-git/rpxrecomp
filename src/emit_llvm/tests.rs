@@ -558,18 +558,18 @@ fn pairs() -> Vec<(
             &["vfmsub", ROUND[0]],
             &["fneg\tv", "fmla\tv"],
         ),
-        // The negation of the result comes after the operation, which rounds.
+        // The negation of the result comes after the rounding.
         (
             0x3b000,
             vec![paired(31), blr],
-            &["vfmadd", "vxorp", ROUND[0]],
-            &["fmla\tv", "fneg\tv", "fcvtn\tv"],
+            &["vfmadd", ROUND[0], "vxorp"],
+            &["fmla\tv", "fcvtn\tv", "fneg\tv"],
         ),
         (
             0x3c000,
             vec![paired(30), blr],
-            &["vfmsub", "vxorp", ROUND[0]],
-            &["fneg\tv", "fmla\tv", "fneg\tv", "fcvtn\tv"],
+            &["vfmsub", ROUND[0], "vxorp"],
+            &["fneg\tv", "fmla\tv", "fcvtn\tv", "fneg\tv"],
         ),
         (
             0x3d000,
@@ -802,7 +802,7 @@ fn check_x86_assembly(ir: &str) {
             instructions,
             &[
                 "addsd", "mulsd", "divsd", "sqrtsd", "sd2ss", "ss2sd", "call",
-            ][..if matches!(entry, 0x36000 | 0x40000) {
+            ][..if matches!(entry, 0x36000..=0x3c000 | 0x40000) {
                 6
             } else {
                 7

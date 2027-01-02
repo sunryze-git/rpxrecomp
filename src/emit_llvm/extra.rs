@@ -508,16 +508,25 @@ impl Builder {
                     if x & 1 == 0 {
                         r = self.value(format!("fneg double {r}"));
                     }
+                    let (t, name) = if op == 59 {
+                        ("float", "fused_single(ptr %c, ")
+                    } else {
+                        ("double", "fused(")
+                    };
                     let v = self.value(format!(
-                        "call double @fused(double {l}, double {m}, double {r}) strictfp"
+                        "call {t} @{name}double {l}, double {m}, double {r}) strictfp"
                     ));
-                    if x & 2 != 0 {
-                        self.value(format!("fneg double {v}"))
+                    // The console negates what it has rounded.
+                    let v = if x & 2 != 0 {
+                        self.value(format!("fneg {t} {v}"))
                     } else {
                         v
-                    }
+                    };
+                    if op == 59 { self.single(v) } else { v }
                 };
-                if op == 59 {
+                if op == 59 && x & 31 != 18 {
+                    self.write(384 + 8 * d, "double", &v);
+                } else if op == 59 {
                     v = self.round(&v);
                     self.write(384 + 8 * d, "double", &v);
                 }
@@ -636,12 +645,13 @@ impl Builder {
                             if matches!(kind, 28 | 30) {
                                 r = self.value(format!("fneg <2 x double> {r}"));
                             }
-                            let v = self.value(format!("call <2 x double> @fused_pair(<2 x double> {l}, <2 x double> {m}, <2 x double> {r}) strictfp"));
+                            let mut v = self.value(format!("call <2 x float> @fused_single_pair(ptr %c, <2 x double> {l}, <2 x double> {m}, <2 x double> {r}) strictfp"));
+                            // The console negates what it has rounded.
                             if kind >= 30 {
-                                self.value(format!("fneg <2 x double> {v}"))
-                            } else {
-                                v
+                                v = self.value(format!("fneg <2 x float> {v}"));
                             }
+                            self.write_single_pair(d, &v);
+                            return Some(());
                         }
                     }
                 };

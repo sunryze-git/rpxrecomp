@@ -480,12 +480,6 @@ define internal i1 @inexact_pair(<2 x double> %v, <2 x float> %f) alwaysinline s
   %loss = call i1 @either(<2 x i1> %lanes)
   ret i1 %loss
 }
-; Keeps a negation of the result apart from the operation, as in @fused.
-define internal <2 x double> @fused_pair(<2 x double> %a, <2 x double> %b, <2 x double> %c) alwaysinline strictfp memory(none) {
-  %v = call <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %c, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
-  %fenced = call <2 x double> @llvm.arithmetic.fence.v2f64(<2 x double> %v) strictfp
-  ret <2 x double> %fenced
-}
 
 ; The reciprocal estimates, which ignore FPSCR[RN] (manual section 2.3.4.2). Each step rounds to nearest.
 ; Titles run in that mode, so another one takes the slow path, which changes the host's mode twice.
@@ -804,4 +798,69 @@ fast:
   %p = getelementptr i8, ptr %mem, i64 %ix
   store i32 %be, ptr %p, align 1
   ret void
+}
+; a * b + c rounded once to single. Rounding the double result to odd keeps what the second rounding has to know:
+; where the results rounded down and up differ, one of the two has an odd last bit.
+define internal preserve_allcc <2 x float> @cold_fused(ptr noalias %c, <2 x double> %a, <2 x double> %b, <2 x double> %d) cold noinline strictfp "target-features"="-vzeroupper" {
+  %rn = call i32 @rounding(ptr %c)
+  %near = call <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  call void @llvm.set.rounding(i32 3) strictfp
+  %down = call <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  call void @llvm.set.rounding(i32 2) strictfp
+  %up = call <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %down.bits = bitcast <2 x double> %down to <2 x i64>
+  %last = and <2 x i64> %down.bits, <i64 1, i64 1>
+  %odd = icmp ne <2 x i64> %last, zeroinitializer
+  %inexact = select <2 x i1> %odd, <2 x double> %down, <2 x double> %up
+  ; The mode decides the sign of an exact zero.
+  %exact = fcmp oeq <2 x double> %down, %up
+  %v = select <2 x i1> %exact, <2 x double> %near, <2 x double> %inexact
+  ; PowerPC numbers the modes nearest, zero, up, down, and LLVM zero, nearest, up, down.
+  %swap = icmp ult i32 %rn, 2
+  %other = xor i32 %rn, 1
+  %mode = select i1 %swap, i32 %other, i32 %rn
+  call void @llvm.set.rounding(i32 %mode) strictfp
+  %f = call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret <2 x float> %f
+}
+; The same for operands that may be any doubles. Rounding twice goes wrong only if the first result is halfway between
+; two singles, or so small that a single has fewer bits for it or none. 2^-126 itself may stand for less.
+define internal float @fused_single(ptr noalias %c, double %a, double %b, double %d) alwaysinline strictfp {
+  %v = call double @llvm.experimental.constrained.fma.f64(double %a, double %b, double %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %bits = bitcast double %v to i64
+  %rest = and i64 %bits, 536870911
+  %half = icmp eq i64 %rest, 268435456
+  %mag = and i64 %bits, 9223372036854775807
+  %below = sub i64 %mag, 1
+  %tiny = icmp ult i64 %below, 4039728865751334912
+  %twice = or i1 %half, %tiny
+  br i1 %twice, label %slow, label %fast, !prof !0
+slow:
+  %a.pair = insertelement <2 x double> zeroinitializer, double %a, i32 0
+  %b.pair = insertelement <2 x double> zeroinitializer, double %b, i32 0
+  %d.pair = insertelement <2 x double> zeroinitializer, double %d, i32 0
+  %both = call preserve_allcc <2 x float> @cold_fused(ptr %c, <2 x double> %a.pair, <2 x double> %b.pair, <2 x double> %d.pair) strictfp
+  %exact = extractelement <2 x float> %both, i32 0
+  ret float %exact
+fast:
+  %f = call float @llvm.experimental.constrained.fptrunc.f32.f64(double %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret float %f
+}
+define internal <2 x float> @fused_single_pair(ptr noalias %c, <2 x double> %a, <2 x double> %b, <2 x double> %d) alwaysinline strictfp {
+  %v = call <2 x double> @llvm.experimental.constrained.fma.v2f64(<2 x double> %a, <2 x double> %b, <2 x double> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %bits = bitcast <2 x double> %v to <2 x i64>
+  %rest = and <2 x i64> %bits, <i64 536870911, i64 536870911>
+  %half = icmp eq <2 x i64> %rest, <i64 268435456, i64 268435456>
+  %mag = and <2 x i64> %bits, <i64 9223372036854775807, i64 9223372036854775807>
+  %below = sub <2 x i64> %mag, <i64 1, i64 1>
+  %tiny = icmp ult <2 x i64> %below, <i64 4039728865751334912, i64 4039728865751334912>
+  %lanes = or <2 x i1> %half, %tiny
+  %twice = call i1 @either(<2 x i1> %lanes)
+  br i1 %twice, label %slow, label %fast, !prof !0
+slow:
+  %exact = call preserve_allcc <2 x float> @cold_fused(ptr %c, <2 x double> %a, <2 x double> %b, <2 x double> %d) strictfp
+  ret <2 x float> %exact
+fast:
+  %f = call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret <2 x float> %f
 }

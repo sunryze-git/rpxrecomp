@@ -289,12 +289,35 @@ double estimate(const PPCContext *c, double b, bool root, bool single) {
     return result;
 }
 
+// fmadds and its relatives round a * m + b to a single once, and negate after that. Rounding to a double first goes
+// wrong if that lands halfway between two singles, or where a single has fewer bits. Then the double that the
+// result lies next to and whose last bit is odd keeps what the second rounding has to know.
+float fused_single(const PPCContext *c, double a, double m, double b) {
+    const volatile double x = a, y = m, z = b;
+    const double nearby = ppc_fma_(x, y, z);
+    const bool halfway = (f64_bits(nearby) & 0x1FFFFFFF) == 0x10000000;
+    if (!halfway && !(nearby != 0 && fabs(nearby) <= 0x1p-126)) return float(nearby);
+    ppc_apply_rounding((c->fpscr & ~3u) | 3);
+    const volatile double below = ppc_fma_(x, y, z);
+    ppc_apply_rounding((c->fpscr & ~3u) | 2);
+    const volatile double above = ppc_fma_(x, y, z);
+    ppc_apply_rounding(c->fpscr);
+    const volatile double kept = below == above ? nearby : f64_bits(below) & 1 ? below : above;
+    return float(kept);
+}
+
 bool float_op(PPCContext *c, Insn i) {
     const double a = c->f[i.a()], b = c->f[i.b()], m = c->f[i.c()];
     const bool single = i.op() == 59;
     double &d = c->f[i.d()];
     bool arithmetic = true;
     double result = 0;
+    if (single && (i.xo() & 31) >= 28) {
+        const float sum = fused_single(c, a, m, i.xo() & 1 ? b : -b);
+        d = c->p1[i.d()] = i.xo() & 2 ? -sum : sum;
+        if (i.rc()) c->cr[1] = c->fpscr >> 28;
+        return true;
+    }
     switch (i.xo() & 31) {
     case 18: result = fdiv_(c, a, b); break;
     case 20: result = a - b; break;
