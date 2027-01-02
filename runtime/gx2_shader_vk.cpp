@@ -1338,6 +1338,7 @@ std::array<uint32_t, 8> make_stage_module_digest(const TranslatedVs &stage, cons
                            (snap.vertex_point_size ? 512u : 0u) | (snap.clip_exports.key() << 10);
     out.push_back(flags);
     out.push_back(snap.copy_stride);
+    if (snap.rectangle_params) out.insert(out.end(), {UINT32_MAX, snap.rectangle_params});
     const auto &caps = stage.reflection.caps;
     out.push_back(caps.working_registers);
     out.push_back(caps.block_mask);

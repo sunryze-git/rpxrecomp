@@ -3064,6 +3064,7 @@ std::shared_ptr<StageSourceSnapshot> make_vs_snapshot(const VsTranslateInput &in
     snap->register_draw = input.register_draw;
     snap->vertex_id = input.vertex_id;
     snap->rectangle = input.rectangle;
+    snap->rectangle_params = input.rectangle_params;
     snap->points = input.points;
     snap->native_points = input.native_points;
     snap->vertex_point_size = input.vertex_point_size;
@@ -3216,17 +3217,32 @@ TranslatedVs translate_vs_glsl(const VsTranslateInput &input, bool emit_glsl) {
         if (input.rectangle && attribute_count) {
             // Each axis uses the first and third coordinates unless those coincide.
             // Corner zero keeps the first flat exports and all others keep the third.
+            // Interpolated ones continue the plane through the three vertices to the corner.
+            std::string first, second, plane;
+            for (const auto &v : out.reflection.varyings) {
+                if (!(input.rectangle_params & (1u << v.param))) continue;
+                first += format("        vec4 p%u = param%u;\n", v.param, v.param);
+                second += format("        vec4 q%u = param%u;\n", v.param, v.param);
+                plane += format("        param%u = p%u + s * (q%u - p%u) + t * (param%u - p%u);\n", v.param, v.param,
+                                v.param, v.param, v.param, v.param);
+            }
+            if (!plane.empty())
+                plane =
+                    "        vec2 d = mix(edge - a, vec2(0.0), bvec2(corner == 3, corner == 1));\n"
+                    "        precise float s = (d.x * v.y - d.y * v.x) / det, t = (u.x * d.y - u.y * d.x) / det;\n" +
+                    plane;
             text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
                     "    run_vertex(base);\n"
                     "    if (corner != 0) {\n"
-                    "        vec4 p = exported_position; vec2 a = p.xy / p.w;\n"
-                    "        run_vertex(base + 1); vec2 b = exported_position.xy / exported_position.w;\n"
+                    "        vec4 p = exported_position; vec2 a = p.xy / p.w;\n" +
+                    first + "        run_vertex(base + 1); vec2 b = exported_position.xy / exported_position.w;\n" +
+                    second +
                     "        run_vertex(base + 2); vec2 c = exported_position.xy / exported_position.w;\n"
                     "        vec2 u = b - a, v = c - a; precise float det = u.x * v.y - u.y * v.x;\n"
                     "        vec2 edge = mix(c, b, equal(a, c));\n"
                     "        vec2 xy = mix(a, edge, bvec2(corner != 3, corner != 1));\n"
-                    "        exported_position = det == 0.0 ? p : vec4(xy * p.w, p.zw);\n"
-                    "    }\n";
+                    "        exported_position = det == 0.0 ? p : vec4(xy * p.w, p.zw);\n" +
+                    plane + "    }\n";
         } else if (input.rectangle) {
             text += "    int base = gl_VertexIndex >> 2, corner = gl_VertexIndex & 3;\n"
                     "    if (corner != 3) { run_vertex(base + corner); } else {\n"

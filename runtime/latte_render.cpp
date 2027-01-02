@@ -971,12 +971,10 @@ void render_draw(Processor &cp) {
         dirty.ps_regs = false;
     }
     if (shaders.rectangle && has_fetch && (stream.rasterize || !enabled)) {
-        // The fetched rectangle path reconstructs coverage and flat parameters only.
+        // The fetched rectangle path reconstructs coverage and parameters, but neither depth nor clipping.
         if (gs_mode || !shaders.vs[16] || s.depth_set || shaders.clip_planes || shaders.clip_exports.key() ||
             (cp.reg(0x28814) & 3) || (shaders.ps[2] & (1u << 8)) || shaders.ps[4] > 32)
             return unsupported("fetched RECTLIST state", d.primitive);
-        for (unsigned i = 0; i < shaders.ps[4]; ++i)
-            if (!(shaders.ps[5 + i] & (1u << 10))) return unsupported("interpolated RECTLIST", d.primitive);
     }
     shaders.regs_gen = dirty.shader_regs_gen;
     shaders.vs_alu_gen = dirty.alu_gen[0];

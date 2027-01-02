@@ -22124,6 +22124,104 @@ void swizzled_mips(latte::Processor &cp) {
     submit(cp, {0x3C000 / 4, 0, 0x3C004 / 4, 0});
 }
 
+// Rectangles whose vertices come from a fetch program, after instanced() has set up the two attributes.
+void fetched_rectangles(latte::Processor &cp) {
+    constexpr uint32_t rgba = 0x688, colors = 0x5000, resource = 0x38000 + 320 * 28;
+    // Export the color twice. The pixel shader takes red and green interpolated and blue flat.
+    gpu_word(vs + 16, (2 << 13) | (2 << 15));
+    gpu_word(vs + 20, (0x27u << 23) | rgba);
+    gpu_word(vs + 24, 1 | (2 << 13) | (2 << 15));
+    gpu_word(vs + 28, (0x28u << 23) | (1u << 21) | rgba);
+    gpu_word(ps, 2);
+    gpu_word(ps + 4, 8u << 26);
+    gpu_word(ps + 8, 0);
+    gpu_word(ps + 12, (0x28u << 23) | (1u << 21) | rgba);
+    gpu_word(ps + 16, (1u << 31) | 1 | (2 << 10));
+    gpu_word(ps + 20, (0x19 << 7) | (1 << 4) | (2u << 29));
+    gpu_word(fs + 32, 161 << 8);
+    gpu_word(fs + 36, 1 | (rgba << 9) | (0x1A << 22));
+    gpu_word(fs + 40, 0);
+    constexpr float left = 4, right = 28, top = 6, bottom = 22;
+    struct Corner {
+        bool x, y;
+    };
+    // The right angle is at each of the three vertices in turn, in both windings.
+    constexpr Corner cases[][3] = {
+        {{0, 0}, {1, 0}, {0, 1}}, {{0, 0}, {0, 1}, {1, 0}}, {{0, 0}, {1, 0}, {1, 1}},
+        {{1, 1}, {1, 0}, {0, 0}}, {{1, 0}, {0, 1}, {0, 0}}, {{1, 0}, {0, 1}, {1, 1}},
+    };
+    constexpr uint8_t flat[] = {40, 90, 200};
+    for (const auto &corners : cases)
+        for (bool last_vertex : {false, true}) {
+            // Clear to a color that no rectangle has.
+            for (unsigned n = 0; n < 3; ++n) {
+                st32(positions + 8 * n, hw::f(n == 1 ? 3.f : -1.f));
+                st32(positions + 8 * n + 4, hw::f(n == 2 ? 3.f : -1.f));
+                const uint8_t clear[] = {255, 255, 255, 255};
+                memcpy(ram + colors + 4 * n, clear, 4);
+            }
+            submit(cp, {0x8958 / 4,
+                        4,
+                        resource / 4,
+                        positions,
+                        (resource + 4) / 4,
+                        23,
+                        (resource + 32) / 4,
+                        11,
+                        (resource + 36) / 4,
+                        4 << 8,
+                        0x28380 / 4,
+                        0,
+                        0x28384 / 4,
+                        1,
+                        0x28614 / 4,
+                        1 << 8,
+                        0x2885C / 4,
+                        4,
+                        0x28844 / 4,
+                        3,
+                        0x286CC / 4,
+                        2,
+                        0x28644 / 4,
+                        0,
+                        0x28648 / 4,
+                        1 | (1 << 10),
+                        0x28814 / 4,
+                        uint32_t(last_vertex) << 19,
+                        0xC0012D00,
+                        3,
+                        2});
+            for (unsigned n = 0; n < 3; ++n) {
+                st32(positions + 8 * n, hw::f((corners[n].x ? right : left) / 16 - 1));
+                st32(positions + 8 * n + 4, hw::f((corners[n].y ? bottom : top) / 16 - 1));
+                const uint8_t color[] = {uint8_t(corners[n].x ? 240 : 0), uint8_t(corners[n].y ? 160 : 0), flat[n],
+                                         255};
+                memcpy(ram + colors + 4 * n, color, 4);
+            }
+            submit(cp, {0x8958 / 4, 0x11, 0xC0012D00, 3, 2});
+            const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+            for (unsigned y = 0; y < 32; ++y)
+                for (unsigned x = 0; x < 32; ++x) {
+                    const bool inside = x >= left && x < right && y >= top && y < bottom;
+                    // Red rises by 10 per pixel from the left edge and green by 10 from the top edge.
+                    const std::array<int, 4> want =
+                        inside ? std::array<int, 4>{int(10 * (x - 4) + 5), int(10 * (y - 6) + 5),
+                                                    flat[last_vertex ? 2 : 0], 255}
+                               : std::array<int, 4>{255, 255, 255, 255};
+                    for (unsigned c = 0; c < 4; ++c) {
+                        const int got = pixels[4 * (y * 32 + x) + c];
+                        if (std::abs(got - want[c]) > 1) {
+                            std::fprintf(stderr,
+                                         "fetched rectangle %zu last %d pixel %u,%u channel %u: %d, expected %d\n",
+                                         size_t(&corners - cases), last_vertex, x, y, c, got, want[c]);
+                            assert(false);
+                        }
+                    }
+                }
+        }
+    submit(cp, {0x8958 / 4, 4, 0x28614 / 4, 0, 0x28648 / 4, 0, 0x28814 / 4, 0});
+}
+
 // The 2x1 texture of Minecraft: Wii U Edition, drawn with the rectangle test's textured shader.
 void one_dimensional_texture(latte::Processor &cp) {
     constexpr uint32_t image = 0x7400;
@@ -24160,6 +24258,7 @@ int main(int argc, char **argv) {
         point(cp);
         mesh_overwrite(cp);
         instanced(cp);
+        fetched_rectangles(cp);
         rectangle(cp);
         osscreen();
         puts(

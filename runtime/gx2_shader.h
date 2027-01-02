@@ -139,6 +139,8 @@ struct VsTranslateInput {
     bool native_points = false;
     bool vertex_point_size = false;
     ClipExports clip_exports{};
+    // The PARAMs of a fetched rectangle that the pixel shader interpolates. The others are flat.
+    uint32_t rectangle_params = 0;
 };
 
 struct PsTranslateInput {
@@ -175,6 +177,7 @@ struct StageSourceSnapshot {
     bool register_draw = true;
     bool vertex_id = false;
     bool rectangle = false;
+    uint32_t rectangle_params = 0;
     bool points = false;
     bool clip_disabled = false;
     bool zero_to_one = false;

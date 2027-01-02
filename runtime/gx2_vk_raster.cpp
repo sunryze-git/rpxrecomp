@@ -861,6 +861,22 @@ void canonicalize_vs_regs(std::array<uint32_t, 52> &regs, RingStage ring_stage, 
     regs = out;
 }
 
+// The PARAMs in `param_mask` that the pixel shader interpolates.
+uint32_t interpolated_params(const std::array<uint32_t, 52> &vs, const std::array<uint32_t, 52> &ps,
+                             uint32_t param_mask) {
+    uint32_t out = 0;
+    for (uint32_t n = 0; n < ps[4]; ++n) {
+        if (ps[5 + n] & (1u << 10)) continue;
+        for (uint32_t bits = param_mask; bits; bits &= bits - 1) {
+            const uint32_t p = std::countr_zero(bits);
+            if (((vs[4 + p / 4] >> (8 * (p % 4))) & 0xFFu) != (ps[5 + n] & 0xFFu)) continue;
+            out |= 1u << p;
+            break;
+        }
+    }
+    return out;
+}
+
 void canonicalize_ps_regs(std::array<uint32_t, 52> &regs) {
     std::array<uint32_t, 52> out{};
     out[2] = regs[2] & ((1u << 8) | (31u << 10));
@@ -2972,6 +2988,7 @@ struct Raster::Impl {
         VsTranslateInput v{code(vs), uint32_t(vs.code->bytes.size()), vs.regs.data(), 52, vd.data(), vs.views.data()};
         v.vertex_id = v.register_draw = regs != nullptr;
         v.rectangle = regs && regs->rectangle;
+        if (v.rectangle && vs.regs[16]) v.rectangle_params = interpolated_params(vs.regs, ps.regs, vs_masks.param_mask);
         v.points = regs && regs->points;
         v.native_points = regs && regs->native_point_size;
         v.vertex_point_size = regs && regs->vertex_point_size;

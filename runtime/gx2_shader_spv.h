@@ -6286,14 +6286,19 @@ struct DirectSpvTranslator {
     void fetched_rectangle(FnBuilder &fn, uint32_t run, uint32_t base, uint32_t corner) {
         using enum spv::Op;
         const auto f = m.t_f32(), v = m.t_v4f(), b = m.t_bool();
+        std::vector<uint32_t> params;
+        for (const auto &varying : vs_ref->varyings)
+            if (snap.rectangle_params & (1u << varying.param)) params.push_back(v_param[varying.param]);
+        std::array<std::vector<uint32_t>,3> values;
         auto position = [&](unsigned n) {
             fn.res(m.t_void(), OpFunctionCall, run, fn.res(m.t_i32(), OpIAdd, base, m.c_i32(n)));
+            for (auto param : params) values[n].push_back(fn.load(v, param));
             return fn.load(v, v_exported_pos);
         };
         auto lane = [&](uint32_t p, unsigned k) { return fn.res(f, OpCompositeExtract, p, k); };
         const auto p = position(0), q = position(1), r = position(2);
         const auto w = lane(p,3);
-        std::array<uint32_t,2> xy{}, u{}, delta{};
+        std::array<uint32_t,2> xy{}, u{}, delta{}, d{};
         for (unsigned k = 0; k < 2; ++k) {
             auto a = fn.res(f, OpFDiv, lane(p,k), w);
             auto other = fn.res(f, OpFDiv, lane(q,k), lane(q,3));
@@ -6303,11 +6308,26 @@ struct DirectSpvTranslator {
             auto edge = fn.res(f, OpSelect, fn.res(b, OpFOrdEqual, a, c), other, c);
             auto keep = fn.res(b, OpIEqual, corner, m.c_i32(k ? 1 : 3));
             xy[k] = fn.res(f, OpSelect, keep, lane(p,k), fn.res(f, OpFMul, edge, w));
+            if (!params.empty()) d[k] = fn.res(f, OpSelect, keep, m.c_f32(0), fn.res(f, OpFSub, edge, a));
         }
         auto det = fn.res(f, OpFSub, fn.res(f, OpFMul, u[0], delta[1]), fn.res(f, OpFMul, u[1], delta[0]));
         m.decorate(det, spv::Decoration::NoContraction);
         auto pos = fn.res(v, OpCompositeConstruct, xy[0], xy[1], lane(p,2), w);
         fn.store(v_exported_pos, fn.res(v, OpSelect, fn.res(b, OpFOrdEqual, det, m.c_f32(0)), p, pos));
+        if (params.empty()) return;
+        // The corner is at p + s * (q - p) + t * (r - p), and so are its interpolated parameters.
+        auto weight = [&](uint32_t ax, uint32_t ay, uint32_t bx, uint32_t by) {
+            auto cross = fn.res(f, OpFSub, fn.res(f, OpFMul, ax, by), fn.res(f, OpFMul, ay, bx));
+            m.decorate(cross, spv::Decoration::NoContraction);
+            return fn.res(f, OpFDiv, cross, det);
+        };
+        const auto s = weight(d[0], d[1], delta[0], delta[1]), t = weight(u[0], u[1], d[0], d[1]);
+        for (size_t i = 0; i < params.size(); ++i) {
+            auto step = [&](unsigned n, uint32_t scale) {
+                return fn.res(v, OpVectorTimesScalar, fn.res(v, OpFSub, values[n][i], values[0][i]), scale);
+            };
+            fn.store(params[i], fn.res(v, OpFAdd, fn.res(v, OpFAdd, values[0][i], step(1, s)), step(2, t)));
+        }
     }
 
     std::vector<uint32_t> build() {
