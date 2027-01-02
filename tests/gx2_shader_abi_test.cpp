@@ -708,12 +708,6 @@ void test_sample_vs_and_ps() {
     t0.join();
     t1.join();
 
-    // Serialization must be prefixed with kShaderAbiVersion.
-    std::vector<uint32_t> vs_ser, ps_ser;
-    vs.reflection.serialize(vs_ser);
-    ps.reflection.serialize(ps_ser);
-    assert(!vs_ser.empty() && vs_ser[0] == gx2::abi::kShaderAbiVersion);
-    assert(!ps_ser.empty() && ps_ser[0] == gx2::abi::kShaderAbiVersion);
     std::puts("gx2_shader_abi_test: sample VS/PS SPIR-V 1.5 validation, reflection, and threaded compile_stage passed");
 }
 
@@ -1066,13 +1060,6 @@ void test_compute_kernels_and_gpl_keys() {
         run_spirv_val(sint_k.spirv, "color_convert_sint");
         assert(
             gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(sint_k.spirv), diag, nullptr, nullptr, &sint_k));
-    }
-
-    // Serialization of KernelRecipe includes active_stream_mask and publication_ranges prefixed with kShaderAbiVersion.
-    {
-        std::vector<uint32_t> k_ser;
-        stream_recipe.serialize(k_ser);
-        assert(!k_ser.empty() && k_ser[0] == gx2::abi::kShaderAbiVersion);
     }
 
     // GPL stage keys, module compile options, and pair compatibility checks prefixed with kShaderAbiVersion.

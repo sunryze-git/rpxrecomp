@@ -736,7 +736,6 @@ struct VsReflection {
         return std::nullopt;
     }
 
-    void serialize(std::vector<uint32_t> &out) const;
     bool operator==(const VsReflection &) const = default;
 };
 
@@ -753,7 +752,6 @@ struct PsReflection {
         return count;
     }
 
-    void serialize(std::vector<uint32_t> &out) const;
     bool operator==(const PsReflection &) const = default;
 };
 
@@ -805,7 +803,6 @@ struct KernelRecipe {
     std::vector<uint32_t> spirv;
     std::string error;
 
-    void serialize(std::vector<uint32_t> &out) const;
     bool operator==(const KernelRecipe &) const = default;
 };
 
@@ -945,122 +942,6 @@ struct GplPairCompatibility {
 };
 
 inline void append_u32(std::vector<uint32_t> &out, uint32_t v) { out.push_back(v); }
-
-inline void append_u64(std::vector<uint32_t> &out, uint64_t v) {
-    out.push_back(static_cast<uint32_t>(v & 0xFFFFFFFFull));
-    out.push_back(static_cast<uint32_t>(v >> 32));
-}
-
-inline void append_caps(std::vector<uint32_t> &out, const StageCapabilities &c) {
-    append_u32(out, c.alu_vector_count);
-    append_u32(out, c.working_registers);
-    append_u32(out, c.block_mask);
-    append_u32(out, c.stream_mask);
-    for (uint32_t e : c.block_entries) append_u32(out, e);
-    append_u32(out, c.declared_varying_components);
-    append_u32(out, c.built_in_components);
-    uint32_t flags = (c.uses_alu_constants ? 1u << 0 : 0u) | (c.uses_flow_constants ? 1u << 1 : 0u) |
-                     (c.uses_ring_read ? 1u << 2 : 0u) | (c.uses_vertex_id ? 1u << 3 : 0u) |
-                     (c.uses_instance_id ? 1u << 4 : 0u) | (c.uses_frag_coord ? 1u << 5 : 0u) |
-                     (c.uses_frag_depth ? 1u << 6 : 0u) | (c.uses_discard ? 1u << 7 : 0u) |
-                     (c.uses_sample_shading ? 1u << 8 : 0u) | (c.uses_dual_source_blend ? 1u << 9 : 0u) |
-                     (c.uses_non_uniform_indexing ? 1u << 10 : 0u) | (c.uses_clip_distance ? 1u << 11 : 0u) |
-                     (c.uses_alpha_test ? 1u << 12 : 0u) | (c.uses_front_face ? 1u << 13 : 0u);
-    append_u32(out, flags);
-}
-
-inline void append_textures(std::vector<uint32_t> &out, const std::vector<TextureUseDesc> &textures) {
-    append_u32(out, static_cast<uint32_t>(textures.size()));
-    for (const auto &t : textures) {
-        append_u32(out, t.record_index);
-        append_u32(out, t.texture_unit);
-        append_u32(out, t.sampler_unit);
-        append_u32(out, t.view_class.pack());
-        append_u32(out, (t.comparison ? 1u : 0u) | (t.non_uniform ? 2u : 0u) | (t.native_texels ? 4u : 0u) |
-                            (t.gather ? 8u : 0u) | (t.half_offset ? 16u : 0u) | (t.size_query ? 32u : 0u) |
-                            (t.implicit_lod_2d ? 64u : 0u) | (t.level_zero_only ? 128u : 0u) |
-                            (uint32_t(t.texel_axes) << 8) | (t.lod_query ? 1u << 16 : 0u) |
-                            (t.explicit_volume_lod ? 1u << 17 : 0u));
-    }
-}
-
-inline void VsReflection::serialize(std::vector<uint32_t> &out) const {
-    append_u32(out, abi_version);
-    append_u32(out, static_cast<uint32_t>(attribute_semantics.size()));
-    for (uint32_t s : attribute_semantics) append_u32(out, s);
-    if (!vertex_fetches.empty()) {
-        append_u32(out, 0x80000000u | uint32_t(vertex_fetches.size()));
-        for (const auto &f : vertex_fetches) {
-            append_u32(out, f.buffer);
-            append_u32(out, f.format);
-            append_u32(out, f.offset | (uint32_t(f.no_stride) << 16));
-        }
-    }
-    append_u32(out, static_cast<uint32_t>(varyings.size()));
-    for (const auto &v : varyings) {
-        append_u32(out, v.param);
-        append_u32(out, v.semantic);
-        append_u32(out, v.location);
-    }
-    append_textures(out, textures);
-    append_caps(out, caps);
-}
-
-inline void PsReflection::serialize(std::vector<uint32_t> &out) const {
-    append_u32(out, abi_version);
-    append_u32(out, static_cast<uint32_t>(inputs.size()));
-    for (const auto &in : inputs) {
-        append_u32(out, in.semantic);
-        append_u32(out, in.location);
-        append_u32(out, static_cast<uint32_t>(in.numeric));
-        append_u32(out, static_cast<uint32_t>(in.interpolation));
-    }
-    append_u32(out, static_cast<uint32_t>(outputs.size()));
-    for (const auto &o : outputs) {
-        append_u32(out, o.guest_cb_slot);
-        append_u32(out, o.location);
-        append_u32(out, o.index);
-        append_u32(out, static_cast<uint32_t>(o.numeric));
-    }
-    append_textures(out, textures);
-    append_caps(out, caps);
-}
-
-inline void KernelRecipe::serialize(std::vector<uint32_t> &out) const {
-    append_u32(out, abi_version);
-    append_u32(out, static_cast<uint32_t>(kernel_id));
-    append_u32(out, record_version);
-    append_u32(out, record_size);
-    append_u32(out, active_stream_mask);
-    for (uint32_t w : workgroup_size) append_u32(out, w);
-    for (uint32_t g : group_count) append_u32(out, g);
-    append_u32(out, uses_bindless_set0 ? 1u : 0u);
-    for (const auto &b : set1_bindings) {
-        append_u32(out, b.binding);
-        append_u32(out, (b.used ? 1u : 0u) | (b.is_storage ? 2u : 0u));
-        append_u32(out, b.view_class.pack());
-        append_u32(out, b.vk_format);
-    }
-    append_textures(out, textures);
-    append_u32(out, static_cast<uint32_t>(buffer_ranges.size()));
-    for (const auto &r : buffer_ranges) {
-        append_u32(out, r.slot);
-        append_u64(out, r.offset_bytes);
-        append_u64(out, r.size_bytes);
-        append_u32(out, r.write ? 1u : 0u);
-    }
-    append_u32(out, static_cast<uint32_t>(publication_ranges.size()));
-    for (const auto &p : publication_ranges) {
-        append_u32(out, p.stream_index);
-        append_u32(out, p.buffer_slot);
-        append_u64(out, p.capture_offset_bytes);
-        append_u64(out, p.size_bytes);
-        append_u64(out, p.guest_address);
-        append_u64(out, p.cursor_offset_words);
-        append_u64(out, p.cursor_delta_words);
-        append_u32(out, p.invalidate_textures ? 1u : 0u);
-    }
-}
 
 inline void StageCompileOptions::serialize(std::vector<uint32_t> &out) const {
     append_u32(out, abi_version);
