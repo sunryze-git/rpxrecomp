@@ -1587,8 +1587,7 @@ Result Processor::draw(uint32_t op, uint32_t count, uint32_t initiator, uint32_t
         uint32_t offset = registers[0x28B28 / 4], filled = registers[0x28B2C / 4], stride = registers[0x28B30 / 4];
         last_draw.count = stride && filled > offset ? (filled - offset) / stride : 0;
     }
-    static const bool trace_draws = getenv("RECOMP_LATTE_DRAWS") != nullptr;
-    if (!draw_sink || trace_draws) last_draw.color = color_target(0);
+    if (!draw_sink) last_draw.color = color_target(0);
     last_draw.fetch = registers[0x28894 / 4] << 8;
     last_draw.vertex = registers[0x28858 / 4] << 8;
     last_draw.pixel = registers[0x28840 / 4] << 8;
@@ -1601,15 +1600,6 @@ Result Processor::draw(uint32_t op, uint32_t count, uint32_t initiator, uint32_t
         last_draw.immediate = immediate;
         draw_sink(*this);
     } else if (draw_sink) draw_sink(*this);
-    if (trace_draws && draws <= 40) {
-        const Draw &d = last_draw;
-        fprintf(stderr,
-                "Latte draw %llu primitive=%X count=%u target=%08X %ux%u "
-                "format=%X array=%u mask=%X DB=%08X FS=%08X/%X VS=%08X/%X PS=%08X/%X\n",
-                (unsigned long long)draws, d.primitive, d.count, d.color.address, d.color.pitch, d.color.height,
-                d.color.format, d.color.array_mode, d.color.write_mask, read(0x28D0C), d.fetch, read(0x28898), d.vertex,
-                read(0x2885C), d.pixel, read(0x28844));
-    }
     return Result::Busy;
 }
 
