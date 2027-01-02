@@ -571,7 +571,7 @@ static void test_nested_invoke(void) {
     if (live_guest_jumps()) ++failures;
 }
 
-// Functions shaped as src/emit_llvm.rs writes them around guest setjmp calls.
+// Functions shaped as src/emit_llvm/calls.rs writes them around guest setjmp calls.
 struct JumpScope {
     PPCContext *c;
     void *frame;

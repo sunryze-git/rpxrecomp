@@ -1,4 +1,4 @@
-// Exact results of the functions that `edges` in src/emit_llvm.rs lowers.
+// Exact results of the functions that `edges` in src/emit_llvm/tests.rs lowers.
 #undef NDEBUG
 #include <assert.h>
 #include <math.h>

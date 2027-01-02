@@ -15,7 +15,7 @@ extern "C" {
 
 // ---- Jump buffers ----
 
-// src/emit_llvm.rs allocates 512 bytes, aligned to 16, for each buffer.
+// src/emit_llvm/calls.rs allocates 512 bytes, aligned to 16, for each buffer.
 static_assert(sizeof(jmp_buf) <= 512 && alignof(jmp_buf) <= 16);
 
 // int ppc_save_jump(PPCContext *c, jmp_buf *point) is ppc_setjmp for generated code. It leaves for the

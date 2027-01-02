@@ -40,7 +40,7 @@ ends up in one function.
 
 After analysis:
 
-- [emit_llvm.rs](../src/emit_llvm.rs) translates each function to LLVM IR.
+- [emit_llvm.rs](../src/emit_llvm.rs) and its [modules](../src/emit_llvm) translate each function to LLVM IR.
 - [emit.rs](../src/emit.rs) writes those functions and the tables the loader needs.
 - At run time, `bind_imports` in [core.cpp](../runtime/core.cpp) looks for a function export in the named module first, then checks the host function registry.
   coreinit's `memcpy`, `memmove`, `memset`, `OSBlockMove` and `OSBlockSet` use the host function in place of the recompiled one.
@@ -61,7 +61,7 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `src/rpx.rs` | Loads the RPX: inflates sections, reads imports, applies relocations |
 | `src/analysis.rs` | Finds functions and jump tables |
 | `src/ppc.rs` | Decodes instructions |
-| `src/emit_llvm.rs`, `src/llvm_helpers.ll` | Translate PowerPC functions to LLVM IR, with the helpers that the IR calls |
+| `src/emit_llvm.rs`, `src/emit_llvm/`, `src/llvm_helpers.ll` | Translate PowerPC functions to LLVM IR, with the helpers that the IR calls |
 | `src/emit.rs`, `src/emit_tables.rs` | Write the LLVM IR files, and the import, function and section tables |
 | `src/title.rs` | Finds a title's program, libraries and ID, and copies its `vol` directory |
 | `src/nand.rs` | Creates, checks and fills the virtual NAND (`rpxrecomp nand`) |

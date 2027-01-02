@@ -53,7 +53,7 @@ for target, names in {
     "check-vulkan": "gx2_shader_abi gx2_vk_bindings gx2_vk_display gx2_vk_scan latte_cache latte_gpu",
 }.items():
     TESTS.update({f"tests/{name}_test.cpp": target for name in names.split()})
-# Cargo runs these. The unit tests in emit_llvm.rs compile the C++ ones.
+# Cargo runs these. The unit tests in emit_llvm/tests.rs compile the C++ ones.
 TESTS.update(
     dict.fromkeys(
         ["tests/homebrew.rs", "tests/nand_install.rs", "tests/nand_saves.rs"]

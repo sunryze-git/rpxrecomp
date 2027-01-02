@@ -1,4 +1,4 @@
-// Runs the paired-single programs that src/emit_llvm.rs generates.
+// Runs the paired-single programs that src/emit_llvm/tests.rs generates.
 
 static bool interrupt_check;
 static double interrupt_seen[2];
