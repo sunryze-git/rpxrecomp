@@ -34,6 +34,11 @@ uint32_t swapped(uint32_t v, uint32_t mode) {
     return v;
 }
 
+uint64_t swapped64(uint64_t v, uint32_t mode) {
+    if (mode == 3) return __builtin_bswap64(v);
+    return uint64_t(swapped(uint32_t(v >> 32), mode)) << 32 | swapped(uint32_t(v), mode);
+}
+
 bool compare(uint32_t value, uint32_t ref, uint32_t function) {
     switch (function) {
     case 0: return true;
@@ -1287,9 +1292,7 @@ uint32_t Processor::take_writeback_interrupt() {
 // Bit 63 marks each counter valid. The first backend carries the whole count.
 void Processor::store_occlusion(uint8_t *dst, uint64_t sample, uint32_t mode) {
     for (uint32_t rb = 0; rb < kRenderBackends; rb++, sample = 0) {
-        uint64_t value = sample | (1ull << 63);
-        if (mode == 3) value = __builtin_bswap64(value);
-        else value = uint64_t(swapped(value >> 32, mode)) << 32 | swapped(value, mode);
+        const uint64_t value = swapped64(sample | (1ull << 63), mode);
         memcpy(dst + rb * 16, &value, 8);
     }
 }
@@ -1353,14 +1356,8 @@ void Processor::writeback_memory(const Writeback &write) {
             store_occlusion(memory, write.data, write.mode);
             return;
         }
-        uint64_t data = write.clock ? clock() : write.data;
-        if (write.mode == 3) {
-            data = __builtin_bswap64(data);
-            memcpy(memory, &data, 8);
-        } else {
-            uint32_t words[]{swapped(data, write.mode), swapped(data >> 32, write.mode)};
-            memcpy(memory, words, write.size);
-        }
+        const uint64_t data = swapped64(write.clock ? clock() : write.data, write.mode);
+        memcpy(memory, &data, write.size);
     }
 }
 
@@ -1918,8 +1915,7 @@ Result Processor::packet(Cursor &cursor, gx2::DisplayListTracker *tracker) {
                 publish_completed_writes();
                 uint64_t sample[] = {stream_needed | (1ull << 63), stream_written | (1ull << 63)};
                 for (auto value : sample) {
-                    if (mode == 3) value = __builtin_bswap64(value);
-                    else value = (uint64_t(swapped(value >> 32, mode)) << 32) | swapped(uint32_t(value), mode);
+                    value = swapped64(value, mode);
                     memcpy(dst, &value, 8);
                     dst += 8;
                 }
