@@ -28,6 +28,8 @@ void fatal(const char *, ...) {
     abort();
 }
 const char *hle_name(uint32_t, bool &) { return nullptr; }
+static std::atomic<unsigned> log_lines;
+void log_line(const char *, ...) { ++log_lines; }
 static char crash_directory[] = "/tmp/cafe-context-crash-XXXXXX";
 std::string default_output_dir() { return crash_directory; }
 extern "C" RecompBundle *fault_test_bundle();
@@ -111,6 +113,7 @@ static void stress_entry(PPCContext *);
 static void stress_switch(PPCContext *);
 static void stress_schedule(PPCContext *);
 static void longjmp_from_interrupt(PPCContext *);
+static void edit_interrupted(PPCContext *);
 static void setjmp_in_callback(PPCContext *);
 static void frames_entry(PPCContext *);
 static void frames_restarted(PPCContext *);
@@ -126,6 +129,7 @@ ppc_func_t *ppc_lookup(uint32_t addr) {
     if (addr == 0x2014) return frames_restarted;
     if (addr == 0x2018) return setjmp_in_callback;
     if (addr == 0x201C) return load_first_context;
+    if (addr == 0x2020) return edit_interrupted;
 #endif
     if (addr == 0x1238) return wait_before_park;
     if (addr == kAllocate) return allocate;
@@ -775,6 +779,22 @@ static void interrupt_and_return(PPCContext *c) {
     check(jump_count(c) == 1, c, "a load of the interrupted context keeps the wrong setjmps");
 }
 
+static void edit_interrupted(PPCContext *c) {
+    store_bef64(MEM(kThread + kPs1 + 8 * 20), c->p1[20] + 1);
+    load_interrupted(c);
+}
+
+// Recompiled code would not see the new second half of f20. The log says so, the first time.
+static void interrupt_and_edit(PPCContext *c) {
+    static unsigned expected = 0; // This also runs on fibers.
+    interrupt(c, 0x2018);
+    const bool quiet = log_lines == expected;
+    interrupt(c, 0x2020);
+    interrupt(c, 0x2020);
+    expected = 1;
+    check(quiet && log_lines == 1, c, "an edit of interrupted registers is not logged once");
+}
+
 static void load_saved_context(PPCContext *c) {
     write_context(*c, kThread, self("load")->resume, kMsrUser);
     sched_enter();
@@ -856,6 +876,7 @@ static void frames_entry(PPCContext *c) {
     setjmp_call(c, save_then_longjmp, after_longjmp_past_save);
     save_point_call(c, kThread, longjmp_under_save_point, do_nothing);
     setjmp_call(c, interrupt_and_return, do_nothing);
+    setjmp_call(c, interrupt_and_edit, do_nothing);
     save_point_call(c, kThread, setjmp_then_load, after_load);
     save_point_call(c, kThread, setjmp_then_switch, after_load);
     save_point_call(c, kOtherContext, setjmp_then_restart, do_nothing);

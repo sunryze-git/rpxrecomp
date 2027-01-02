@@ -3,6 +3,7 @@ mod calls;
 mod context;
 mod extra;
 mod float;
+mod flow;
 mod integer;
 mod memory;
 mod output;
@@ -19,6 +20,7 @@ use float::{
     FpValue, Singles, lanes, live_at_labels, offsets, replaced_lanes, singles_at_labels,
     wanted_lanes,
 };
+use flow::{Access, Step};
 use integer::mnemonic;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -88,9 +90,6 @@ struct Builder {
     hosts: BTreeSet<String>,
     regs: BTreeMap<u32, bool>,
     reads: BTreeMap<u32, usize>,
-    // Calls and exits need only the registers modified since the last reload.
-    dirty: u128,
-    joins: bool,
     events: Vec<SyncPoint>,
     effects: Effects,
     defined: u128,
@@ -98,7 +97,7 @@ struct Builder {
     tail: bool,
     fp: bool,
     pairs: bool,
-    polls: usize,
+    steps: Vec<Step>,
     /// Allocations of the entry block.
     prelude: String,
     /// The frame holds jump buffers, so tail calls are plain calls and each exit drops its records.
@@ -153,28 +152,41 @@ impl Builder {
                 self.defined |= e.clobbers;
             }
         }
+        self.access(Access::Event(self.events.len()));
         self.events.push(SyncPoint {
             at: self.code.len(),
             reload,
             boundary,
-            dirty: if self.joins { !0 } else { self.dirty },
             singles,
         });
-        self.dirty = 0;
-        self.joins = false;
+    }
+    fn access(&mut self, access: Access) {
+        if let Some(step) = self.steps.last_mut() {
+            step.accesses.push(access);
+        }
+    }
+    /// A path of this instruction joins that skipped its synchronization points.
+    fn join(&mut self) {
+        self.access(Access::Join);
     }
     fn promoted(&self) -> BTreeSet<u32> {
         // Large register files create long live ranges through every exceptional
         // edge. Leave overflow slots in the context and let GVN reuse local loads.
-        let mut promoted = BTreeSet::new();
+        let in_loops = self.loop_slots();
+        let mut promoted: BTreeSet<u32> = self
+            .regs
+            .keys()
+            .copied()
+            .filter(|&off| in_loops & slot(off) != 0)
+            .collect();
         // Two lanes share one host register, and without calls only the cold
         // interrupt edges save them.
-        let calls = self
-            .events
-            .iter()
-            .filter(|point| !matches!(point.boundary, Boundary::Entry | Boundary::Return))
-            .count()
-            > 2 * self.polls;
+        let calls = self.events.iter().any(|point| {
+            !matches!(
+                point.boundary,
+                Boundary::Entry | Boundary::Return | Boundary::Poll { .. }
+            )
+        });
         let keep_fp = self.pairs && !calls;
         let large_fp = self.regs.keys().filter(|&&off| ty(off) == "double").count() > 8;
         for float in [false, true] {
@@ -203,6 +215,7 @@ impl Builder {
         assert_eq!(ty(offset), t);
         self.effects.inputs |= slot(offset) & !self.defined;
         *self.reads.entry(offset).or_default() += 1;
+        self.access(Access::Read(slot(offset)));
         self.regs.entry(offset).or_default();
         let v = self.value(load(offset, 'r'));
         // Repeat the fact for a value that arrives in a register instead.
@@ -228,7 +241,7 @@ impl Builder {
     }
     fn written(&mut self, offset: u32) {
         self.regs.insert(offset, true);
-        self.dirty |= slot(offset);
+        self.access(Access::Write(slot(offset)));
         self.effects.clobbers |= slot(offset);
         if !self.past_entry_block {
             self.defined |= slot(offset);
@@ -335,6 +348,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
         b.tail = true;
         b.effects = Effects::ALL;
         return Body {
+            entry,
             builder: b,
             promoted: BTreeSet::new(),
             small: false,
@@ -388,18 +402,19 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             }
             writeln!(b.code, "L{pc}:").unwrap();
             b.enter(pc);
-            // The entry also joins when lower blocks come first: the arguments passed in
-            // registers are dirty there, whatever those blocks stored.
-            b.joins = f.body.first() != Some(&pc) || f.labels.contains(&pc);
             reserved = false;
         } else if fall.is_none() {
             // Only reached if an instruction that never continues did.
             writeln!(b.code, "after{pc}:").unwrap();
-            b.joins = true;
             b.singles = Singles::default();
             b.stale = 0;
         }
         fall = Some(next);
+        b.steps.push(Step {
+            pc,
+            accesses: Vec::new(),
+            next: Vec::new(),
+        });
         if module.trace_pc {
             let p = b.ptr(648);
             writeln!(b.code, "  store volatile i32 {pc}, ptr {p}").unwrap();
@@ -463,7 +478,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 }
                 if pred.is_some() {
                     writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
-                    b.joins = true;
+                    b.join();
                 }
             }
             Op::Branch(Flow::IndirectJump) => {
@@ -490,8 +505,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     b.code.push_str("  ]\n");
                     for case in backward {
                         writeln!(b.code, "swb{pc}_{case}:").unwrap();
-                        let live = b.live_lanes(case);
-                        b.poll_label(pc, &format!("_{case}"), live);
+                        b.poll_label(pc, &format!("_{case}"), Some(case));
                         writeln!(b.code, "  br label %L{case}").unwrap();
                     }
                     writeln!(b.code, "def{pc}:").unwrap();
@@ -502,7 +516,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                             "  br i1 {back}, label %dpoll{pc}, label %dgo{pc}, !prof !0\ndpoll{pc}:"
                         )
                         .unwrap();
-                        b.poll_label(pc, "_def", !0);
+                        b.poll_label(pc, "_def", None);
                         writeln!(b.code, "  br label %dgo{pc}\ndgo{pc}:").unwrap();
                     }
                     b.effects = Effects::ALL;
@@ -511,6 +525,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     writeln!(b.code, "  call void {target}(ptr %c) strictfp").unwrap();
                     b.sync(true);
                     b.return_to_caller();
+                    b.join();
                 } else {
                     b.tail_indirect(pc, polls);
                 }
@@ -529,7 +544,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 b.tail_indirect(pc, polls);
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
-                    b.joins = true;
+                    b.join();
                     b.resume_fp(before);
                 } else {
                     fall = None;
@@ -622,7 +637,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     }
                     if pred.is_some() {
                         writeln!(b.code, "  br label %skip{pc}\nskip{pc}:").unwrap();
-                        b.joins = true;
+                        b.join();
                     }
                 }
             }
@@ -645,7 +660,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 };
                 if let Some(name) = import {
                     if polls {
-                        b.poll(pc, !0);
+                        b.poll(pc, None);
                     }
                     b.tail(name);
                 } else if let Some(t) = target {
@@ -661,12 +676,10 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                                 .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n");
                         }
                         if polls {
-                            let live = if f.labels.contains(&t) && f.body.contains(&t) {
-                                b.live_lanes(t)
-                            } else {
-                                !0
-                            };
-                            b.poll(pc, live);
+                            b.poll(
+                                pc,
+                                Some(t).filter(|t| f.labels.contains(t) && f.body.contains(t)),
+                            );
                             if matches!(pc - t, 8 | 12 | 16)
                                 && f.labels.contains(&t)
                                 && (t..=pc).step_by(4).all(|a| {
@@ -704,7 +717,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 }
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
-                    b.joins = true;
+                    b.join();
                     b.resume_fp(before);
                 } else {
                     fall = None;
@@ -730,6 +743,20 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
         if !transfer {
             b.singles.learn_doubles(before, i, op);
         }
+        let inside = |t: &u32| f.body.contains(t) && (*t == next || f.labels.contains(t));
+        let follows: Vec<u32> = match ppc::flow(i.0, pc) {
+            Flow::Jump(t) | Flow::CondJump(t) => vec![t],
+            Flow::Return | Flow::CondReturn => program.lr_entry(f, pc).into_iter().collect(),
+            Flow::IndirectJump => program.switches.get(&pc).cloned().unwrap_or_default(),
+            Flow::Next
+            | Flow::Call(_)
+            | Flow::CondCall(_)
+            | Flow::CondIndirectJump
+            | Flow::IndirectCall => vec![],
+        };
+        let after = (fall.is_some() && f.body.contains(&next)).then_some(next);
+        b.steps.last_mut().unwrap().next =
+            follows.into_iter().filter(inside).chain(after).collect();
         reserved = match op {
             Op::Reservation(_, _, store) => !store,
             _ => reserved && op.only_registers(i),
@@ -752,6 +779,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
         }
     }
     Body {
+        entry,
         promoted: b.promoted(),
         small: f.body.len() <= 24
             && b.events

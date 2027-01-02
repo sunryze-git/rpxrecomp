@@ -89,9 +89,6 @@ impl Singles {
     pub(super) fn narrow(self) -> u64 {
         self.single | self.carried
     }
-    pub(super) fn carried(self) -> u64 {
-        self.carried
-    }
     fn carrying(carried: u64) -> Self {
         Self {
             carried,
@@ -417,21 +414,6 @@ impl Builder {
     /// What the code at a label may still read or leave to others.
     pub(super) fn live_lanes(&self, label: u32) -> u64 {
         self.entry_live.get(&label).copied().unwrap_or(!0)
-    }
-    /// These lanes and those that hold their values: `read_fp` takes the first lane for both of an equal pair.
-    pub(super) fn held_lanes(&self, lanes: u64) -> u64 {
-        lanes | lanes >> 32 & self.singles.equal
-    }
-    /// After a call that may have changed the context: the singles are still singles.
-    pub(super) fn reload_singles(&mut self, live: u64) {
-        let lanes = self.singles.single & live & !(self.singles.equal << 32);
-        for off in offsets(lanes) {
-            let v = self.value(format!("load double, ptr %r{off}"));
-            let v = self.value(format!(
-                "call preserve_allcc float @cold_narrow(double {v}) strictfp"
-            ));
-            writeln!(self.code, "  store float {v}, ptr %s{off}").unwrap();
-        }
     }
     /// A change of FPSCR[NI] can turn a result that is denormal into one that ARM64 flushes.
     pub(super) fn mode_changes(&mut self) {

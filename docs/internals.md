@@ -285,6 +285,18 @@ give wrong results that way:
   of the address space are never mapped, so an address that leaves it faults too.
 - Stores outside the stack are volatile: other cores and the GPU can read them in order.
 
+### Interrupts
+
+A backward branch tests whether an interrupt is pending. The code around the test keeps its registers in host
+registers, so the test costs a compare and a branch.
+
+- Before it takes an interrupt, the code stores the registers that differ from the context and are read again
+  later. The others can be out of date in the interrupted thread's `OSContext`.
+- It does not read those registers back. If a program changes the registers in the `OSContext` of an interrupted
+  thread, the thread can miss the change, and the runtime prints a warning once. With another SRR0, the thread
+  starts there with the registers of its `OSContext`.
+- The runtime can call the program from an interrupt, so `r1`, `r2` and `r13` are always up to date.
+
 ### Division and link register
 
 - The manual leaves `divw` by zero or `0x80000000 / -1` and `divwu` by zero undefined. Both give 0.

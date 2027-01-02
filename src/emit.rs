@@ -985,7 +985,7 @@ int main(int, char **argv) {{
             polls: false,
             ..image
         };
-        assert!(!silent.code().contains("@ppc_interrupt"));
+        assert!(!silent.code().contains("@interrupted"));
     }
 
     #[test]
@@ -1005,7 +1005,7 @@ int main(int, char **argv) {{
 #include <unistd.h>
 static unsigned interrupts, waits;
 extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) {
-    if (pc != 0x1008 || c->r[3] != 7 || c->cr[0] != 4) abort();
+    if (pc != 0x1008 || c->r[4] != 16 || c->r[5] != 9) abort();
     c->attention = 0;
     ++interrupts;
 }

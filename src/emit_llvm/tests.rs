@@ -472,6 +472,25 @@ fn edges() -> String {
     assert!(!text.contains("strictfp"));
     ir.push_str(&text);
     ir.push_str(&Image::new(0x11000, NESTED).polling().code());
+    // A switch without interrupt tests: cmplwi r3, 1; bgt 0x27024; r3 *= 4; CTR = r3 + 0x27020; bctr.
+    let words = [
+        0x28030001,
+        0x41810020,
+        0x3c000002,
+        0x5463103a,
+        0x30007020,
+        0x7c030214,
+        0x7c0903a6,
+        ppc::BCTR,
+        0x48000008,
+        0x48000004,
+        blr,
+    ];
+    let mut rpx = Rpx::from_code(0x27000, 0x27000, &words);
+    rpx.code_pointers.push(0x27020);
+    let text = Image::from(rpx).code();
+    assert!(text.contains("i32 159776, label %L159776"));
+    ir.push_str(&text);
     ir
 }
 
@@ -1173,7 +1192,7 @@ fn run_random_paired_singles(march: &str) {
         ],
     );
     // li r5, 2; mtctr r5; loop: fadds f2, f2, f1; bdnz loop; blr
-    // The single of the argument outlives the poll, which may change the argument.
+    // The single of the argument outlives the poll.
     programs.name(
         "reg_argument",
         &[
@@ -1240,6 +1259,10 @@ fn random_integer_code_matches_the_interpreter() {
     programs.extend([
         vec![spr_form(4, 1, 467), spr_form(5, 1, 339), blr],
         vec![x_form(31, 4, 5, 6, 778), spr_form(7, 1, 339), blr],
+    ]);
+    // A loop that ends with a new r1 and starts by writing it: li r11, 3; mtctr r11; mr r1, r3; addi r1, r1, -16; bdnz
+    programs.push(vec![
+        0x39600003, 0x7d6903a6, 0x7c611b78, 0x3821fff0, 0x4200fff8, blr,
     ]);
     for n in 0..240 {
         // li r11, 3; mtctr r11. Half of the programs are loops.

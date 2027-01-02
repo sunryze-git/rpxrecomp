@@ -1,18 +1,16 @@
 //! Lowers calls, returns, traps and the other ways out of a function.
 use super::Builder;
 use super::context::{Boundary, Effects};
-use super::float::offsets;
 use std::fmt::Write;
 
 impl Builder {
-    pub(super) fn poll(&mut self, pc: u32, live: u64) {
-        self.poll_label(pc, "", live);
+    /// Runs a pending interrupt, which leaves the registers as they are. `target` is where the function
+    /// goes on, unless it leaves.
+    pub(super) fn poll(&mut self, pc: u32, target: Option<u32>) {
+        self.poll_label(pc, "", target);
     }
-    /// `live` are the FP lanes whose value still matters after it. An interrupt gives the registers back as they were,
-    /// so singles and equal lanes stay so.
-    pub(super) fn poll_label(&mut self, pc: u32, tag: &str, live: u64) {
+    pub(super) fn poll_label(&mut self, pc: u32, tag: &str, target: Option<u32>) {
         self.effects = Effects::ALL;
-        self.polls += 1;
         let p = self.ptr(712);
         let att = self.value(format!("load atomic i8, ptr {p} monotonic, align 1"));
         let test = self.value(format!("icmp ne i8 {att}, 0"));
@@ -22,24 +20,20 @@ impl Builder {
         )
         .unwrap();
         let before = self.fp_state();
-        let live = self.held_lanes(live);
-        self.stale &= live;
+        // Their singles stay in locals, which keep them, so the doubles are only for the context.
+        let lanes = target.map_or(!0, |label| self.live_lanes(label));
+        self.stale &= lanes;
         self.cold = true;
-        self.sync(false);
+        self.boundary(false, Boundary::Poll { target, lanes });
         self.cold = false;
         writeln!(
             self.code,
-            "  call void @ppc_interrupt(ptr %c, i32 {pc}) strictfp"
+            "  call preserve_allcc void @interrupted(ptr %c, i32 {pc}) strictfp\n  \
+             br label %resume{pc}{tag}\nresume{pc}{tag}:"
         )
         .unwrap();
-        self.sync(true);
         self.resume_fp(before);
-        self.reload_singles(live);
-        for off in offsets(before.0.carried() & live) {
-            self.carry(off);
-        }
-        writeln!(self.code, "  br label %resume{pc}{tag}\nresume{pc}{tag}:").unwrap();
-        self.joins = true;
+        self.join();
     }
     /// A call that never returns. What follows it in the body is dead code, in a block of its own.
     pub(super) fn stop(&mut self, pc: u32, call: String) {
@@ -52,7 +46,7 @@ impl Builder {
             self.next
         )
         .unwrap();
-        self.joins = true;
+        self.join();
     }
     pub(super) fn bad_branch(&mut self, pc: u32, target: u32) {
         self.bad_branches += 1;
@@ -173,7 +167,7 @@ impl Builder {
                 "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
             )
             .unwrap();
-            self.poll_label(pc, "_i", !0);
+            self.poll_label(pc, "_i", None);
             writeln!(self.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
         }
         self.effects = Effects::ALL;
@@ -204,6 +198,6 @@ impl Builder {
         self.stop(pc, format!("@ppc_trap(ptr %c, i32 {pc})"));
         self.resume_fp(before);
         writeln!(self.code, "  br label %pass{pc}\npass{pc}:").unwrap();
-        self.joins = true;
+        self.join();
     }
 }

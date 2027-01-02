@@ -44,6 +44,13 @@ pub(super) enum Boundary {
     Entry,
     Return,
     Full,
+    /// The cold path of an interrupt test, which leaves every register as it was.
+    Poll {
+        /// Where the function goes on, unless it leaves.
+        target: Option<u32>,
+        /// The FP lanes whose value still matters there.
+        lanes: u64,
+    },
     Helper(Effects),
     Direct(u32),
 }
@@ -59,7 +66,6 @@ pub(super) struct Narrow {
 pub(super) struct SyncPoint {
     pub(super) at: usize,
     pub(super) reload: bool,
-    pub(super) dirty: u128,
     pub(super) boundary: Boundary,
     /// The FP lanes that have locals with their singles after an entry or a direct call. Before a direct call, those
     /// that are known then. Before a return, the results that are singles.

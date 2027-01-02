@@ -134,12 +134,6 @@ define internal preserve_allcc i32 @cold_cut(double %v) cold noinline strictfp m
   %bits = call i32 @ir_cut(double %v) strictfp
   ret i32 %bits
 }
-; A single that went through the context, where code that the recompiler does not see can have changed it.
-define internal preserve_allcc float @cold_narrow(double %v) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
-  %bits = call i32 @cut(double %v) strictfp
-  %f = bitcast i32 %bits to float
-  ret float %f
-}
 define internal preserve_allcc double @cold_denormal(i32 %bits) cold noinline strictfp memory(none) {
   %fraction = and i32 %bits, 8388607
   %n = call double @llvm.experimental.constrained.uitofp.f64.i32(i32 %fraction, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
@@ -169,6 +163,12 @@ tiny:
 normal:
   %v = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
   ret double %v
+}
+; A pending interrupt. It can move the thread to another core, end its reservation and change memory. The code
+; around it goes on with the registers that it holds, and does not expect an interrupt to change them.
+define internal preserve_allcc void @interrupted(ptr nocapture %c, i32 %pc) cold noinline "target-features"="-vzeroupper" {
+  call void @ppc_interrupt(ptr %c, i32 %pc)
+  ret void
 }
 ; ppc_core_ea in ppc.h. The core is 0 to 3, so the remap is a single add.
 define internal i32 @ir_core(ptr noalias %c, i32 %ea) alwaysinline memory(argmem: read) {

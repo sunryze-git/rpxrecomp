@@ -1,7 +1,6 @@
 // Runs the integer, CR and memory programs that src/emit_llvm/tests.rs generates.
 
-// Only recompiled code tests for interrupts. It loads its registers again after one, which shows any it did not store.
-extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) { c->attention = 0; }
+extern "C" void ppc_interrupt(PPCContext *c, uint32_t pc) { take_interrupt(c, pc); }
 static uint64_t ticks;
 extern "C" uint64_t ppc_timebase(void) { return ticks += 0x123456789; }
 

@@ -2,10 +2,12 @@
 use super::Builder;
 use super::context::{Boundary, Effects, FP_ARGUMENTS, FP_RESULTS, Narrow, load, slot, ty};
 use super::float::{narrow, offsets, widen};
+use super::flow::Fact;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub struct Body {
+    pub(super) entry: u32,
     pub(super) builder: Builder,
     pub(super) promoted: BTreeSet<u32>,
     /// A few instructions that only enter and return.
@@ -75,10 +77,9 @@ impl Body {
             }
         }
         let mut prev = 0;
-        let mut dirty = 0u128;
         let mut returned = None;
-        for point in &b.events {
-            dirty |= point.dirty;
+        let facts = b.facts(direct, self.entry, in_mask);
+        for (point, &Fact { dirty, live }) in b.events.iter().zip(&facts) {
             r.out.push_str(&b.code[prev..point.at]);
             prev = point.at;
             let reload = point.reload;
@@ -87,7 +88,6 @@ impl Body {
                     for &off in &self.promoted {
                         if in_mask & slot(off) != 0 {
                             r.store(off, &format!("%in{off}"));
-                            dirty |= slot(off);
                         } else {
                             r.copy(off, &load(off, 'p'), 'r');
                         }
@@ -117,20 +117,15 @@ impl Body {
                     (Some(sig), false) => {
                         direct_refs.insert(t);
                         let flush = dirty & sig.effects.inputs & !sig.in_mask;
-                        dirty &= !flush;
                         r.save(flush & written_mask, false);
                         returned = r.call(t, sig, attr, &point.singles);
                     }
                     (Some(sig), true) => {
                         let clobbered = sig.effects.clobbers & !sig.out_mask;
-                        dirty &= !clobbered;
                         r.reload(clobbered);
                         let mut singles = BTreeMap::new();
                         if let Some(returned) = returned.take() {
                             singles = r.unpack(sig, &returned);
-                            for &off in sig.out_regs.iter().filter(|o| self.promoted.contains(o)) {
-                                dirty |= slot(off);
-                            }
                         }
                         for (&off, known) in &point.singles {
                             let v = if let Some(single) = singles.remove(&off) {
@@ -147,33 +142,26 @@ impl Body {
                     }
                     (None, false) => {
                         r.save(dirty & written_mask, false);
-                        dirty = 0;
                         refs.insert(format!("fn_{t:08X}"));
                         writeln!(r.out, "  call void @fn_{t:08X}(ptr %c){attr}").unwrap();
                     }
                     (None, true) => {
-                        dirty = 0;
                         r.reload(u128::MAX);
                         for &off in point.singles.keys() {
                             r.narrow(off).store(off, &mut r.out);
                         }
                     }
                 },
+                Boundary::Poll { .. } => r.save(dirty & live & written_mask, true),
                 Boundary::Full | Boundary::Helper(_) => {
                     let effects = match point.boundary {
                         Boundary::Helper(e) => e,
                         _ => Effects::ALL,
                     };
-                    let mask = if reload {
-                        effects.clobbers
-                    } else {
-                        dirty & effects.inputs
-                    };
-                    dirty &= !mask;
                     if reload {
-                        r.reload(mask);
+                        r.reload(effects.clobbers);
                     } else {
-                        r.save(mask & written_mask, true);
+                        r.save(dirty & effects.inputs & written_mask, true);
                     }
                 }
             }
@@ -209,8 +197,8 @@ pub(super) struct DirectSig {
     single_in: Vec<u32>,
     /// The results that travel as singles instead, and whether they may be signaling NaNs or denormals.
     single_out: BTreeMap<u32, bool>,
-    in_mask: u128,
-    out_mask: u128,
+    pub(super) in_mask: u128,
+    pub(super) out_mask: u128,
 }
 
 impl DirectSig {
