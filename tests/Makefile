@@ -333,7 +333,7 @@ define RASTER_CASES
 	$< draw-mask | RECOMP_LATTE_MASK_DRAWS=0-1 | RECOMP_LATTE_MASK_DRAWS=2
 	$< scaled-depth
 	$< fetch-formats
-	$< dirty-draw | RECOMP_VK_DISABLE_EDS3=1
+	$< dirty-draw | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3
 	$< long-draw-batch
 	$< fragment-texture-slots | RECOMP_VK_PUSH_DESCRIPTORS=0 | RECOMP_SHADER_EMITTER=shaderc
 	    | RECOMP_VK_PUSH_DESCRIPTORS=1 | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap
@@ -341,7 +341,7 @@ define RASTER_CASES
 	    | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=graphicsPushConstants
 	    | RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_PUSH_REGISTERS=0
 	    | RECOMP_VK_PUSH_DESCRIPTORS=1 RECOMP_VK_HIDE=VK_KHR_push_descriptor
-	$< blend-switch | RECOMP_VK_DISABLE_EDS3=1
+	$< blend-switch | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3
 	$< initial-color-clear
 	$< tbdr-render-passes | RECOMP_LATTE_RENDER_SCALE=2
 	$< tbdr-extended | RECOMP_VK_DISABLE_OPTIONAL=1
@@ -351,8 +351,8 @@ define RASTER_CASES
 	$< draw-reuse | RECOMP_VK_PUSH_REGISTERS=0 | RECOMP_VK_PUSH_DESCRIPTORS=1 | RECOMP_SHADER_EMITTER=shaderc
 	    | RECOMP_VK_PUSH_DESCRIPTORS=0 RECOMP_VK_HIDE=largeBindlessHeap
 	$< signed-viewport
-	RECOMP_VK_READBACK_STRICT=0 $< clip-control | RECOMP_VK_HIDE=depthClipEnable | RECOMP_VK_DISABLE_EDS3=1
-	    | RECOMP_VK_DISABLE_EDS3=1 RECOMP_VK_HIDE=depthClipEnable | RECOMP_VK_HIDE=depthClamp
+	RECOMP_VK_READBACK_STRICT=0 $< clip-control | RECOMP_VK_HIDE=depthClipEnable | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3
+	    | RECOMP_VK_HIDE=VK_EXT_extended_dynamic_state3,depthClipEnable | RECOMP_VK_HIDE=depthClamp
 	    | RECOMP_VK_HIDE=shaderClipDistance | RECOMP_SHADER_EMITTER=shaderc
 	    | RECOMP_SHADER_EMITTER=shaderc RECOMP_VK_HIDE=shaderClipDistance,depthClamp | RECOMP_VK_DISABLE_OPTIONAL=1
 	$< shadow-lod-ops | RECOMP_SHADER_EMITTER=direct

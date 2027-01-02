@@ -671,9 +671,7 @@ Device::Device(Options options, Diagnostics &diagnostics) : Device() {
             fast_pipeline_link = true;
             independent_interpolation = selected.gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration;
         }
-        const char *disable_eds3 = std::getenv("RECOMP_VK_DISABLE_EDS3");
-        const bool allow_eds3 = !(disable_eds3 && std::strcmp(disable_eds3, "1") == 0);
-        if (allow_eds3 && extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        if (extension(selected.extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
             eds3_features.extendedDynamicState3AlphaToCoverageEnable =
                 selected.eds.extendedDynamicState3AlphaToCoverageEnable;
             eds3_features.extendedDynamicState3SampleMask = selected.eds.extendedDynamicState3SampleMask;

@@ -736,7 +736,8 @@ gx2::State triangle_state(gx2::ShaderRegisters &regs) {
 void dynamic_state_calls() {
     using namespace gx2::vk;
     auto &dev = display::open_vulkan().device;
-    if (std::getenv("RECOMP_VK_DISABLE_EDS3")) assert(!dev.eds3_alpha_to_coverage && !dev.eds3_blend);
+    if (const char *hidden = std::getenv("RECOMP_VK_HIDE"); hidden && strstr(hidden, "VK_EXT_extended_dynamic_state3"))
+        assert(!dev.eds3_alpha_to_coverage && !dev.eds3_blend);
     PipelineState pipeline{};
     pipeline.alpha_to_coverage = true;
     assert(canonicalize_pipeline_state(dev, pipeline).alpha_to_coverage == !dev.eds3_alpha_to_coverage);
