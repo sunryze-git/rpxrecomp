@@ -971,10 +971,9 @@ void test_compute_kernels_and_gpl_keys() {
     assert(sc_dispatch.recipe.buffer_ranges == stream_recipe.buffer_ranges);
     assert(sc_dispatch.recipe.publication_ranges == stream_recipe.publication_ranges);
 
-    // Base conversion kernels: ColorConvert, DetileToLinear, TileFromLinear, BcDecode, DepthStencilConvert.
-    for (auto id :
-         {gx2::abi::KernelId::ColorConvert, gx2::abi::KernelId::DetileToLinear, gx2::abi::KernelId::TileFromLinear,
-          gx2::abi::KernelId::BcDecode, gx2::abi::KernelId::DepthStencilConvert}) {
+    // Base conversion kernels: ColorConvert, DetileToLinear, TileFromLinear, BcDecode.
+    for (auto id : {gx2::abi::KernelId::ColorConvert, gx2::abi::KernelId::DetileToLinear,
+                    gx2::abi::KernelId::TileFromLinear, gx2::abi::KernelId::BcDecode}) {
         auto recipe = gx2::build_conversion_kernel(id);
         assert(recipe.error.empty());
 #ifdef GX2_PRECOMPILED_TEXELS
@@ -1032,33 +1031,6 @@ void test_compute_kernels_and_gpl_keys() {
         assert(tile_disp.job.dst_pitch == tiled_pitch);
         assert(tile_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, linear_bytes, false}));
         assert(tile_disp.recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 0ull, tiled_bytes, true}));
-    }
-
-    // Per-pixel stencil DepthStencilConvert: both single-pass S8 BDA and ordered second-pass Stencil view.
-    {
-        gx2::abi::ViewClass depth_ms_vc{gx2::abi::ViewDim::D2Array, gx2::abi::NumericClass::Float,
-                                        gx2::abi::ViewAspect::Depth, true};
-        auto depth_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, depth_ms_vc);
-        assert(depth_k.error.empty());
-        run_spirv_val(depth_k.spirv, "ds_depth_ms_array");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(depth_k.spirv), diag, nullptr, nullptr,
-                                          &depth_k));
-
-        auto ds_single_disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::DepthStencilConvert, 64, 32, 1, 0x11u,
-                                                            0x11u, 0u, 64, 64, 0, 0, 32, 0, 64u * 32u, 64u * 32u * 4u,
-                                                            0x300000000ull, 0x400000000ull, depth_ms_vc);
-        assert(ds_single_disp.recipe.buffer_ranges.size() == 2);
-        assert(ds_single_disp.recipe.buffer_ranges[0] == (gx2::abi::KernelBufferRange{0u, 0ull, 2048ull, false}));
-        assert(ds_single_disp.recipe.buffer_ranges[1] == (gx2::abi::KernelBufferRange{1u, 0ull, 8192ull, true}));
-
-        gx2::abi::ViewClass stencil_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::UInt,
-                                       gx2::abi::ViewAspect::Stencil, false};
-        auto stencil_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, stencil_vc);
-        assert(stencil_k.error.empty());
-        assert(stencil_k.set1_bindings[0].view_class == stencil_vc);
-        run_spirv_val(stencil_k.spirv, "ds_stencil_pass2");
-        assert(gx2::abi::verify_spirv_abi(gx2::abi::reflect_spirv_module(stencil_k.spirv), diag, nullptr, nullptr,
-                                          &stencil_k));
     }
 
     // Integer colour round trip: UInt and SInt stay in integer types end-to-end.
@@ -1808,239 +1780,11 @@ void test_conversion_kernels_execution() {
         assert(std::memcmp(buf_bytes + 262144, tiled_ref.data(), tiled_bytes) == 0);
     }
 
-    // 2. Live DepthStencilConvert execution for D16 (0x05), D24_S8 (0x11), D24F_S8 (0x12), D32F (0x0E), D32F_S8 (0x1C).
-    {
-        gx2::abi::ViewClass depth_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::Float, gx2::abi::ViewAspect::Depth,
-                                     false};
-        gx2::abi::ViewClass stencil_vc{gx2::abi::ViewDim::D2, gx2::abi::NumericClass::UInt,
-                                       gx2::abi::ViewAspect::Stencil, false};
-        auto ds_depth_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, depth_vc);
-        auto ds_stencil_k = gx2::build_conversion_kernel(gx2::abi::KernelId::DepthStencilConvert, stencil_vc);
-        assert(ds_depth_k.error.empty() && ds_stencil_k.error.empty());
-        run_spirv_val(ds_depth_k.spirv, "ds_convert_depth");
-        run_spirv_val(ds_stencil_k.spirv, "ds_convert_stencil");
-        VkPipeline ds_depth_pipe = make_compute_pipe(dev, pipe_layout, ds_depth_k.spirv);
-        VkPipeline ds_stencil_pipe = make_compute_pipe(dev, pipe_layout, ds_stencil_k.spirv);
-
-        constexpr uint32_t kW = 5u, kH = 3u, kPitch = 6u;
-        VkImageCreateInfo ds_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                                nullptr,
-                                0,
-                                VK_IMAGE_TYPE_2D,
-                                VK_FORMAT_D32_SFLOAT_S8_UINT,
-                                {kW, kH, 1},
-                                1,
-                                1,
-                                VK_SAMPLE_COUNT_1_BIT,
-                                VK_IMAGE_TILING_OPTIMAL,
-                                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                VK_SHARING_MODE_EXCLUSIVE,
-                                0,
-                                nullptr,
-                                VK_IMAGE_LAYOUT_UNDEFINED};
-        VkImage ds_img = VK_NULL_HANDLE;
-        assert(vkCreateImage(dev, &ds_ci, nullptr, &ds_img) == VK_SUCCESS);
-        VkMemoryRequirements ds_req{};
-        vkGetImageMemoryRequirements(dev, ds_img, &ds_req);
-        VkMemoryAllocateInfo ds_mem_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ds_req.size,
-                                       find_mem(gpu.mem_props, ds_req.memoryTypeBits, 0)};
-        VkDeviceMemory ds_mem = VK_NULL_HANDLE;
-        assert(vkAllocateMemory(dev, &ds_mem_ai, nullptr, &ds_mem) == VK_SUCCESS);
-        assert(vkBindImageMemory(dev, ds_img, ds_mem, 0) == VK_SUCCESS);
-
-        VkImageViewCreateInfo d_vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                                    nullptr,
-                                    0,
-                                    ds_img,
-                                    VK_IMAGE_VIEW_TYPE_2D,
-                                    VK_FORMAT_D32_SFLOAT_S8_UINT,
-                                    {},
-                                    {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
-        VkImageViewCreateInfo s_vci = d_vci;
-        s_vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
-        VkImageView d_view = VK_NULL_HANDLE, s_view = VK_NULL_HANDLE;
-        assert(vkCreateImageView(dev, &d_vci, nullptr, &d_view) == VK_SUCCESS);
-        assert(vkCreateImageView(dev, &s_vci, nullptr, &s_view) == VK_SUCCESS);
-
-        std::vector<float> z_vals(kW * kH);
-        std::vector<uint8_t> s_vals(kW * kH);
-        for (uint32_t i = 0; i < kW * kH; ++i) {
-            z_vals[i] = float(i) / float(kW * kH - 1u);
-            s_vals[i] = static_cast<uint8_t>(0xA0u + i * 3u);
-        }
-        std::memcpy(buf_bytes + 256, z_vals.data(), z_vals.size() * 4u);
-        std::memcpy(buf_bytes + 4096, s_vals.data(), s_vals.size());
-
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
-        VkImageSubresourceRange ds_sub{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
-        VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                    nullptr,
-                                    0,
-                                    VK_ACCESS_TRANSFER_WRITE_BIT,
-                                    VK_IMAGE_LAYOUT_UNDEFINED,
-                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                    VK_QUEUE_FAMILY_IGNORED,
-                                    VK_QUEUE_FAMILY_IGNORED,
-                                    ds_img,
-                                    ds_sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                             nullptr, 1, &to_dst);
-        std::vector<VkBufferImageCopy> copies;
-        for (uint32_t i = 0; i < kW * kH; ++i) {
-            uint32_t x = i % kW, y = i / kW;
-            copies.push_back({256ull + i * 4ull,
-                              0,
-                              0,
-                              {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
-                              {int32_t(x), int32_t(y), 0},
-                              {1, 1, 1}});
-            copies.push_back(
-                {4096ull + i, 0, 0, {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, {int32_t(x), int32_t(y), 0}, {1, 1, 1}});
-        }
-        vkCmdCopyBufferToImage(cmd, buf, ds_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()),
-                               copies.data());
-        VkImageMemoryBarrier to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                                     nullptr,
-                                     VK_ACCESS_TRANSFER_WRITE_BIT,
-                                     VK_ACCESS_SHADER_READ_BIT,
-                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                     VK_QUEUE_FAMILY_IGNORED,
-                                     VK_QUEUE_FAMILY_IGNORED,
-                                     ds_img,
-                                     ds_sub};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
-                             0, nullptr, 1, &to_read);
-        assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
-        assert(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-        assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
-
-        auto run_ds = [&](VkPipeline pipe, VkImageView src_view, uint32_t dst_fmt, uint32_t flags, uint32_t dst_bytes) {
-            VkDescriptorImageInfo di{sampler, src_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                   nullptr,
-                                   set1,
-                                   gx2::abi::kConversionSourceBinding,
-                                   0,
-                                   1,
-                                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                   &di,
-                                   nullptr,
-                                   nullptr};
-            vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
-            auto disp = gx2::pack_conversion_dispatch(gx2::abi::KernelId::DepthStencilConvert, kW, kH, 0u, 0u, dst_fmt,
-                                                      flags, kW, kPitch, 0u, 0u, kH, 0u, 0u, dst_bytes, 0ull,
-                                                      buf_bda + 262144ull, src_view == s_view ? stencil_vc : depth_vc);
-            std::memcpy(buf_bytes, &disp.job, sizeof(disp.job));
-            assert(vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 1, 1, &set1, 0, nullptr);
-            gx2::abi::PushConstants pc{};
-            pc.job_records = gx2::abi::make_bda(buf_bda);
-            vkCmdPushConstants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            vkCmdDispatch(cmd, disp.recipe.group_count[0], disp.recipe.group_count[1], 1);
-            assert(vkEndCommandBuffer(cmd) == VK_SUCCESS);
-            assert(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
-            assert(vkQueueWaitIdle(queue) == VK_SUCCESS);
-        };
-
-        // 2a. D16 (0x05)
-        std::memset(buf_bytes + 262144, 0x55, kPitch * kH * 2u);
-        run_ds(ds_depth_pipe, d_view, 0x05u, gx2::abi::kConvFlagWriteDepth, kPitch * kH * 2u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint16_t got = 0;
-                std::memcpy(&got, buf_bytes + 262144 + (y * kPitch + x) * 2u, 2);
-                uint16_t exp = static_cast<uint16_t>(std::lround(z_vals[y * kW + x] * 65535.0f));
-                assert(std::abs(int(got) - int(exp)) <= 1);
-            }
-        }
-
-        // 2b. D24F_S8 (0x12) with depth-only write then stencil pass2
-        std::memset(buf_bytes + 262144, 0x77, kPitch * kH * 4u);
-        run_ds(ds_depth_pipe, d_view, 0x12u, gx2::abi::kConvFlagWriteDepth, kPitch * kH * 4u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint32_t w = 0;
-                std::memcpy(&w, buf_bytes + 262144 + (y * kPitch + x) * 4u, 4);
-                assert((w >> 24u) == 0x77u);
-                assert((w & 0xFFFFFFu) == latte::pack_depth24_float(z_vals[y * kW + x]));
-            }
-        }
-        run_ds(ds_stencil_pipe, s_view, 0x12u, gx2::abi::kConvFlagWriteStencil, kPitch * kH * 4u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint32_t w = 0;
-                std::memcpy(&w, buf_bytes + 262144 + (y * kPitch + x) * 4u, 4);
-                assert((w >> 24u) == s_vals[y * kW + x]);
-                assert((w & 0xFFFFFFu) == latte::pack_depth24_float(z_vals[y * kW + x]));
-            }
-        }
-
-        // 2c. D32F_S8 (0x1C, 8 bytes/px) depth + stencil pass2
-        std::memset(buf_bytes + 262144, 0xCC, kPitch * kH * 8u);
-        run_ds(ds_depth_pipe, d_view, 0x1Cu, gx2::abi::kConvFlagWriteDepth, kPitch * kH * 8u);
-        run_ds(ds_stencil_pipe, s_view, 0x1Cu, gx2::abi::kConvFlagWriteStencil, kPitch * kH * 8u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint32_t w0 = 0, w1 = 0;
-                size_t off = (y * kPitch + x) * 8u;
-                std::memcpy(&w0, buf_bytes + 262144 + off, 4);
-                std::memcpy(&w1, buf_bytes + 262144 + off + 4, 4);
-                assert(w0 == std::bit_cast<uint32_t>(z_vals[y * kW + x]));
-                assert((w1 & 0xFFu) == s_vals[y * kW + x]);
-                assert((w1 >> 8u) == 0xCCCCCCu);
-            }
-        }
-
-        // 2d. D32F (0x0E)
-        std::memset(buf_bytes + 262144, 0, kPitch * kH * 4u);
-        run_ds(ds_depth_pipe, d_view, 0x0Eu, gx2::abi::kConvFlagWriteDepth, kPitch * kH * 4u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint32_t w = 0;
-                std::memcpy(&w, buf_bytes + 262144 + (y * kPitch + x) * 4u, 4);
-                assert(w == std::bit_cast<uint32_t>(z_vals[y * kW + x]));
-            }
-        }
-
-        // 2e. Stencil-view DepthStencilConvert with depth-only flag must leave stencil untouched
-        std::memset(buf_bytes + 262144, 0x5A, kPitch * kH * 4u);
-        run_ds(ds_stencil_pipe, s_view, 0x11u, gx2::abi::kConvFlagWriteDepth, kPitch * kH * 4u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint32_t w = 0;
-                std::memcpy(&w, buf_bytes + 262144 + (y * kPitch + x) * 4u, 4);
-                assert(w == 0x5A5A5A5Au);
-            }
-        }
-        std::memset(buf_bytes + 262144, 0x5A, kPitch * kH * 8u);
-        run_ds(ds_stencil_pipe, s_view, 0x1Cu, gx2::abi::kConvFlagWriteDepth, kPitch * kH * 8u);
-        for (uint32_t y = 0; y < kH; ++y) {
-            for (uint32_t x = 0; x < kW; ++x) {
-                uint32_t w1 = 0;
-                std::memcpy(&w1, buf_bytes + 262144 + (y * kPitch + x) * 8u + 4u, 4);
-                assert(w1 == 0x5A5A5A5Au);
-            }
-        }
-
-        vkDestroyImageView(dev, s_view, nullptr);
-        vkDestroyImageView(dev, d_view, nullptr);
-        vkDestroyImage(dev, ds_img, nullptr);
-        vkFreeMemory(dev, ds_mem, nullptr);
-        vkDestroyPipeline(dev, ds_stencil_pipe, nullptr);
-        vkDestroyPipeline(dev, ds_depth_pipe, nullptr);
-    }
-
     vkDestroyPipeline(dev, tile_pipe, nullptr);
     vkDestroyPipeline(dev, detile_pipe, nullptr);
     destroy_conversion_bindings(dev, bind);
     destroy_test_gpu(gpu);
-    std::puts(
-        "gx2_shader_abi_test: DetileToLinear, TileFromLinear, and DepthStencilConvert Vulkan execution fixtures passed");
+    std::puts("gx2_shader_abi_test: DetileToLinear and TileFromLinear Vulkan execution fixtures passed");
 }
 
 void test_fullscreen_copy_recipe() {

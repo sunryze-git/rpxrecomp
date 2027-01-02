@@ -369,19 +369,6 @@ bool init_conversion_recipe(abi::KernelRecipe &recipe, abi::KernelId id, const a
                                    true,
                                    {abi::ViewDim::D2, dst_fmt_out.numeric, abi::ViewAspect::Color, false},
                                    dst_fmt_out.vk_format};
-    } else if (id == abi::KernelId::DepthStencilConvert) {
-        abi::ViewClass vc = src_class;
-        if (vc.aspect == abi::ViewAspect::Stencil) {
-            vc.numeric = abi::NumericClass::UInt;
-        } else {
-            vc.aspect = abi::ViewAspect::Depth;
-            vc.numeric = abi::NumericClass::Float;
-        }
-        if (!vc.is_valid() || vc.dim == abi::ViewDim::Cube || vc.dim == abi::ViewDim::CubeArray) {
-            recipe.error = "invalid source ViewClass for DepthStencilConvert";
-            return false;
-        }
-        recipe.set1_bindings[0] = {abi::kConversionSourceBinding, true, false, vc, 0u};
     } else if (id != abi::KernelId::DetileToLinear && id != abi::KernelId::TileFromLinear) {
         recipe.error = "unsupported conversion kernel ID";
         return false;
@@ -770,96 +757,6 @@ abi::KernelRecipe build_conversion_kernel(abi::KernelId id, const abi::ViewClass
             "    }\n"
             "    imageStore(uConvDst, coord, rgba);\n"
             "}\n";
-    } else if (id == abi::KernelId::DepthStencilConvert) {
-        const abi::ViewClass &vc = recipe.set1_bindings[0].view_class;
-        recipe.buffer_ranges.push_back({1u, 0u, 0u, true});
-        std::string fetch = conv_texel_fetch_expr(vc, "int((job.flags >> 16u) & 0xFFu)");
-        char buf[2560];
-        std::snprintf(buf, sizeof(buf),
-                      "layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;\n"
-                      "layout(set = %u, binding = %u) uniform %s uConvSrc;\n"
-                      "%s"
-                      "uint pack_depth24_float(float z) {\n"
-                      "    if (!(z > 0.0)) return 0u;\n"
-                      "    if (z >= 1.0) return 0xF00000u;\n"
-                      "    if (z < exp2(-14.0)) return uint(z * exp2(34.0));\n"
-                      "    return (floatBitsToUint(z) - (112u << 23u)) >> 3u;\n"
-                      "}\n"
-                      "void main() {\n"
-                      "    if (!has_bda(push.job_records)) return;\n"
-                      "    ConversionJobBuf job = ConversionJobBuf(push.job_records);\n"
-                      "    if (!has_bda(job.dst_bda)) return;\n"
-                      "    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);\n"
-                      "    if (coord.x >= int(job.width) || coord.y >= int(job.height)) return;\n"
-                      "    uint fmt = job.dst_format & 0x3Fu;\n"
-                      "    if (fmt == 0u) fmt = 0x11u;\n"
-                      "    uint elem_bytes = (fmt == 5u) ? 2u : (fmt == 0x1Cu) ? 8u : 4u;\n"
-                      "    uint dst_p = max(job.dst_pitch, job.width);\n"
-                      "    uint idx = uint(coord.y) * dst_p + uint(coord.x);\n"
-                      "    uint dst_byte = idx * elem_bytes;\n"
-                      "    if (dst_byte > job.dst_byte_size || job.dst_byte_size - dst_byte < elem_bytes) return;\n"
-                      "    WordRWSpan dst_buf = WordRWSpan(job.dst_bda);\n",
-                      abi::kConversionSet, abi::kConversionSourceBinding, conv_src_type(vc), depth_rounding_glsl());
-        glsl += buf;
-        if (vc.aspect == abi::ViewAspect::Stencil) {
-            glsl += "    if ((job.flags & 0xC00u) != 0u && (job.flags & 0x800u) == 0u) return;\n"
-                    "    uint s8 = " +
-                    fetch +
-                    ".x & 0xFFu;\n"
-                    "    if (fmt == 0x1Cu) {\n"
-                    "        uint w = idx * 2u + 1u;\n"
-                    "        dst_buf.words[w] = (dst_buf.words[w] & 0xFFFFFF00u) | s8;\n"
-                    "    } else if (fmt == 0x11u || fmt == 0x12u) {\n"
-                    "        dst_buf.words[idx] = (dst_buf.words[idx] & 0x00FFFFFFu) | (s8 << 24u);\n"
-                    "    }\n"
-                    "}\n";
-        } else {
-            glsl +=
-                "    bool write_depth = (job.flags & 0xC00u) == 0u || (job.flags & 0x400u) != 0u;\n"
-                "    bool write_stencil = (job.flags & 0xC00u) == 0u || (job.flags & 0x800u) != 0u;\n"
-                "    float raw_z = " +
-                fetch +
-                ".x;\n"
-                "    if (fmt == 5u) {\n"
-                "        if (!write_depth) return;\n"
-                "        uint d16 = uint(clamp(clamp(raw_z, 0.0, 1.0) * 65535.0 + 0.5, 0.0, 65535.0));\n"
-                "        uint w = dst_byte >> 2u;\n"
-                "        uint shift = (dst_byte & 2u) * 8u;\n"
-                "        atomicAnd(dst_buf.words[w], ~(0xFFFFu << shift));\n"
-                "        atomicOr(dst_buf.words[w], d16 << shift);\n"
-                "    } else if (fmt == 0x0Eu) {\n"
-                "        if (write_depth) dst_buf.words[idx] = floatBitsToUint(raw_z);\n"
-                "    } else {\n"
-                "        uint s8 = job.flags & 0xFFu;\n"
-                "        if (write_stencil) {\n"
-                "            if (has_bda(job.src_bda)) {\n"
-                "                uint src_p = max(job.src_pitch, job.width);\n"
-                "                uint s_off = uint(coord.y) * src_p + uint(coord.x);\n"
-                "                if (s_off < job.src_byte_size) {\n"
-                "                    WordInSpan src_buf = WordInSpan(job.src_bda);\n"
-                "                    s8 = (src_buf.words[s_off >> 2u] >> ((s_off & 3u) * 8u)) & 0xFFu;\n"
-                "                }\n"
-                "            } else if ((job.flags & 0x200u) != 0u) {\n"
-                "                s8 = (fmt == 0x1Cu) ? (dst_buf.words[idx * 2u + 1u] & 0xFFu) : ((dst_buf.words[idx] >> 24u) & 0xFFu);\n"
-                "            }\n"
-                "        }\n"
-                "        if (fmt == 0x1Cu) {\n"
-                "            if (write_depth) dst_buf.words[idx * 2u] = floatBitsToUint(raw_z);\n"
-                "            if (write_stencil) {\n"
-                "                uint w = idx * 2u + 1u;\n"
-                "                dst_buf.words[w] = (dst_buf.words[w] & 0xFFFFFF00u) | s8;\n"
-                "            }\n"
-                "        } else {\n"
-                "            float zc = clamp(raw_z, 0.0, 1.0);\n"
-                "            uint d24 = (fmt == 0x12u) ? pack_depth24_float(zc) : unorm(zc, 16777216.0);\n"
-                "            uint cur = (!write_depth || !write_stencil) ? dst_buf.words[idx] : 0u;\n"
-                "            uint out_d = write_depth ? d24 : (cur & 0x00FFFFFFu);\n"
-                "            uint out_s = write_stencil ? (s8 << 24u) : (cur & 0xFF000000u);\n"
-                "            dst_buf.words[idx] = out_d | out_s;\n"
-                "        }\n"
-                "    }\n"
-                "}\n";
-        }
     }
 
     recipe.spirv = compile_glsl_to_spv(glsl, shaderc_compute_shader, "GX2_CONV_CS", recipe.error);
@@ -1254,11 +1151,6 @@ ConversionDispatch pack_conversion_dispatch(abi::KernelId id, uint32_t width, ui
         out.recipe.buffer_ranges.push_back({1u, 0ull, uint64_t(dst_byte_size), true});
     } else if (id == abi::KernelId::BcDecode) {
         out.recipe.buffer_ranges.push_back({0u, 0ull, uint64_t(src_byte_size), false});
-    } else if (id == abi::KernelId::DepthStencilConvert) {
-        if (src_class.aspect != abi::ViewAspect::Stencil && src_bda != 0ull) {
-            out.recipe.buffer_ranges.push_back({0u, 0ull, uint64_t(src_byte_size), false});
-        }
-        out.recipe.buffer_ranges.push_back({1u, 0ull, uint64_t(dst_byte_size), true});
     }
     return out;
 }

@@ -262,7 +262,6 @@ enum class KernelId : uint32_t {
     TileFromLinear = 3,
     BcDecode = 4,
     ColorConvert = 5,
-    DepthStencilConvert = 6,
 };
 
 enum class GplSubset : uint8_t {
