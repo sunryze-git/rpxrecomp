@@ -12,7 +12,8 @@ UCDB_REAL_FILES ?= ../build/dumps/console/system
 export UCDB_REAL_FILES
 export TSAN_OPTIONS := halt_on_error=1
 DEBUG_FLAGS ?= -g1
-CXXFLAGS := -O1 $(DEBUG_FLAGS) -std=c++20 -Wall -I../runtime -I../platform
+# WERROR=1 makes compiler warnings fail, as in CI.
+CXXFLAGS := -O1 $(DEBUG_FLAGS) -std=c++20 -Wall $(if $(WERROR),-Werror) -I../runtime -I../platform
 TARGET_MACHINE := $(shell $(CXX) -dumpmachine)
 # Evaluated only where used: not every machine that runs some tests has every package.
 pkg-cflags = $(shell pkg-config --cflags $(1))
@@ -45,7 +46,8 @@ tsan.flags := -fsanitize=thread
 asan.flags := $(ASAN)
 vk.flags = $(call pkg-cflags,sdl3 vulkan shaderc libcrypto)
 qtcore.flags = $(call pkg-cflags,Qt6Core Qt6Network)
-qt.flags = -fPIC -I../ui -I$(BUILD) $(call pkg-cflags,$(QT_MODULES) vulkan sdl3)
+# A newer Qt deprecates calls whose replacement an older one lacks.
+qt.flags = -Wno-error=deprecated-declarations -fPIC -I../ui -I$(BUILD) $(call pkg-cflags,$(QT_MODULES) vulkan sdl3)
 # Optimized as host.mk does, for the benchmarks.
 opt.flags := -O2 -fno-strict-aliasing -ffp-contract=off -I.
 opt-vk.flags = $(opt.flags) $(vk.flags)

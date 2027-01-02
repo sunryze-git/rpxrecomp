@@ -16,6 +16,7 @@ find_package(PkgConfig REQUIRED)
 separate_arguments(CAFE_PACKAGES UNIX_COMMAND "${CAFE_PACKAGES}")
 pkg_check_modules(Runtime REQUIRED IMPORTED_TARGET ${CAFE_PACKAGES})
 separate_arguments(CAFE_OBJECTS UNIX_COMMAND "${CAFE_OBJECTS}")
+add_compile_options(-Wall)
 add_subdirectory(../platform platform)
 qt_add_executable(cafe ${CAFE_OBJECTS} cafe_ui.cpp guestview.cpp mousecapture.cpp session.cpp crashreport.cpp discord.cpp titles.cpp preferences.cpp controllers.cpp logs.cpp stores.cpp)
 qt_add_qml_module(cafe

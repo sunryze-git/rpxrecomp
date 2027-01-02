@@ -93,9 +93,12 @@ make test-host                      # runtime and UI
 make -C tests check-vulkan          # on lavapipe, Mesa's CPU driver
 ```
 
+CI sets `WERROR=1`, which makes warnings in the host's C++ code and its tests fail. Without it, they are only printed.
+The small C++ programs that the Rust tests compile never warn.
+
 `make test-core` uses the tools on your PATH and needs no GPU, Qt installation or console dump.
 
-- **Needs:** current stable Rust with Cargo and Clippy (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3 and Pillow.
+- **Needs:** current stable Rust with Cargo and Clippy (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3, NumPy, Pillow and Ruff.
 - **Compilers:** the Rust tests compile the generated LLVM IR with `clang` and what runs it with `c++`.
 - **Nix:** run `make shell` first.
 - **Not needed:** console files, a Vulkan driver or a display.

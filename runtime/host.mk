@@ -24,7 +24,8 @@ MARCH := $(firstword $(foreach level,$(CPU_LEVELS),$(shell $(CXX) -march=$(level
 endif
 
 # -ffp-contract=off: GCC would use fma where MARCH has it, and results would then depend on the build machine.
-CXXFLAGS := -O2 -g -std=c++20 -Wall -fno-strict-aliasing -ffp-contract=off -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
+# WERROR=1 makes compiler warnings fail, as in CI.
+CXXFLAGS := -O2 -g -std=c++20 -Wall $(if $(WERROR),-Werror) -fno-strict-aliasing -ffp-contract=off -I$(RUNTIME) $(shell pkg-config --cflags $(RUNTIME_PACKAGES))
 CXXFLAGS += $(MARCH)
 
 RUNTIME_SOURCES := $(wildcard $(RUNTIME)/*.cpp)
@@ -45,7 +46,8 @@ UI_BUILD := $(abspath $(HOST))/qt
 # Ninja tracks CMake files itself. Reconfigure only when the arguments or environment
 # we supply change, since configuring also invalidates Qt's AUTOMOC work.
 UI_CONFIG = -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_LINKER_TYPE=$(or $(CMAKE_LINKER_TYPE),DEFAULT) \
-    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES=$(call shell_quote,$(RUNTIME_PACKAGES))
+    -DCAFE_OBJECTS=$(call shell_quote,$(abspath $(OBJECTS))) -DCAFE_PACKAGES=$(call shell_quote,$(RUNTIME_PACKAGES)) \
+    -DCMAKE_COMPILE_WARNING_AS_ERROR=$(if $(WERROR),ON,OFF)
 # A prior MinGW build can cache an incompatible compiler and Qt prefix.
 ifdef WINDOWS
 UI_CONFIG += --fresh
