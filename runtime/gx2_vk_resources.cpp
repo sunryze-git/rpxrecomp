@@ -3411,9 +3411,7 @@ void Resources::next_frame() {
     ++frame;
     writes.set_frame(frame);
     bump_rt_samples();
-#ifdef __linux__
     writes.invalidate_texture_checks();
-#endif
     recent_watches.erase_if([this](const auto &entry) { return frame - entry.second.frame > 1; });
 }
 
@@ -3621,7 +3619,7 @@ bool Resources::GuestWatch::clean_for_global_inval() {
     };
     if (!pages_clean_since(base, seen[0])) return false;
     if (mips.size && !pages_clean_since(mips, seen[1])) return false;
-#ifdef __linux__
+#ifndef _WIN32
     const uint64_t submission = latte::current_submission();
     if (submission) {
         const uint64_t wait_epoch = latte::memory_wait_epoch();
@@ -3668,7 +3666,7 @@ uint32_t Resources::GuestWatch::changed_levels(uint64_t frame, bool check_all) {
     bool scanned = tracked;
     if (tracked) {
         auto check = [&](TextureSpan span, uint64_t &epoch) {
-#ifdef __linux__
+#ifndef _WIN32
             if (tracker.texture_pages_clean(span, latte::current_submission(), latte::memory_wait_epoch())) {
                 epoch = tracker.current_epoch();
                 return;

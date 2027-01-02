@@ -225,13 +225,16 @@ $(BUILD)/bundle_status_test: $(call obj,bundle_status_test)
 
 # GPU units that need no device.
 
-check-latte: $(addprefix $(BUILD)/,latte_capture_test latte_tcl_test latte_tcl_poll_test latte_test)
+check-latte: $(addprefix $(BUILD)/,latte_capture_test latte_tcl_test latte_tcl_poll_test latte_test \
+    write_tracker_test)
 	$(BUILD)/latte_capture_test
 	$(BUILD)/latte_tcl_test
 	RECOMP_LATTE_RENDER=0 $(BUILD)/latte_tcl_test
 	$(BUILD)/latte_tcl_poll_test
 	$(BUILD)/latte_test
 	RECOMP_WRITE_TRACKER=async $(BUILD)/latte_test
+	RECOMP_WRITE_TRACKER=mprotect $(BUILD)/latte_test
+	$(BUILD)/write_tracker_test
 
 TCL := runtime/latte_cp runtime/latte_capture runtime/avm $(MODS)
 poll.flags := -DLATTE_TCL_ALWAYS_POLL=true
@@ -241,6 +244,7 @@ $(BUILD)/latte_tcl_test: $(call obj,latte_tcl_test $(TCL))
 $(BUILD)/latte_tcl_poll_test: $(call poll,latte_tcl_test) $(call obj,$(TCL))
 $(call obj,latte_tcl_test) $(call poll,latte_tcl_test): private FLAGS := -DLATTE_TCL_MAX_DEFERRAL_US=100000
 $(BUILD)/latte_test: $(call obj,latte_test runtime/latte_cp $(PLATFORM))
+$(BUILD)/write_tracker_test: $(call obj,write_tracker_test $(PLATFORM))
 
 check-hash: $(addprefix $(BUILD)/,hash_test gx2_page_table_test)
 	$(call run,$^)
@@ -303,6 +307,7 @@ check-vulkan-plan: $(BUILD)/gx2_vk_plan_test ; $<
 check-vulkan-replay: $(BUILD)/latte_replay_test
 	$<
 	RECOMP_WRITE_TRACKER=async $<
+	RECOMP_WRITE_TRACKER=mprotect $<
 check-vulkan-zero-alloc: $(BUILD)/gx2_zero_alloc_test ; $<
 check-vulkan-upload: $(BUILD)/gx2_vk_upload_test ; $<
 check-vulkan-hle: $(BUILD)/display_test
@@ -388,7 +393,7 @@ define RASTER_CASES
 	RECOMP_VK_READBACK_STRICT=0 $< subpage-cpu-write
 	$< shared-page-cpu-write
 	RECOMP_VK_READBACK_STRICT=0 $< adjacent-target-store
-	$< store-races-cpu-writes | RECOMP_WRITE_TRACKER=async
+	$< store-races-cpu-writes | RECOMP_WRITE_TRACKER=async | RECOMP_WRITE_TRACKER=mprotect
 	$< shrunk-target-coverage
 	$< foreground-free-area-discard
 	$< release-exited-process
@@ -445,8 +450,8 @@ define RASTER_CASES
 	$< tracked-page-ranges | RECOMP_WRITE_TRACKER=async
 	$< tracked-arena | RECOMP_WRITE_TRACKER=async
 	$< ordered-texture-watches | RECOMP_WRITE_TRACKER=async
-	$< lazy-uniform-invalidation | RECOMP_WRITE_TRACKER=async
-	$< hot-page-disarmament | RECOMP_WRITE_TRACKER=async
+	$< lazy-uniform-invalidation | RECOMP_WRITE_TRACKER=async | RECOMP_WRITE_TRACKER=mprotect
+	$< hot-page-disarmament | RECOMP_WRITE_TRACKER=async | RECOMP_WRITE_TRACKER=mprotect
 	$< staged-guest-read
 	$< tiered-sync-uffd | RECOMP_WRITE_TRACKER=async
 	$< stream-capture

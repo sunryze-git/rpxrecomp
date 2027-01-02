@@ -1,4 +1,5 @@
 #pragma once
+#include "fault_watch.h"
 #include "gx2_hash.h"
 #include "gx2_page_table.h"
 #include "host_cores.h"
@@ -237,8 +238,8 @@ struct TextureSpan {
 // uses tiered sync+async userfaultfd write protection: cold pages live in uffd_sync (resolved by a
 // leaf worker thread with zero per-frame PAGEMAP_SCAN walks), hot render-target pages demote to
 // uffd_async, and hot non-target pages disarm to per-page hashing / memcmp. Setting
-// RECOMP_WRITE_TRACKER=async selects the pure asynchronous WP_ASYNC fallback.
-#if defined(__linux__) || defined(_WIN32)
+// RECOMP_WRITE_TRACKER=async selects the pure asynchronous WP_ASYNC fallback. Without userfaultfd, or with
+// RECOMP_WRITE_TRACKER=mprotect, fault_watch.h protects the pages instead. Windows asks its write watch.
 class WriteTracker {
     static constexpr size_t pages_per_group = GuestPageTable::group_pages;
     struct PageRun {
@@ -373,10 +374,56 @@ class WriteTracker {
     static bool bit_test(const uint64_t *bits, size_t p) { return (bits[p >> 6] & (uint64_t{1} << (p & 63))) != 0; }
     static void bit_set(uint64_t *bits, size_t p) { bits[p >> 6] |= uint64_t{1} << (p & 63); }
     static void bit_clear(uint64_t *bits, size_t p) { bits[p >> 6] &= ~(uint64_t{1} << (p & 63)); }
-#else
-    bool available = true;
-    std::vector<uint64_t> found;
 #endif
+#ifdef _WIN32
+    bool available = true;
+    static constexpr bool by_fault = false;
+#else
+    bool by_fault = false;
+    size_t host_page_bytes;
+    fault_watch::Space *faults = nullptr;
+
+    bool open_faults() {
+        if (!faults) faults = fault_watch::Space::at(guest_base(), host_page_bytes);
+        return faults;
+    }
+
+    // Calls apply(begin, end) for each run of pages in [first, last) that match.
+    template<typename Match, typename Apply>
+    static void each_run(size_t first, size_t last, Match &&match, Apply &&apply) {
+        for (size_t p = first; p < last;) {
+            const size_t begin = p++;
+            if (!match(begin)) continue;
+            while (p < last && match(p)) ++p;
+            apply(begin, p);
+        }
+    }
+
+    // Watches the armed pages of [first, last) that are not yet. Only those with an earlier watch may have
+    // been written since anyone looked.
+    bool watch_faults(size_t first, size_t last) {
+        bool ok = true;
+        const auto added = [&](size_t p) { return is_physically_armed(p) && !faults->is_watched(p); };
+        each_run(first, last, added, [&](size_t begin, size_t end) {
+            faults->watch(begin, end);
+            each_run(
+                begin, end, [&](size_t p) { return page_users[p] == 1; },
+                [&](size_t b, size_t e) { ok &= faults->take(b, e, found); });
+        });
+        return ok;
+    }
+#endif
+    std::vector<uint64_t> found;
+
+    // Sets found to the addresses of the pages in [first, last) written since the last call.
+    bool take_written(size_t first, size_t last) {
+#ifdef _WIN32
+        return platform::take_written_pages(guest_base() + first * kBlockBytes, (last - first) * kBlockBytes, found);
+#else
+        return faults->take(first, last, found);
+#endif
+    }
+
     std::vector<uint16_t> page_users;
     std::vector<uint16_t> target_users;
     std::vector<uint16_t> dl_users;
@@ -479,6 +526,30 @@ class WriteTracker {
     void protect_cooled_pages() {
         scratch_cooled_runs.clear();
 #ifdef __linux__
+        if (!by_fault) {
+            protect_cooled_uffd();
+            return;
+        }
+#endif
+        // Taking the pages drops the writes made while they were hot. Windows never stopped watching them.
+        for (const size_t p : scratch_cooled_pages) {
+#ifndef _WIN32
+            faults->watch(p, p + 1);
+#endif
+            if (take_written(p, p + 1)) {
+                clear_hot(p);
+                scratch_cooled_runs.push_back({p, p + 1});
+                continue;
+            }
+#ifndef _WIN32
+            faults->release(p, p + 1);
+#endif
+            restart_cooldown(p);
+        }
+    }
+
+#ifdef __linux__
+    void protect_cooled_uffd() {
         std::lock_guard<std::mutex> vma_lock(vma_mutex);
         if (sync_mode) absorb_worker_failures_vma_locked();
         ++texture_epoch;
@@ -539,20 +610,8 @@ class WriteTracker {
             flush_emergency_unregs_vma_locked(unregs);
             absorb_worker_failures_vma_locked();
         }
-#else
-        // Write watching never stops here. Taking the pages drops the writes made while they were hot.
-        for (const size_t p : scratch_cooled_pages) {
-            if (platform::take_written_pages(guest_base() + p * kBlockBytes, kBlockBytes, found)) {
-                clear_hot(p);
-                scratch_cooled_runs.push_back({p, p + 1});
-            } else {
-                restart_cooldown(p);
-            }
-        }
-#endif
     }
 
-#ifdef __linux__
     void set_fault_bit_locked(size_t p) {
         const size_t w = p >> 6;
         fault_bits[w] |= uint64_t{1} << (p & 63);
@@ -1395,12 +1454,15 @@ class WriteTracker {
         auto flush_disarm = [&](size_t end) {
             if (disarm_begin >= end) return;
 #ifdef __linux__
-            if (!sync_mode) {
+            if (!sync_mode && !by_fault) {
                 uffdio_writeprotect protect{
                     {uint64_t(guest_base()) + disarm_begin * kBlockBytes, (end - disarm_begin) * kBlockBytes}, 0};
                 do_ioctl_retry(uffd_async, UFFDIO_WRITEPROTECT, &protect);
             }
             ++texture_epoch;
+#endif
+#ifndef _WIN32
+            if (by_fault) faults->release(disarm_begin, end);
 #endif
             disarm_begin = last;
         };
@@ -1452,9 +1514,17 @@ public:
         (void)fn;
 #endif
     }
-    explicit WriteTracker(uint8_t *base = nullptr, GuestPageTable *table = nullptr) : base(base), table(table) {
+    // Tests pass host_page_bytes to stand in for a host with larger pages.
+    explicit WriteTracker(uint8_t *base = nullptr, GuestPageTable *table = nullptr,
+                          [[maybe_unused]] size_t host_page_bytes = 0)
+        : base(base), table(table) {
+#ifndef _WIN32
+        this->host_page_bytes = host_page_bytes;
+        by_fault = true;
+#endif
 #ifdef __linux__
-        if (sysconf(_SC_PAGESIZE) != kBlockBytes) return;
+        const char *mode_env = std::getenv("RECOMP_WRITE_TRACKER");
+        if ((mode_env && !std::strcmp(mode_env, "mprotect")) || sysconf(_SC_PAGESIZE) != kBlockBytes) return;
         uffd_async = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
         uffdio_api async_api{UFFD_API, UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED, 0};
         if (uffd_async >= 0 && ioctl(uffd_async, UFFDIO_API, &async_api) == 0)
@@ -1466,7 +1536,7 @@ public:
             }
             return;
         }
-        const char *mode_env = std::getenv("RECOMP_WRITE_TRACKER");
+        by_fault = false;
         const bool want_sync = !mode_env || std::strcmp(mode_env, "async") != 0;
         if (want_sync) {
             uffd_sync = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY);
@@ -1501,15 +1571,31 @@ public:
     WriteTracker &operator=(const WriteTracker &) = delete;
     bool is_available() const {
 #ifdef __linux__
-        return pagemap >= 0;
-#else
+        return by_fault || pagemap >= 0;
+#elif defined(_WIN32)
         return available;
+#else
+        return by_fault;
 #endif
     }
+    // Whether writes are caught by protecting pages with mprotect.
+    bool uses_mprotect() const { return by_fault; }
     bool refresh_tracked_pages(std::span<const GuestPageTable::PageRange> ranges);
     bool sync_tracked_static_pages();
     void publish(TextureSpan span);
     void close() {
+#ifdef _WIN32
+        available = false;
+#else
+        if (by_fault && faults)
+            each_run(
+                0, page_users.size(), [&](size_t p) { return page_users[p] != 0; },
+                [&](size_t begin, size_t end) {
+                    faults->release(begin, end);
+                    faults->unclaim(begin, end);
+                });
+        by_fault = false;
+#endif
 #ifdef __linux__
         if (wp_worker.joinable()) {
             worker_stop.store(true, std::memory_order_release);
@@ -1542,8 +1628,6 @@ public:
         std::fill(page_wp_broken.begin(), page_wp_broken.end(), kBrokenNone);
         std::fill(page_needs_sync_reg.begin(), page_needs_sync_reg.end(), 0);
         worker_has_failures.store(false, std::memory_order_release);
-#else
-        available = false;
 #endif
     }
     ~WriteTracker() { close(); }
@@ -1552,7 +1636,7 @@ public:
     // Only the renderer owns a process's mappings. Standalone trackers can share a
     // mapping, so they register exact ranges, as do watches outside these arenas.
     void register_arenas() {
-        if (!base || !is_available()) return;
+        if (!base || !is_available() || by_fault) return;
         if (sync_mode) ensure_worker();
         std::lock_guard<std::mutex> vma_lock(vma_mutex);
         const int reg_fd = sync_mode ? uffd_sync : uffd_async;
@@ -1723,6 +1807,14 @@ public:
             if ((kind == WatchKind::StaticGeom || kind == WatchKind::Texture) && non_target_hash_users[p] == UINT16_MAX)
                 return false;
         }
+#ifndef _WIN32
+        if (by_fault) {
+            if (!open_faults()) return false;
+            for (size_t p = first; p < last; ++p)
+                if (!page_users[p] && faults->is_claimed(p)) return false;
+            faults->claim(first, last);
+        }
+#endif
 #ifdef __linux__
         if (sync_mode) ensure_worker();
         std::unique_lock<std::mutex> vma_lock(vma_mutex);
@@ -1794,7 +1886,7 @@ public:
                 set_needs_sync_reg(p, false);
                 scratch_registered.push_back(reg.range);
             }
-        } else {
+        } else if (!by_fault) {
             for (size_t p = first; p < last;) {
                 if (!needs_reg(p)) {
                     ++p;
@@ -1886,7 +1978,11 @@ public:
 #endif
         // The system also reports writes from before anyone watched a page. Drop them, or they count as new.
         bool ok = true;
-        for (size_t p = first; p < last;) {
+#ifndef _WIN32
+        if (by_fault) ok = watch_faults(first, last);
+#endif
+#if defined(__linux__) || defined(_WIN32)
+        for (size_t p = first; p < last && !by_fault;) {
             const size_t begin = p++;
             if (page_users[begin] != 1 || !is_physically_armed(begin)) continue;
             while (p < last && page_users[p] == 1 && is_physically_armed(p)) ++p;
@@ -1898,6 +1994,7 @@ public:
             ok &= platform::take_written_pages((void *)at, bytes, found);
 #endif
         }
+#endif
         if (ok) written_impl(span, nullptr, &ok, false);
         if (!ok) {
             untrack(span, kind);
@@ -1953,10 +2050,21 @@ public:
                 }
             } else
 #endif
-                if (!zero_users && was_armed && !is_physically_armed(p)) {
+                if ((by_fault || !zero_users) && was_armed && !is_physically_armed(p)) {
                 scratch_drop_wp[p - first] = 1;
             }
         }
+#ifndef _WIN32
+        if (by_fault) {
+            each_run(
+                first, last, [&](size_t p) { return scratch_drop_wp[p - first] != 0; },
+                [&](size_t begin, size_t end) { faults->release(begin, end); });
+            each_run(
+                first, last, [&](size_t p) { return !page_users[p]; },
+                [&](size_t begin, size_t end) { faults->unclaim(begin, end); });
+            return;
+        }
+#endif
 #ifdef __linux__
         ++texture_epoch;
         if (sync_mode) {
@@ -2164,6 +2272,15 @@ public:
         if (page_users.size() < last) return false;
         for (size_t p = first; p < last; ++p)
             if (!page_users[p]) return false;
+#ifndef _WIN32
+        if (by_fault) {
+            bool ok = true;
+            each_run(
+                first, last, [&](size_t p) { return is_physically_armed(p); },
+                [&](size_t begin, size_t end) { ok &= faults->open(begin, end); });
+            return ok;
+        }
+#endif
 #ifdef __linux__
         ++texture_epoch;
         if (sync_mode) {
@@ -2251,14 +2368,18 @@ public:
     }
     uint64_t current_epoch() const { return generation; }
     uint64_t scan_count() const { return scans; }
+    // Whether each write to a watched page faults, so that looking for written pages takes no scan.
     bool is_sync_mode() const {
 #ifdef __linux__
-        return sync_mode;
+        return sync_mode || by_fault;
 #else
-        return false;
+        return by_fault;
 #endif
     }
     uint64_t sync_fault_count() const {
+#ifndef _WIN32
+        if (by_fault) return faults ? faults->fault_count() : 0;
+#endif
 #ifdef __linux__
         return sync_faults.load(std::memory_order_acquire);
 #else
@@ -2303,15 +2424,21 @@ public:
         return last;
     }
 
+    void invalidate_texture_checks() {
 #ifdef __linux__
-    void invalidate_texture_checks() { ++texture_epoch; }
+        ++texture_epoch;
+#endif
+    }
 
+#ifndef _WIN32
     // One read-only probe covers nearby textures. A dirty bit still needs the
     // exact rearming scan. A clean bit never supersedes another watch's epoch.
-    bool texture_pages_clean(TextureSpan span, uint64_t submission, uint64_t wait_epoch = 0) {
-        if (!submission || pagemap < 0 || !span.size) return false;
+    bool texture_pages_clean(TextureSpan span, uint64_t submission, [[maybe_unused]] uint64_t wait_epoch = 0) {
+        if (!submission || !is_available() || !span.size) return false;
         if (range_has_hot_disarmed(span)) return false;
         const size_t first = span.addr / kBlockBytes, last = (uint64_t(span.addr) + span.size - 1) / kBlockBytes;
+        if (by_fault) return faults && faults->clean(first, last + 1);
+#ifdef __linux__
         if (sync_mode) {
             if (last + 1 > page_users.size()) return false;
             if (has_broken_in_range(first, last + 1)) return false;
@@ -2355,12 +2482,15 @@ public:
             const auto mask = (~uint64_t{} << g_first) & (~uint64_t{} >> (63 - g_last));
             if (entry.dirty & mask) return false;
         }
+#endif
         return true;
     }
 
     // A read-only query can span gaps without rearming unrelated write watches.
-    bool pages_clean(uint32_t first, uint64_t last, bool require_tracking = false) {
-        if (pagemap < 0 || last <= first) return false;
+    bool pages_clean(uint32_t first, uint64_t last, [[maybe_unused]] bool require_tracking = false) {
+        if (!is_available() || last <= first) return false;
+        if (by_fault) return faults && faults->clean(first / kBlockBytes, (last + kBlockBytes - 1) / kBlockBytes);
+#ifdef __linux__
         if (sync_mode) {
             const size_t first_p = first / kBlockBytes;
             const size_t last_p = (last + kBlockBytes - 1) / kBlockBytes;
@@ -2425,10 +2555,13 @@ public:
         scan.return_mask = PAGE_IS_WRITTEN;
         ++scans;
         return do_ioctl_retry(pagemap, PAGEMAP_SCAN, &scan) == 0 && scan.walk_end == scan.end;
+#else
+        return false;
+#endif
     }
 
     bool texture_clean(TextureSpan image, TextureSpan mips, const std::array<uint64_t, 2> &seen) {
-        if (pagemap < 0) return false;
+        if (!is_available()) return false;
         if (range_has_hot_disarmed(image) || (mips.size && range_has_hot_disarmed(mips))) return false;
         auto pages = [&](TextureSpan span) {
             return std::pair{page_number(page_start(span.addr)), page_number(page_end(span.addr, span.size))};
@@ -2445,13 +2578,15 @@ public:
         if (begin <= last && first <= end) return clean(std::min(first, begin), std::max(last, end));
         return clean(first, last) && clean(begin, end);
     }
+#endif
 
     Dirty written(TextureSpan span, uint64_t *seen = nullptr, bool *scan_ok = nullptr) {
         return written_impl(span, seen, scan_ok, true);
     }
 
 private:
-    Dirty written_impl(TextureSpan span, uint64_t *seen, bool *scan_ok, bool count_faults) {
+#ifdef __linux__
+    Dirty written_uffd(TextureSpan span, uint64_t *seen, bool *scan_ok, bool count_faults) {
         auto [addr, size] = span;
         if (scan_ok) *scan_ok = false;
         if (pagemap < 0 || !size || uint64_t(addr) + size > (1ull << 32)) return Dirty::Image;
@@ -2536,106 +2671,60 @@ private:
         return dirty;
     }
 
-public:
-#else
-    void invalidate_texture_checks() {}
-    Dirty written(TextureSpan span, uint64_t *seen = nullptr, bool *scan_ok = nullptr) {
-        return written_impl(span, seen, scan_ok, true);
-    }
+#endif
 
-private:
     Dirty written_impl(TextureSpan span, uint64_t *seen, bool *scan_ok, bool count_faults) {
+#ifdef __linux__
+        if (!by_fault) return written_uffd(span, seen, scan_ok, count_faults);
+#endif
         auto [addr, size] = span;
         if (scan_ok) *scan_ok = false;
         if (!is_available() || !size || uint64_t(addr) + size > (1ull << 32)) return Dirty::Image;
         const uint64_t start = page_start(addr), end = page_end(addr, size);
-        ++scans;
-        if (!platform::take_written_pages((void *)start, end - start, found)) return Dirty::Image;
+        const size_t first = page_number(start), last = page_number(end);
+        // Hot pages are open, so they may have been written at any time.
+        bool hot = false;
+        if (by_fault) {
+            if (last > page_users.size()) return Dirty::Image;
+            for (size_t p = first; p < last; ++p) {
+                if (!page_users[p]) return Dirty::Image;
+                hot |= !is_physically_armed(p);
+            }
+        } else ++scans;
+        if (!take_written(first, last)) return Dirty::Image;
         Dirty dirty = Dirty::Clean;
         const auto middle = span.interior();
         const uint64_t inner_start = uint64_t(guest_base()) + middle.addr, inner_end = inner_start + middle.size;
-        if (!found.empty()) ++generation;
-        for (uint64_t page : found) {
-            if (const auto index = page_number(page); index < page_write.size())
-                record_write(index, index + 1, count_faults);
+        const auto mark_dirty = [&](uint64_t page) {
             if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
             else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
+        };
+        if (hot)
+            for (size_t p = first; p < last; ++p)
+                if (!is_physically_armed(p)) mark_dirty(uint64_t(guest_base()) + p * kBlockBytes);
+        if (!found.empty()) ++generation;
+        for (size_t i = 0; i < found.size();) {
+            const size_t begin = i++;
+            while (i < found.size() && found[i] == found[i - 1] + kBlockBytes) ++i;
+            const size_t from = page_number(found[begin]), to = std::min(from + i - begin, page_write.size());
+            if (from < to) record_write(from, to, count_faults);
         }
+        for (uint64_t page : found) mark_dirty(page);
         if (seen && *seen < generation) {
-            const auto last = page_number(end);
-            auto index = page_number(start);
-            while (dirty != Dirty::Image && (index = next_written_page(index, last, *seen)) < last) {
-                const auto page = uint64_t(guest_base()) + index++ * kBlockBytes;
-                if (page < inner_end && inner_start < page + kBlockBytes) dirty = Dirty::Image;
-                else if (dirty == Dirty::Clean) dirty = Dirty::Edges;
-            }
+            auto index = first;
+            while (dirty != Dirty::Image && (index = next_written_page(index, last, *seen)) < last)
+                mark_dirty(uint64_t(guest_base()) + index++ * kBlockBytes);
             *seen = generation;
         }
         if (scan_ok) *scan_ok = true;
         return dirty;
     }
-
-public:
-#endif
 };
-#else
-class WriteTracker {
-    GuestPageTable *table;
-    uint64_t generation{};
-    std::atomic<uint64_t> current_frame{1};
-
-public:
-    enum class Dirty { Clean, Edges, Image };
-    enum class WatchKind : uint8_t { Other, Target, DisplayList, StaticGeom, Texture };
-    using IoctlFn = int (*)(int, unsigned long, void *);
-    void set_test_ioctl(IoctlFn) {}
-    void invalidate_texture_checks() {}
-    explicit WriteTracker(uint8_t * = nullptr, GuestPageTable *table = nullptr) : table(table) {}
-    void publish(TextureSpan span);
-    void set_frame(uint64_t f) { current_frame.store(f ? f : 1, std::memory_order_relaxed); }
-    uint64_t frame() const { return current_frame.load(std::memory_order_relaxed); }
-    bool is_page_broken(size_t) const { return false; }
-    bool is_hot_disarmed(size_t) const { return false; }
-    bool range_has_hot_disarmed(TextureSpan) const { return false; }
-    void take_dl_fault_pages(std::vector<uint32_t> &out) { out.clear(); }
-    void reset_hot_pages(TextureSpan) {}
-    void finish_rewind() {}
-    void observe_static_pages(size_t, size_t, bool) {}
-    bool rearm_static_pages(TextureSpan) { return false; }
-    uint64_t static_rearm_count() const { return 0; }
-    bool is_available() const { return false; }
-    bool refresh_tracked_pages(std::span<const GuestPageTable::PageRange>) { return false; }
-    bool sync_tracked_static_pages() { return false; }
-    void close() {}
-    bool track(TextureSpan, uint64_t * = nullptr, WatchKind = WatchKind::Other) { return false; }
-    bool track_page(uint32_t, WatchKind, uint64_t * = nullptr) { return false; }
-    void untrack(TextureSpan, WatchKind = WatchKind::Other) {}
-    void untrack_page(uint32_t, WatchKind) {}
-    bool unprotect(TextureSpan) { return false; }
-    uint64_t page_epoch(uint32_t) const { return 0; }
-    uint64_t observed_page_epoch(uint32_t) const { return 0; }
-    uint64_t current_epoch() const { return generation; }
-    uint64_t scan_count() const { return 0; }
-    bool is_sync_mode() const { return false; }
-    uint64_t sync_fault_count() const { return 0; }
-    uint64_t fault_around_pages() const { return 0; }
-    size_t hot_async_page_count() const { return 0; }
-    std::span<uint8_t> baseline_pages() { return {}; }
-    size_t next_written_page(size_t, size_t last, uint64_t) const { return last; }
-    size_t next_written_or_hot_page(size_t, size_t last, uint64_t) const { return last; }
-    Dirty written(TextureSpan, uint64_t * = nullptr, bool *scan_ok = nullptr) {
-        if (scan_ok) *scan_ok = false;
-        return Dirty::Image;
-    }
-};
-#endif
 
 // Explicit publications and hardware scans must advance the same clock.
 inline void WriteTracker::publish(TextureSpan span) {
     if (!table || !span.size) return;
-#ifdef __linux__
     invalidate_texture_checks();
-#endif
     const uint64_t end = uint64_t(span.addr) + span.size;
     table->mark_dirty_pages(span.addr / kBlockBytes, (end + kBlockBytes - 1) / kBlockBytes, ++generation, true);
 }
@@ -2652,7 +2741,7 @@ struct DisplayListTracker {
 
 inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base, TextureSpan mips,
                                           std::array<uint64_t, 2> &seen) {
-#ifdef __linux__
+#ifndef _WIN32
     if (writes.texture_clean(base, mips, seen)) {
         seen[0] = writes.current_epoch();
         if (mips.size) seen[1] = seen[0];
@@ -2664,7 +2753,6 @@ inline WriteTracker::Dirty texture_writes(WriteTracker &writes, TextureSpan base
     return dirty;
 }
 
-#if defined(__linux__) || defined(_WIN32)
 // Sorted, disjoint page ranges. A read-only walk can include unarmed gaps and
 // other consumers' watches. Only rearm the intersections with this snapshot.
 inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::PageRange> ranges) {
@@ -2678,6 +2766,10 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
             first += size;
         }
     };
+    if (by_fault) {
+        for (auto [first, last] : ranges) refresh(first, last);
+        return ok;
+    }
 #ifdef __linux__
     if (sync_mode) {
         if (ranges.empty()) return true;
@@ -2786,6 +2878,5 @@ inline bool WriteTracker::refresh_tracked_pages(std::span<const GuestPageTable::
 inline bool WriteTracker::sync_tracked_static_pages() {
     return is_available() && table && refresh_tracked_pages(table->tracked_static_ranges());
 }
-#endif
 
 }

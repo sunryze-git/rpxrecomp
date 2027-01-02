@@ -594,7 +594,7 @@ Checks shader ABI reflection, raster readbacks, descriptor lifetimes and both sc
 - The title cases cover the Menu plaza and grid, the root splash and the HOME applets.
 - Set `VK_DRIVER_FILES` to one ICD manifest to test a particular driver.
 - CI runs this suite on lavapipe. In a container, allow `userfaultfd`: a default seccomp profile blocks it,
-  and the cases that need write tracking then fail.
+  and the cases then run with the `mprotect` tracker instead of the default one.
 
 ### Translator output check
 

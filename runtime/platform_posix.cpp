@@ -1,5 +1,6 @@
 // The platform layer on Linux.
 #ifndef _WIN32
+#include "fault_watch.h"
 #include "platform.h"
 #include <csignal>
 #include <cstdio>
@@ -48,10 +49,15 @@ uint8_t *map(uint64_t size) {
 bool commit(void *at, uint64_t size) {
     static const uint64_t page_size = sysconf(_SC_PAGESIZE);
     const PageRange pages = covering_pages((uint64_t)at, size, page_size);
-    return mprotect((void *)pages.begin, pages.end - pages.begin, PROT_READ | PROT_WRITE) == 0;
+    return fault_watch::Space::opening(pages.begin, pages.end, [&] {
+        return mprotect((void *)pages.begin, pages.end - pages.begin, PROT_READ | PROT_WRITE) == 0;
+    });
 }
 
-void unmap(void *at, uint64_t size) { munmap(at, size); }
+void unmap(void *at, uint64_t size) {
+    fault_watch::forget((uint64_t)at, (uint64_t)at + size);
+    munmap(at, size);
+}
 
 bool read_memory(const void *at, void *out, size_t size) {
     iovec local{out, size}, remote{const_cast<void *>(at), size};

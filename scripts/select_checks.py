@@ -49,7 +49,7 @@ for target, names in {
     "session titles ui_logs window",
     "check-units": "audio bsp clock coreinit crash crypto gamepad geometry ios iosu isolation kernel logs nand "
     "net process title_rules ucdb",
-    "check-latte": "latte latte_capture latte_tcl",
+    "check-latte": "latte latte_capture latte_tcl write_tracker",
     "check-vulkan": "gx2_shader_abi gx2_vk_bindings gx2_vk_display gx2_vk_scan latte_cache latte_gpu",
 }.items():
     TESTS.update({f"tests/{name}_test.cpp": target for name in names.split()})

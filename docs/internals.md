@@ -350,7 +350,7 @@ On aarch64 Linux:
 | Need | Linux | Windows |
 |---|---|---|
 | Guest memory at fixed addresses | `mmap` with `MAP_FIXED_NOREPLACE`, `MAP_NORESERVE`, `mprotect` to commit | `VirtualAlloc` reserve, committed on first touch |
-| Texture write tracking | `userfaultfd` | `GetWriteWatch` |
+| Texture write tracking | `userfaultfd`, else `mprotect` and a `SIGSEGV` handler | `GetWriteWatch` |
 | Reading memory that may be unmapped (crash reports) | `process_vm_readv` | `ReadProcessMemory` |
 | Bundles and IOSU | `dlopen` of `.so`, symbols from the executable | `LoadLibrary` of `.dll`, linked against `cafe.exe`'s import library |
 | Naming a host address | `dladdr` | module from `GetModuleHandleEx`, executable exports matched by unwind entry |
@@ -365,6 +365,10 @@ On aarch64 Linux:
 | Timed waits | condition variables on `CLOCK_MONOTONIC` | winpthreads' relative timed wait |
 | Crash reports | signal handlers on an alternate stack, `SIGQUIT` for a dump | unhandled exception filter, `SIGABRT`, `Ctrl+Break` for a dump |
 
+The `mprotect` tracker (`runtime/fault_watch.h`) needs only POSIX and takes host pages larger than 4 KiB. On Linux it
+steps in where `userfaultfd` is missing or refused, or with `RECOMP_WRITE_TRACKER=mprotect`. Faults that it did not
+cause go on to the crash handler, which has to be installed first.
+
 Verified faults in direct translated guest execution are reported as guest crashes and can end a guest session while Cafe continues. Faults in
 host code or unsafe native callbacks still end Cafe after writing a host crash report. See [guest isolation](runtime.md#isolation).
 
@@ -376,7 +380,7 @@ host code or unsafe native callbacks still end Cafe after writing a host crash r
 - **`setjmp`.** It takes a null frame (`runtime/ppc.h`), so `longjmp` does not unwind through SEH, like `_longjmp` on Linux.
 - **Bundles and IOSU images.** They are COFF. Only `recomp_bundle`, the CPU level (`recomp_x86_level` or `recomp_arm64_level`) and `iosu_bundle` are exported.
 - **`-march`.** It defaults to `x86-64`, since the level probe cannot run a Windows program on the build host.
-- **Texture invalidation.** It asks the write watch of guest memory (`MEM_WRITE_WATCH`) which pages were written. Without `userfaultfd` or the write watch, every texture range counts as written each time it is checked, which is correct but slower.
+- **Texture invalidation.** It asks the write watch of guest memory (`MEM_WRITE_WATCH`) which pages were written. If a range cannot be watched, it counts as written each time it is checked, which is correct but slower.
 - **Sockets.** `runtime/net_host.h` maps the socket calls to Winsock. What it cannot match:
   - `SO_RCVLOWAT` and `SO_SNDLOWAT` do not exist. Setting `SO_RCVLOWAT` or reading either fails with "no such option".
   - Bytes waiting to be sent are counted only in the extended TCP statistics, which take administrator rights to turn on, so `SO_TXDATA` reads as 0.

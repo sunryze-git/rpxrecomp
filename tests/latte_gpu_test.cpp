@@ -19212,6 +19212,8 @@ void geometry_cooldown() {
     static std::thread writer;
     for (auto edit : {Edit::Before, Edit::DuringOther, Edit::DuringInvalidate, Edit::DuringGuestChanged, Edit::After,
                       Edit::BeforeIoctl, Edit::AfterIoctl}) {
+        // Only userfaultfd is reached through ioctl.
+        if (writes.uses_mprotect() && (edit == Edit::BeforeIoctl || edit == Edit::AfterIoctl)) continue;
         const uint32_t base = allocate(4);
         const GeometryKey first{base + 0x100, 0x1800}, second{base + 0x80, 0x3000};
         // For AfterIoctl, write to page 0 outside first's range so the concurrent writer faults on the
@@ -19353,7 +19355,7 @@ void geometry_cooldown() {
 
 #ifdef __linux__
     // 6. A failed protection leaves the page hot and waits longer before the next try.
-    {
+    if (!writes.uses_mprotect()) {
         const uint32_t base = allocate(3);
         const GeometryKey key{base + 0x40, 0x2F00};
         resources.begin_batch();
@@ -19376,7 +19378,7 @@ void geometry_cooldown() {
     }
 
     // 7. A buffer whose watch could not be set up is hashed every time.
-    {
+    if (!writes.uses_mprotect()) {
         const uint32_t base = allocate(1);
         const GeometryKey key{base + 0x40, 0x200};
         cooldown_hook = {uint64_t(MEM(base)), uint64_t(MEM(base)) + kPage, true, false, false, 0, 0, nullptr, nullptr};
@@ -19397,7 +19399,7 @@ void geometry_cooldown() {
     // 8. Partial protection plus failed rollback must keep fault resolution alive, fail Target
     // acquisition (including after hot recovery attempts and untrack on a persistent slab), and
     // recover cleanly once ioctls work again.
-    {
+    if (!writes.uses_mprotect()) {
         const uint32_t base = allocate(2);
         const GeometryKey key{base + 0x40, kPage + 0x200};
         resources.begin_batch();
@@ -19442,7 +19444,7 @@ void geometry_cooldown() {
         assert(writes.track({base, 2 * kPage}, &target_seen, gx2::WriteTracker::WatchKind::StaticGeom));
     }
     // 8b. A static-only page left kBrokenSyncArmed by failed protect + rollback recovers on its next cooldown retry.
-    {
+    if (!writes.uses_mprotect()) {
         const uint32_t base = allocate(1);
         const GeometryKey key{base + 0x40, 0x200};
         resources.begin_batch();
@@ -19707,6 +19709,10 @@ void tiered_sync_uffd() {
         gx2::WriteTracker tracker(ram, &pages);
         if (!tracker.is_available()) {
             std::puts("tiered-sync-uffd: write tracking unavailable");
+            return;
+        }
+        if (tracker.uses_mprotect()) {
+            std::puts("tiered-sync-uffd: userfaultfd unavailable");
             return;
         }
         if (expect_async) {
