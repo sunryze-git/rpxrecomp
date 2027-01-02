@@ -57,6 +57,7 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `src/compiler.rs` | Build PowerPC title directories, standalone programs and IOSU bundles from Rust |
 | `src/platform.rs` | Choose installed games, update overlays, mods and build destinations |
 | `platform/` | Share the title catalog, settings, storage jobs, mod management and shader cache between clients |
+| `ui/` | Cafe's window and Qt interface. `cafe_ui.cpp` starts it |
 | `src/rpx.rs` | Loads the RPX: inflates sections, reads imports, applies relocations |
 | `src/analysis.rs` | Finds functions and jump tables |
 | `src/ppc.rs` | Decodes instructions |
@@ -70,30 +71,145 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 
 ### Runtime
 
-| Path | Does |
-|---|---|
-| `runtime/frontend.h`, `runtime/title_source.h` | Describe the callbacks between Cafe and the runtime, and the inventory of titles and bundles |
-| `ui/cafe_ui.cpp` | Start Cafe and its Qt event loop |
-| `runtime/ppc.h` | Guest CPU state and the helpers the generated code calls |
-| `runtime/arm.h` | The same for IOSU code |
-| `runtime/iosu_abi.h` | Describes the IOSU bundle's tables |
-| `runtime/*.cpp` | The host runtime, split as in the next table |
-| `runtime/platform.h` | What the runtime needs from the host OS. Implemented by `runtime/platform_posix.cpp` (Linux) and `runtime/platform_win32.cpp` (Windows). See [Host platforms](#host-platforms) |
+`runtime/` holds the host program. The start of a name says what a file belongs to:
 
-Parts of `runtime/*.cpp`:
+| Prefix | Belongs to |
+|---|---|
+| `latte_` | The console GPU's command stream |
+| `gx2_`, `gx2_vk_` | The renderer. `gx2_vk_` marks its Vulkan part |
+| `hle_` | Cafe OS library functions written for the host |
+| `ios_` | IOSU devices written for the host |
+| `iosu` | The recompiled IOSU processes |
+| `display`, `pad_` | The window's pictures and its input |
+
+`.*` below stands for the `.h` and `.cpp` files of that name.
+
+#### Recompiled code and builds
 
 | File | Does |
 |---|---|
-| `gx2.cpp` | Owner of the renderer |
-| `gx2_surface.cpp` | Surface layout and untiling |
-| `gx2_shader.cpp` | Shader translator |
-| `gx2_vk_renderer.cpp` | Vulkan renderer |
-| `gx2_vk_host.cpp` | Vulkan session, Cafe callbacks and headless display loop |
-| `audio.cpp` | Audio |
-| `input.cpp` | Input |
+| `ppc.h`, `ppc_support.cpp` | Guest CPU state, and the helpers that recompiled code calls |
 | `ppc_interpreter.cpp` | Runs the code a title generates ([generated code](#generated-code)) |
+| `recomp_abi.h` | The tables in a program bundle |
+| `recomp_mod_abi.h` | The interface of native mods |
+| `arm.h`, `iosu_abi.h` | CPU state for IOSU code, and the tables in an IOSU bundle |
+| `bundle_status.h` | Finds bundles and checks whether this host can load them |
+| `rpx_source.*` | Finds the original RPX and RPL files of a bundle |
+| `recomp.mk`, `iosu.mk` | Compile a program bundle and the IOSU bundle |
+| `host.mk`, `target.mk`, `march.mk` | Build the host program, and choose the target and CPU level |
+| `texel-shaders.mk` | Compiles the texel kernels during the build |
+| `bundle_build.py`, `object_cache.py` | Run a bundle's build and reuse objects from earlier ones |
 
-The rest of `runtime/*.cpp` covers guest memory, threads, heaps, the filesystem and the implemented library functions. By default, the runtime logs each missing import once.
+#### Process, memory and diagnostics
+
+| File | Does |
+|---|---|
+| `core.cpp` | Process startup, guest memory and import binding |
+| `runtime.h` | Declarations shared by the host's library functions |
+| `platform.h`, `platform_posix.cpp`, `platform_win32.cpp` | What the runtime needs from Linux and Windows ([host platforms](#host-platforms)) |
+| `package.h` | Where an installed Cafe finds its files |
+| `isolation.*`, `title_rules.*` | Restrict what a title can reach on the host |
+| `mods.*` | Finds mods, applies their data patches and passes them input |
+| `clock.h` | The optional frame-locked guest clock |
+| `host_cores.h`, `host_workers.h`, `keep_awake.h` | Place busy threads, split loops and avoid slow clocks |
+| `inline_vector.h` | A vector that keeps its first elements in place |
+| `crash.cpp`, `guest_fault.h` | Crash reports, and recovery from faults in guest code |
+| `import_trace.h`, `frame_timeline.h`, `logs.cpp` | Record imports, measure thread time and write the console's logs |
+
+#### Kernel, threads and coreinit
+
+| File | Does |
+|---|---|
+| `kernel.*` | Processes, the foreground and the PowerPC kernel's system calls |
+| `contexts.cpp` | Switches contexts for the recompiled coreinit |
+| `threads.cpp` | Guest threads and synchronization |
+| `memory.cpp` | Heaps |
+| `coreinit.cpp`, `coreinit_proc.cpp` | Logging, time, caches and process functions |
+| `coreinit_host.cpp` | Host functions that replace parts of the recompiled coreinit |
+| `hle_coreinit.cpp`, `hle_libc.cpp`, `hle_mptask.cpp`, `hle_osinfo.cpp` | The rest of coreinit, its C library state, multiprocessor tasks and boot state |
+
+#### Other Cafe OS libraries
+
+| File | Does |
+|---|---|
+| `audio.cpp` | Sound mixing and output |
+| `avm.*` | TV output settings and scan buffers |
+| `h264.cpp` | H.264 video decoding |
+| `input.cpp` | GamePad input for titles |
+| `services.cpp` | Wii mode, amiibo, launch arguments and settings |
+| `swkbd.*` | Typing from the host into the software keyboard |
+| `hle_drc.cpp`, `hle_wpad.cpp` | GamePad hardware services, and Wii Remotes that are never connected |
+| `hle_mcp.cpp`, `hle_misc.cpp` | Installed titles and system information, and the list of system apps |
+| `hle_netsvc.cpp`, `hle_sock.cpp` | The connection library (`nn_ac`), and offline network libraries for titles that do not recompile the originals |
+
+#### Storage and settings
+
+| File | Does |
+|---|---|
+| `nand.*` | The virtual NAND and its mounts |
+| `fs.*` | coreinit's filesystem client |
+| `ucdb.*` | The system settings (UC) |
+
+#### IOSU and network
+
+| File | Does |
+|---|---|
+| `iosu.*`, `iosu_kernel.h`, `iosu_ipc.cpp` | Run the recompiled IOSU processes, with their kernel calls and messages |
+| `ios.*` | Calls from the PowerPC side to IOSU |
+| `ios_startup.cpp` | Startup state of processes missing from the IOSU bundle |
+| `ios_fsa.cpp`, `ios_crypto.cpp`, `ios_bsp.cpp` | The filesystem, cryptography and board devices |
+| `ios_socket.cpp`, `ios_nssl.cpp`, `ios_ncl.cpp` | Sockets, TLS and network settings |
+| `net.h`, `net_host.h` | What the network files share, and the host's sockets |
+| `ios_ccr.cpp`, `ios_offline.cpp`, `ios_nodev.cpp` | GamePad radio commands, services that stay offline, and hardware that is missing |
+
+#### GPU commands
+
+| File | Does |
+|---|---|
+| `latte_tcl.cpp` | Receives GPU work from the recompiled driver and runs it on its own thread |
+| `latte_cp.*` | The command processor |
+| `latte_pipe.h` | Where each core's writes to the GPU go |
+| `latte_render.*` | Turns GPU registers into renderer state for each draw |
+| `latte_indices.h`, `latte_formats.h` | Index expansion and packed formats |
+| `latte_capture.*`, `latte_replay.*` | [Record and replay](graphics.md#capture-and-replay) GPU work |
+| `latte_stats.h` | Counts unsupported features |
+
+#### Renderer
+
+| File | Does |
+|---|---|
+| `gx2.*` | Owns the renderer, and defines its state |
+| `gx2_fetch.h`, `gx2_surface.cpp` | Read vertex layouts, and lay out and untile surfaces |
+| `gx2_page_table.h`, `gx2_texture_tracker.h`, `gx2_hash.h` | Know which guest pages are in use and which have changed |
+| `gx2_flat_map.h`, `gx2_frame_arena.h`, `render_lock.h` | Containers, memory and the lock used for each draw |
+| `gx2_shader.*` | Reads the console's shaders and translates them to GLSL |
+| `gx2_shader_spv.h` | Translates them to SPIR-V directly |
+| `gx2_shader_abi.h`, `gx2_shader_vk.cpp` | What shaders and renderer agree on, and shader compilation |
+| `shader_files.*`, `gx2_vk_prepare.cpp`, `gx2_vk_prepared.*` | Find a title's shaders in its files, compile them in advance and store the result |
+| `gx2_vk_renderer.cpp` | Connects the command stream to the Vulkan renderer |
+| `gx2_vk_raster.*` | Draws |
+| `gx2_vk_resources.*` | Textures, render targets and buffers, and their copies in guest memory |
+| `gx2_vk_recorder.*`, `gx2_vk_plan.h` | Record, order and submit Vulkan commands, uploads and readbacks |
+| `gx2_vk_pipeline.*`, `gx2_vk_prewarm.*` | Pipelines, and the disk cache that rebuilds them at the next start |
+| `gx2_vk_bindings.*` | Descriptors |
+| `gx2_vk_device.*`, `gx2_vk_vma.cpp` | The Vulkan device and its memory |
+| `gx2_vk_texel.*`, `gx2_vk_texel_shaders.h`, `gx2_vk_bc.*` | Compute kernels that convert guest texels and decode BC textures |
+| `gx2_vk_scale.*`, `gx2_vk_filter.*` | Internal resolution, and filters for the shown picture |
+| `gx2_vk_debug.*`, `gx2_frame_stats.h`, `performance.h` | Debug views and measurements |
+
+#### Window and input
+
+| File | Does |
+|---|---|
+| `frontend.h`, `title_source.h` | The callbacks between Cafe and the runtime, and the list of titles and bundles |
+| `gx2_vk_host.cpp` | The Vulkan session, Cafe's callbacks and the display loop without a window |
+| `display.h`, `display_selection.h`, `display_geometry.h` | Which frames the window shows, and where |
+| `gx2_vk_display.*`, `gx2_vk_scan.*` | Hand finished frames to the window |
+| `display_controls.h`, `display_gamepad.h` | Keyboard, mouse and controllers as GamePad input |
+| `pad_input.h`, `pad_profile.h`, `pad_setup.h` | GamePad samples, settings for each controller, and setup of unknown controllers |
+| `pad_script.h`, `input_recording.h` | Scripted and recorded input |
+
+By default, the runtime logs each missing import once.
 Filesystem calls that return a status report an unsupported command. Other missing imports return 0.
 Set `RECOMP_FAIL_ON_UNIMPLEMENTED=1` to abort on the first missing import. See [known limits](limits.md).
 

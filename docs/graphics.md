@@ -573,6 +573,11 @@ prints each frame and pass, then the mean and the spread (highest pass minus low
   is uniform. Targets that share memory start with the same bytes.
 - The HOME overlay taking the GPU during a capture is not supported. An occlusion query that is open
   when the capture starts may not replay.
+- A draw that depends on an occlusion result, without waiting for it, can be decided differently in a replay. The
+  replay then stops with a wrong number of draws.
+- The images on screen when the capture starts are drawn again from their targets. If the title had already drawn
+  over one without showing it, the replay shows the new content until the next flip. If the last image that an
+  output asked for could not be shown, the replay starts that output empty.
 
 ## Tests
 
