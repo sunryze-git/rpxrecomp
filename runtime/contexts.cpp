@@ -34,6 +34,7 @@
 #include <vector>
 #ifdef PPC_FIBERS
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
 
@@ -274,19 +275,22 @@ Vehicle *self(const char *what) {
 void forget_jumps(Vehicle *v, uintptr_t below) { ppc_forget_jumps(&v->ctx, below); }
 
 #ifdef PPC_FIBERS
-static_assert(sizeof(jmp_buf) >= 70);
-
 bool fibers_enabled() {
     const char *mode = getenv("RECOMP_FIBERS");
     if (mode && strcmp(mode, "0") == 0) return false;
     unsigned long features = 0;
+#if defined(__x86_64__)
     // ARCH_SHSTK_STATUS. Older kernels without shadow stacks return EINVAL.
     if (::syscall(SYS_arch_prctl, 0x5005, &features) != 0) return errno == EINVAL;
+#else
+    // PR_GET_SHADOW_STACK_STATUS. Kernels and CPUs without shadow stacks return EINVAL.
+    if (prctl(74, &features, 0, 0, 0) != 0) return errno == EINVAL;
+#endif
     return !(features & 1);
 }
 
 [[noreturn]] void return_to_carrier(jmp_buf *point) {
-    __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(point) : "memory");
+    ppc_fiber_modes(point);
     ppc_fiber_restore(point);
 }
 
@@ -296,12 +300,23 @@ bool fibers_enabled() {
     return_to_carrier(&core.dispatch);
 }
 
+#if defined(__x86_64__)
 [[noreturn]] __attribute__((naked)) void enter_stack(void *, Vehicle *, void (*)(Vehicle *)) {
     // Terminate both frame-pointer and DWARF walks inside the mapping. There
     // is no caller on this stack, even when the crash reporter unwinds it.
     __asm__("mov %rdi,%rsp; xor %ebp,%ebp; push %rbp; push %rbp;"
             "mov %rsi,%rdi; call *%rdx; ud2");
 }
+#else
+[[noreturn]] void enter_stack(void *top, Vehicle *v, void (*entry)(Vehicle *)) {
+    // A return address and a frame of 0 end both walks there too. A branch through x16 may enter a function
+    // where branch targets are checked.
+    register void *x16 __asm__("x16") = (void *)entry;
+    register Vehicle *x0 __asm__("x0") = v;
+    __asm__ volatile("mov sp, %1; mov x29, xzr; mov x30, xzr; br %0" : : "r"(x16), "r"(top), "r"(x0) : "memory");
+    __builtin_unreachable();
+}
+#endif
 
 [[noreturn]] void activate(Vehicle *v) {
     tls_vehicle = v;

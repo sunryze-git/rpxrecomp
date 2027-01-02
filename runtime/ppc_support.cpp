@@ -29,8 +29,25 @@ __asm__(".text\n.globl ppc_save_jump\n.type ppc_save_jump, @function\nppc_save_j
         "cmpq $0, 720(%rdi)\n mov %rsi, %rdi\n je 1f\n" PPC_FIBER_SAVE "\n1: jmp _setjmp@PLT\n"
         ".size ppc_save_jump, .-ppc_save_jump\n");
 #elif defined(__aarch64__)
-__asm__(".text\n.globl ppc_save_jump\n.type ppc_save_jump, %function\nppc_save_jump:\n hint #34\n"
-        "mov x0, x1\n b _setjmp\n.size ppc_save_jump, .-ppc_save_jump\n");
+#ifdef PPC_FIBERS
+static_assert(offsetof(PPCContext, fiber) == 720);
+// Returning through x30 needs no landing pad where branch targets are checked.
+__asm__(".text\n.globl ppc_fiber_save\n.type ppc_fiber_save, %function\nppc_fiber_save:\n hint #34\n"
+        "stp x19, x20, [x0]\n stp x21, x22, [x0, #16]\n stp x23, x24, [x0, #32]\n stp x25, x26, [x0, #48]\n"
+        "stp x27, x28, [x0, #64]\n stp x29, x30, [x0, #80]\n mov x9, sp\n str x9, [x0, #96]\n"
+        "stp d8, d9, [x0, #104]\n stp d10, d11, [x0, #120]\n stp d12, d13, [x0, #136]\n stp d14, d15, [x0, #152]\n"
+        "mrs x9, fpcr\n str x9, [x0, #168]\n mov w0, #0\n ret\n.size ppc_fiber_save, .-ppc_fiber_save\n"
+        ".globl ppc_fiber_restore\n.type ppc_fiber_restore, %function\nppc_fiber_restore:\n hint #34\n"
+        "ldp x19, x20, [x0]\n ldp x21, x22, [x0, #16]\n ldp x23, x24, [x0, #32]\n ldp x25, x26, [x0, #48]\n"
+        "ldp x27, x28, [x0, #64]\n ldp x29, x30, [x0, #80]\n ldr x9, [x0, #96]\n"
+        "ldp d8, d9, [x0, #104]\n ldp d10, d11, [x0, #120]\n ldp d12, d13, [x0, #136]\n ldp d14, d15, [x0, #152]\n"
+        "mov sp, x9\n mov w0, #1\n ret\n.size ppc_fiber_restore, .-ppc_fiber_restore\n");
+#define SAVE_FIBER "ldr x9, [x0, #720]\n mov x0, x1\n cbnz x9, ppc_fiber_save\n"
+#else
+#define SAVE_FIBER "mov x0, x1\n"
+#endif
+__asm__(".text\n.globl ppc_save_jump\n.type ppc_save_jump, %function\nppc_save_jump:\n hint #34\n" SAVE_FIBER
+        "b _setjmp\n.size ppc_save_jump, .-ppc_save_jump\n");
 #else
 #error "ppc_save_jump needs a version for this architecture"
 #endif

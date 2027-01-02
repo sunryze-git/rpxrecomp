@@ -855,7 +855,9 @@ static void set_pausers(uint32_t clear, uint32_t set) {
 void guest_set_paused(bool paused) { set_pausers(kPausedByMenu, paused ? kPausedByMenu : 0); }
 void guest_set_held(bool held) { set_pausers(kPausedByKernel, held ? kPausedByKernel : 0); }
 
-void sched_enter() {
+// A host function that calls guest code between these can go on to another carrier. On ARM64 the compiler keeps the
+// address of a thread-local variable in a register, so it must not see into them.
+CARRIER_ACCESS void sched_enter() {
     pthread_mutex_lock(&g_lock);
     tls_holds_g_lock = true;
     stop_if_exiting();
@@ -867,17 +869,17 @@ void sched_enter() {
     }
     yield_to_interrupt();
 }
-void sched_leave() {
+CARRIER_ACCESS void sched_leave() {
     tls_holds_g_lock = false;
     pthread_mutex_unlock(&g_lock);
 }
-bool sched_unlock_raw() {
+CARRIER_ACCESS bool sched_unlock_raw() {
     if (!tls_holds_g_lock) return false;
     tls_holds_g_lock = false;
     pthread_mutex_unlock(&g_lock);
     return true;
 }
-void sched_relock_raw(bool was_locked) {
+CARRIER_ACCESS void sched_relock_raw(bool was_locked) {
     if (!was_locked) return;
     pthread_mutex_lock(&g_lock);
     tls_holds_g_lock = true;

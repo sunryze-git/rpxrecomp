@@ -96,6 +96,15 @@ __attribute__((naked, noinline, noreturn, unused)) static void ppc_fiber_restore
             "mov 32(%rdi),%r14; mov 40(%rdi),%r15; mov 48(%rdi),%rsp; mov $1,%eax; jmp *56(%rdi)");
 }
 #define ppc_setjmp(c, buf) ((c)->fiber ? ppc_fiber_save(&(buf)) : _setjmp(buf))
+#elif defined(__linux__) && defined(__aarch64__)
+#define PPC_FIBERS 1
+PPC_LAYOUT(sizeof(jmp_buf) >= 176);
+
+// The registers that AAPCS64 keeps across calls, and FPCR. GCC has no naked functions for ARM64, so
+// ppc_support.cpp defines these in assembly.
+__attribute__((returns_twice)) int ppc_fiber_save(jmp_buf *point);
+__attribute__((noreturn)) void ppc_fiber_restore(jmp_buf *point);
+#define ppc_setjmp(c, buf) ((c)->fiber ? ppc_fiber_save(&(buf)) : _setjmp(buf))
 #else
 #define ppc_setjmp(c, buf) _setjmp(buf)
 #endif
@@ -450,10 +459,23 @@ static inline void ppc_apply_rounding(uint32_t fpscr) {
 #endif
 }
 
+#ifdef PPC_FIBERS
+// The floating-point modes of the code that saved `point`.
+static inline void ppc_fiber_modes(jmp_buf *point) {
+#if defined(__x86_64__)
+    __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(point) : "memory");
+#else
+    uint64_t fpcr;
+    memcpy(&fpcr, (const char *)point + 168, 8);
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr) : "memory");
+#endif
+}
+#endif
+
 __attribute__((noreturn)) static inline void ppc_jump(PPCContext *c, jmp_buf *point) {
 #ifdef PPC_FIBERS
     if (c->fiber) {
-        __asm__ volatile("ldmxcsr 64(%0); fldcw 68(%0)" : : "r"(point) : "memory");
+        ppc_fiber_modes(point);
         ppc_apply_rounding(c->fpscr);
         ppc_fiber_restore(point);
     }

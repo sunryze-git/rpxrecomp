@@ -39,10 +39,13 @@ is already on the list.
 - If the assigned core is busy, the thread waits on that core's availability condition.
 - Releasing a core wakes the threads waiting for it. Threads waiting for unrelated events stay asleep.
 - The runtime tracks ownership separately for each of the three PowerPC cores.
-- For recompiled-coreinit processes on Linux x86-64, the runtime runs guest contexts as
+- For recompiled-coreinit processes on Linux, x86-64 and ARM64, the runtime runs guest contexts as
   stackful fibers on three permanent carrier threads (one per PowerPC core) by default,
   falling back to one host pthread per context vehicle when `RECOMP_FIBERS=0`, when a
   hardware shadow stack is active, or on other platforms.
+- A fiber can continue on another carrier. Host code that calls guest code must therefore reach thread-local
+  variables through functions marked `CARRIER_ACCESS`, which are never inlined: on ARM64 compilers keep the address
+  of such a variable in a register across the call.
 
 After waking, `OSWaitEventWithTimeout` checks the event again. It returns:
 
