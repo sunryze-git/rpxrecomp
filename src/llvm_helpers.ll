@@ -1,7 +1,7 @@
 ; What depends on FPSCR's rounding mode or NI reads inaccessible memory, where LLVM keeps the host's mode. With
 ; memory(none), LLVM would reuse a result from before a change of the mode.
-declare double @ir_nan(i32) cold memory(none)
-declare i32 @ir_cut(double) cold memory(none)
+declare double @ir_nan(i32) cold nounwind willreturn memory(none)
+declare i32 @ir_cut(double) cold nounwind willreturn memory(none)
 declare void @ir_fpscr(ptr, i32, i32, i32)
 declare void @ppc_interrupt(ptr, i32) cold
 declare void @ppc_trap(ptr, i32) cold noreturn
@@ -40,31 +40,26 @@ declare i32 @llvm.experimental.constrained.fptosi.i32.f64(double,metadata)
 
 ; Single to double without keeping a signaling NaN, for a value that only arithmetic reads. FPCR.FZ flushes
 ; denormal inputs too, so ARM64 widens them with integers (f32_load_ in ppc.h).
-define internal double @extend(i32 %bits) alwaysinline strictfp memory(none) {
-  %arm64 = load i1, ptr @arm64
-  br i1 %arm64, label %check, label %fast
-check:
-  %mag = and i32 %bits, 2147483647
-  %below = sub i32 %mag, 1
-  %denormal = icmp ult i32 %below, 8388607
+define internal double @extend(float %f) alwaysinline strictfp memory(none) {
+  %denormal = call i1 @flushes(float %f)
   br i1 %denormal, label %slow, label %fast, !prof !0
 slow:
-  %exact = call preserve_allcc double @cold_denormal(i32 %bits) strictfp
+  %exact = call preserve_allcc double @cold_widen(float %f) strictfp
   ret double %exact
 fast:
-  %f = bitcast i32 %bits to float
   %v = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
   ret double %v
 }
-define internal double @widen(i32 %bits) alwaysinline strictfp memory(none) {
-  %mag = and i32 %bits, 2147483647
-  %nan = icmp ugt i32 %mag, 2139095040
-  br i1 %nan, label %slow, label %fast, !prof !0
+define internal double @widen(float %f) alwaysinline strictfp memory(none) {
+  %nan = fcmp uno float %f, 0.0
+  %denormal = call i1 @flushes(float %f)
+  %special = or i1 %nan, %denormal
+  br i1 %special, label %slow, label %fast, !prof !0
 slow:
-  %exact = call preserve_allcc double @cold_nan(i32 %bits) strictfp
+  %exact = call preserve_allcc double @cold_widen(float %f) strictfp
   ret double %exact
 fast:
-  %v = call double @extend(i32 %bits) strictfp
+  %v = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
   ret double %v
 }
 define internal i32 @cut(double %v) alwaysinline strictfp memory(none) {
@@ -139,6 +134,12 @@ define internal preserve_allcc i32 @cold_cut(double %v) cold noinline strictfp m
   %bits = call i32 @ir_cut(double %v) strictfp
   ret i32 %bits
 }
+; A single that went through the context, where code that the recompiler does not see can have changed it.
+define internal preserve_allcc float @cold_narrow(double %v) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
+  %bits = call i32 @cut(double %v) strictfp
+  %f = bitcast i32 %bits to float
+  ret float %f
+}
 define internal preserve_allcc double @cold_denormal(i32 %bits) cold noinline strictfp memory(none) {
   %fraction = and i32 %bits, 8388607
   %n = call double @llvm.experimental.constrained.uitofp.f64.i32(i32 %fraction, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
@@ -150,6 +151,24 @@ define internal preserve_allcc double @cold_denormal(i32 %bits) cold noinline st
   %out = or i64 %magnitude, %high
   %exact = bitcast i64 %out to double
   ret double %exact
+}
+; Any single to double, as lfs does.
+define internal preserve_allcc double @cold_widen(float %f) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
+  %bits = bitcast float %f to i32
+  %nan = fcmp uno float %f, 0.0
+  br i1 %nan, label %payload, label %number
+payload:
+  %kept = call preserve_allcc double @cold_nan(i32 %bits) strictfp
+  ret double %kept
+number:
+  %denormal = call i1 @flushes(float %f)
+  br i1 %denormal, label %tiny, label %normal
+tiny:
+  %exact = call preserve_allcc double @cold_denormal(i32 %bits) strictfp
+  ret double %exact
+normal:
+  %v = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
+  ret double %v
 }
 ; ppc_core_ea in ppc.h. The core is 0 to 3, so the remap is a single add.
 define internal i32 @ir_core(ptr noalias %c, i32 %ea) alwaysinline memory(argmem: read) {
@@ -417,7 +436,6 @@ declare <2 x double> @llvm.experimental.constrained.sqrt.v2f64(<2 x double>,meta
 declare double @llvm.experimental.constrained.sqrt.f64(double,metadata,metadata)
 declare <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double>,metadata,metadata)
 declare <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float>,metadata)
-declare <2 x double> @llvm.arithmetic.fence.v2f64(<2 x double>)
 declare <2 x double> @llvm.fabs.v2f64(<2 x double>)
 declare <2 x i32> @llvm.bswap.v2i32(<2 x i32>)
 
@@ -427,11 +445,11 @@ define internal i1 @either(<2 x i1> %lanes) alwaysinline memory(none) {
   %any = icmp ne i64 %bits, 0
   ret i1 %any
 }
-define internal preserve_allcc <2 x double> @cold_widen_pair(<2 x i32> %bits) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
-  %b0 = extractelement <2 x i32> %bits, i32 0
-  %b1 = extractelement <2 x i32> %bits, i32 1
-  %v0 = call double @widen(i32 %b0) strictfp
-  %v1 = call double @widen(i32 %b1) strictfp
+define internal preserve_allcc <2 x double> @cold_widen_pair(<2 x float> %f) cold noinline strictfp memory(none) "target-features"="-vzeroupper" {
+  %f0 = extractelement <2 x float> %f, i32 0
+  %f1 = extractelement <2 x float> %f, i32 1
+  %v0 = call double @widen(float %f0) strictfp
+  %v1 = call double @widen(float %f1) strictfp
   %low = insertelement <2 x double> poison, double %v0, i32 0
   %v = insertelement <2 x double> %low, double %v1, i32 1
   ret <2 x double> %v
@@ -442,24 +460,24 @@ define internal <2 x i1> @denormal_pair(<2 x i32> %bits) alwaysinline memory(non
   %lanes = icmp ult <2 x i32> %below, <i32 8388607, i32 8388607>
   ret <2 x i1> %lanes
 }
-define internal <2 x double> @extend_pair(<2 x i32> %bits) alwaysinline strictfp memory(none) {
+define internal <2 x double> @extend_pair(<2 x float> %f) alwaysinline strictfp memory(none) {
+  %bits = bitcast <2 x float> %f to <2 x i32>
   %arm64 = load i1, ptr @arm64
   %denormal = call <2 x i1> @denormal_pair(<2 x i32> %bits)
   %lanes = select i1 %arm64, <2 x i1> %denormal, <2 x i1> zeroinitializer
   %special = call i1 @either(<2 x i1> %lanes)
   br i1 %special, label %slow, label %fast, !prof !0
 slow:
-  %exact = call preserve_allcc <2 x double> @cold_widen_pair(<2 x i32> %bits) strictfp
+  %exact = call preserve_allcc <2 x double> @cold_widen_pair(<2 x float> %f) strictfp
   ret <2 x double> %exact
 fast:
-  %f = bitcast <2 x i32> %bits to <2 x float>
   %v = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
   ret <2 x double> %v
 }
 ; Finds a NaN in the doubles on x86-64. ARM64 needs the bits for denormals anyway.
-define internal <2 x double> @widen_pair(<2 x i32> %bits) alwaysinline strictfp memory(none) {
+define internal <2 x double> @widen_pair(<2 x float> %f) alwaysinline strictfp memory(none) {
+  %bits = bitcast <2 x float> %f to <2 x i32>
   %arm64 = load i1, ptr @arm64
-  %f = bitcast <2 x i32> %bits to <2 x float>
   %v = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
   %nan = fcmp uno <2 x double> %v, %v
   %mag = and <2 x i32> %bits, <i32 2147483647, i32 2147483647>
@@ -470,7 +488,7 @@ define internal <2 x double> @widen_pair(<2 x i32> %bits) alwaysinline strictfp 
   %special = call i1 @either(<2 x i1> %lanes)
   br i1 %special, label %slow, label %fast, !prof !0
 slow:
-  %exact = call preserve_allcc <2 x double> @cold_widen_pair(<2 x i32> %bits) strictfp
+  %exact = call preserve_allcc <2 x double> @cold_widen_pair(<2 x float> %f) strictfp
   ret <2 x double> %exact
 fast:
   ret <2 x double> %v
@@ -482,7 +500,6 @@ define internal i1 @inexact_pair(<2 x double> %v, <2 x float> %f) alwaysinline s
   %loss = call i1 @either(<2 x i1> %lanes)
   ret i1 %loss
 }
-
 ; The reciprocal estimates, which ignore FPSCR[RN] (manual section 2.3.4.2). Each step rounds to nearest.
 ; Titles run in that mode, so another one takes the slow path, which changes the host's mode twice.
 declare void @llvm.set.rounding(i32)
@@ -801,6 +818,79 @@ fast:
   store i32 %be, ptr %p, align 1
   ret void
 }
+
+; Arithmetic on values that are already singles. For these, one float operation gives the bits of the same operation
+; on doubles followed by a rounding to single, in every rounding mode. A fused one rounds once, as the console does,
+; where the detour through double rounds twice. Operands that are no singles, or that FPCR.FZ would flush, take the
+; cold functions. llvm_arithmetic.ll has both for the plain operations.
+; Whether a double is no single. ARM64 compares the bits, because FPCR.FZ makes a denormal double equal to zero.
+define internal i1 @changed(double %v, float %f) alwaysinline strictfp memory(inaccessiblemem: read) {
+  %back = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %bits, label %numbers
+bits:
+  %v.bits = bitcast double %v to i64
+  %back.bits = bitcast double %back to i64
+  %other = icmp ne i64 %v.bits, %back.bits
+  ret i1 %other
+numbers:
+  %differs = fcmp one double %back, %v
+  ret i1 %differs
+}
+define internal i1 @changed_pair(<2 x double> %v, <2 x float> %f) alwaysinline strictfp memory(inaccessiblemem: read) {
+  %back = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
+  %arm64 = load i1, ptr @arm64
+  %v.bits = bitcast <2 x double> %v to <2 x i64>
+  %back.bits = bitcast <2 x double> %back to <2 x i64>
+  %other = icmp ne <2 x i64> %v.bits, %back.bits
+  %differ = fcmp one <2 x double> %back, %v
+  %lanes = select i1 %arm64, <2 x i1> %other, <2 x i1> %differ
+  %differs = call i1 @either(<2 x i1> %lanes)
+  ret i1 %differs
+}
+declare float @llvm.experimental.constrained.fadd.f32(float,float,metadata,metadata)
+declare float @llvm.experimental.constrained.fsub.f32(float,float,metadata,metadata)
+declare float @llvm.experimental.constrained.fdiv.f32(float,float,metadata,metadata)
+declare float @llvm.experimental.constrained.fma.f32(float,float,float,metadata,metadata)
+declare <2 x float> @llvm.experimental.constrained.fma.v2f32(<2 x float>,<2 x float>,<2 x float>,metadata,metadata)
+declare <4 x float> @llvm.experimental.constrained.fma.v4f32(<4 x float>,<4 x float>,<4 x float>,metadata,metadata)
+declare float @llvm.arithmetic.fence.f32(float)
+declare <2 x float> @llvm.arithmetic.fence.v2f32(<2 x float>)
+declare float @llvm.fabs.f32(float)
+; Only ARM64 flushes operands, and the result of an operation is no denormal while it does.
+define internal i1 @flushes(float %f) alwaysinline memory(none) {
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %check, label %never
+check:
+  %bits = bitcast float %f to i32
+  %mag = and i32 %bits, 2147483647
+  %below = sub i32 %mag, 1
+  %tiny = icmp ult i32 %below, 8388607
+  ret i1 %tiny
+never:
+  ret i1 false
+}
+; `extend` and `extend_pair` for code that rarely runs: shorter, without a way around the cold call.
+define internal double @extend_rare(float %f) alwaysinline strictfp memory(none) {
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %exact, label %plain
+exact:
+  %v = call preserve_allcc double @cold_widen(float %f) strictfp
+  ret double %v
+plain:
+  %wide = call double @llvm.experimental.constrained.fpext.f64.f32(float %f, metadata !"fpexcept.ignore") strictfp
+  ret double %wide
+}
+define internal <2 x double> @extend_rare_pair(<2 x float> %f) alwaysinline strictfp memory(none) {
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %exact, label %plain
+exact:
+  %v = call preserve_allcc <2 x double> @cold_widen_pair(<2 x float> %f) strictfp
+  ret <2 x double> %v
+plain:
+  %wide = call <2 x double> @llvm.experimental.constrained.fpext.v2f64.v2f32(<2 x float> %f, metadata !"fpexcept.ignore") strictfp
+  ret <2 x double> %wide
+}
 ; a * b + c rounded once to single. Rounding the double result to odd keeps what the second rounding has to know:
 ; where the results rounded down and up differ, one of the two has an odd last bit.
 define internal preserve_allcc <2 x float> @cold_fused(ptr noalias %c, <2 x double> %a, <2 x double> %b, <2 x double> %d) cold noinline strictfp "target-features"="-vzeroupper" {
@@ -865,4 +955,112 @@ slow:
 fast:
   %f = call <2 x float> @llvm.experimental.constrained.fptrunc.v2f32.v2f64(<2 x double> %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
   ret <2 x float> %f
+}
+define internal preserve_allcc float @cold_fma(ptr noalias %c, double %a, double %b, double %d) cold noinline strictfp "target-features"="-vzeroupper" {
+  %f = call float @fused_single(ptr %c, double %a, double %b, double %d) strictfp
+  ret float %f
+}
+define internal preserve_allcc <2 x float> @cold_fma_pair(ptr noalias %c, <2 x double> %a, <2 x double> %b, <2 x double> %d) cold noinline strictfp "target-features"="-vzeroupper" {
+  %f = call <2 x float> @fused_single_pair(ptr %c, <2 x double> %a, <2 x double> %b, <2 x double> %d) strictfp
+  ret <2 x float> %f
+}
+define internal preserve_allcc float @cold_fma_singles(ptr noalias %c, float %a, float %b, float %d) cold noinline strictfp "target-features"="-vzeroupper" {
+  %a.wide = call double @extend(float %a) strictfp
+  %b.wide = call double @extend(float %b) strictfp
+  %d.wide = call double @extend(float %d) strictfp
+  %f = call preserve_allcc float @cold_fma(ptr %c, double %a.wide, double %b.wide, double %d.wide) strictfp
+  ret float %f
+}
+define internal preserve_allcc <2 x float> @cold_fma_pair_singles(ptr noalias %c, <2 x float> %a, <2 x float> %b, <2 x float> %d) cold noinline strictfp "target-features"="-vzeroupper" {
+  %a.wide = call <2 x double> @extend_pair(<2 x float> %a) strictfp
+  %b.wide = call <2 x double> @extend_pair(<2 x float> %b) strictfp
+  %d.wide = call <2 x double> @extend_pair(<2 x float> %d) strictfp
+  %f = call preserve_allcc <2 x float> @cold_fma_pair(ptr %c, <2 x double> %a.wide, <2 x double> %b.wide, <2 x double> %d.wide) strictfp
+  ret <2 x float> %f
+}
+; The fence keeps a later negation out of the operation, which rounds first.
+define internal float @single_fma(ptr noalias %c, float %a, float %b, float %d) alwaysinline strictfp {
+  %v = call float @llvm.experimental.constrained.fma.f32(float %a, float %b, float %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %fence, label %done
+fence:
+  %fenced = call float @llvm.arithmetic.fence.f32(float %v) strictfp
+  ret float %fenced
+done:
+  ret float %v
+}
+define internal <2 x float> @single_fma_pair(ptr noalias %c, <2 x float> %a, <2 x float> %b, <2 x float> %d) alwaysinline strictfp {
+  %arm64 = load i1, ptr @arm64
+  br i1 %arm64, label %two, label %four
+two:
+  %v = call <2 x float> @llvm.experimental.constrained.fma.v2f32(<2 x float> %a, <2 x float> %b, <2 x float> %d, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  br label %done
+four:
+  %a4 = shufflevector <2 x float> %a, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
+  %b4 = shufflevector <2 x float> %b, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
+  %d4 = shufflevector <2 x float> %d, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
+  %v4 = call <4 x float> @llvm.experimental.constrained.fma.v4f32(<4 x float> %a4, <4 x float> %b4, <4 x float> %d4, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  %low = shufflevector <4 x float> %v4, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  br label %done
+done:
+  %result = phi <2 x float> [ %v, %two ], [ %low, %four ]
+  %fenced = call <2 x float> @llvm.arithmetic.fence.v2f32(<2 x float> %result) strictfp
+  ret <2 x float> %fenced
+}
+; fdivs, which sets FPSCR[ZX] as ir_div does.
+define internal preserve_allcc float @cold_divide(ptr noalias %c, double %a, double %b) cold noinline strictfp "target-features"="-vzeroupper" {
+  %v = call double @ir_div(ptr %c, double %a, double %b) strictfp
+  %f = call float @llvm.experimental.constrained.fptrunc.f32.f64(double %v, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret float %f
+}
+define internal preserve_allcc float @cold_divide_singles(ptr noalias %c, float %a, float %b) cold noinline strictfp "target-features"="-vzeroupper" {
+  %a.wide = call double @extend(float %a) strictfp
+  %b.wide = call double @extend(float %b) strictfp
+  %f = call preserve_allcc float @cold_divide(ptr %c, double %a.wide, double %b.wide) strictfp
+  ret float %f
+}
+define internal float @single_divide(ptr noalias %c, float %a, float %b) alwaysinline strictfp {
+  %b.bits = bitcast float %b to i32
+  %b.mag = shl i32 %b.bits, 1
+  %zero = icmp eq i32 %b.mag, 0
+  br i1 %zero, label %check, label %divide, !prof !0
+check:
+  %a.bits = bitcast float %a to i32
+  %a.mag = shl i32 %a.bits, 1
+  %below = sub i32 %a.mag, 1
+  %raises = icmp ult i32 %below, -16777217
+  br i1 %raises, label %raise, label %divide
+raise:
+  call void @ir_zero_divide(ptr %c) strictfp
+  br label %divide
+divide:
+  %v = call float @llvm.experimental.constrained.fdiv.f32(float %a, float %b, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp
+  ret float %v
+}
+; The comparisons take the doubles where the processor would compare a denormal as zero.
+define internal preserve_allcc i32 @cold_compare(ptr noalias %c, float %a, float %b) cold noinline strictfp "target-features"="-vzeroupper" {
+  %a.wide = call double @extend(float %a) strictfp
+  %b.wide = call double @extend(float %b) strictfp
+  %cc = call i32 @ir_compare(ptr %c, double %a.wide, double %b.wide) strictfp
+  ret i32 %cc
+}
+define internal i32 @single_compare(ptr noalias %c, float %a, float %b, i1 %denormal) alwaysinline strictfp {
+  br i1 %denormal, label %slow, label %fast, !prof !0
+slow:
+  %exact = call preserve_allcc i32 @cold_compare(ptr %c, float %a, float %b) strictfp
+  ret i32 %exact
+fast:
+  %lt = fcmp olt float %a, %b
+  %gt = fcmp ogt float %a, %b
+  %eq = fcmp oeq float %a, %b
+  %eqnan = select i1 %eq, i32 2, i32 1
+  %ge = select i1 %gt, i32 4, i32 %eqnan
+  %cc = select i1 %lt, i32 8, i32 %ge
+  %p = getelementptr i8, ptr %c, i64 684
+  %old = load i32, ptr %p
+  %masked = and i32 %old, -61441
+  %shift = shl i32 %cc, 12
+  %new = or i32 %masked, %shift
+  store i32 %new, ptr %p
+  ret i32 %cc
 }

@@ -1,6 +1,7 @@
 //! Writes lowered functions as LLVM IR, and passes registers directly between functions that call each other.
 use super::Builder;
 use super::context::{Boundary, Effects, load, slot, ty};
+use super::float::offsets;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -40,6 +41,9 @@ impl Body {
         if b.scope {
             r.out
                 .push_str("  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n");
+        }
+        for off in offsets(b.float_slots) {
+            writeln!(r.out, "  %s{off} = alloca float").unwrap();
         }
         for &off in b.regs.keys() {
             if !self.promoted.contains(&off) {

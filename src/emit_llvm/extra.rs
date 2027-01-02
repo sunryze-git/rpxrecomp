@@ -1,5 +1,6 @@
 //! Lowers the instructions that `Op::decode` leaves.
 use super::Builder;
+use super::float::{FpValue, both, signs};
 use super::memory::Form;
 use crate::ir::{Address, Op};
 use crate::ppc::{self, Insn};
@@ -454,11 +455,19 @@ impl Builder {
                 }
             }
             63 if matches!(x, 0 | 32) && !i.rc() => {
-                let l = self.arithmetic(128 + 8 * a);
-                let r = self.arithmetic(128 + 8 * b);
-                let v = self.value(format!(
-                    "call i32 @ir_compare(ptr %c, double {l}, double {r}) strictfp"
-                ));
+                let v = if let Some([l, r]) = self.singles([128 + 8 * a, 128 + 8 * b]) {
+                    let denormal = self.flushes([&l, &r]).unwrap_or("false".into());
+                    self.value(format!(
+                        "call i32 @single_compare(ptr %c, float {}, float {}, i1 {denormal}) strictfp",
+                        l.value, r.value
+                    ))
+                } else {
+                    let l = self.arithmetic(128 + 8 * a);
+                    let r = self.arithmetic(128 + 8 * b);
+                    self.value(format!(
+                        "call i32 @ir_compare(ptr %c, double {l}, double {r}) strictfp"
+                    ))
+                };
                 let v = self.value(format!("trunc i32 {v} to i8"));
                 self.write(700 + i.crf(), "i8", &v);
             }
@@ -476,6 +485,7 @@ impl Builder {
                     0x9ff8_0700u32 & (0xf << shift)
                 )
                 .unwrap();
+                self.mode_changes();
                 self.write(700 + i.crf(), "i8", &v);
             }
             63 if x == 583 => {
@@ -487,19 +497,37 @@ impl Builder {
                 self.write(128 + 8 * d, "double", &v);
             }
             63 if matches!(x, 40 | 72 | 136 | 264) && !i.rc() => {
-                let mut v = fp(self, b);
-                if matches!(x, 136 | 264) {
-                    v = self.value(format!("call double @llvm.fabs.f64(double {v})"));
+                let v = self.read_fp(128 + 8 * b);
+                let v = self.signed(v, x);
+                self.write_fp(128 + 8 * d, v);
+            }
+            59 if x & 31 == 18
+                && !i.rc()
+                && let Some(operands) = self.operands([128 + 8 * a, 128 + 8 * b]) =>
+            {
+                let v = self.single_op("divide", &operands);
+                self.write_single(d, v);
+            }
+            59 if matches!(x & 31, 28..=31)
+                && !i.rc()
+                && let Some([l, m, mut r]) = self.operands([a, i.c(), b].map(|n| 128 + 8 * n)) =>
+            {
+                if x & 1 == 0 {
+                    r = self.negated("", r);
                 }
-                if matches!(x, 40 | 136) {
-                    v = self.value(format!("fneg double {v}"));
-                }
-                self.write(128 + 8 * d, "double", &v);
+                let v = self.single_op("fma", &[l, m, r]);
+                let v = if x & 2 != 0 {
+                    self.value(format!("fneg float {v}"))
+                } else {
+                    v
+                };
+                self.write_single(d, v);
             }
             59 | 63 if matches!(x & 31, 18 | 28..=31) && !i.rc() => {
                 let l = self.arithmetic(128 + 8 * a);
                 let mut r = self.arithmetic(128 + 8 * b);
-                let mut v = if x & 31 == 18 {
+                let negate = x & 31 != 18 && x & 2 != 0;
+                let v = if x & 31 == 18 {
                     self.value(format!(
                         "call double @ir_div(ptr %c, double {l}, double {r}) strictfp"
                     ))
@@ -508,29 +536,32 @@ impl Builder {
                     if x & 1 == 0 {
                         r = self.value(format!("fneg double {r}"));
                     }
-                    let (t, name) = if op == 59 {
-                        ("float", "fused_single(ptr %c, ")
-                    } else {
-                        ("double", "fused(")
-                    };
-                    let v = self.value(format!(
-                        "call {t} @{name}double {l}, double {m}, double {r}) strictfp"
-                    ));
-                    // The console negates what it has rounded.
-                    let v = if x & 2 != 0 {
-                        self.value(format!("fneg {t} {v}"))
+                    if op == 59 {
+                        let mut v = self.value(format!(
+                            "call float @fused_single(ptr %c, double {l}, double {m}, double {r}) strictfp"
+                        ));
+                        // The console negates what it has rounded.
+                        if negate {
+                            v = self.value(format!("fneg float {v}"));
+                        }
+                        self.write_single(d, v);
+                        return Some(());
+                    }
+                    self.value(format!(
+                        "call double @fused(double {l}, double {m}, double {r}) strictfp"
+                    ))
+                };
+                if op == 59 {
+                    let v = self.round(&v);
+                    self.write_single(d, v);
+                } else {
+                    let v = if negate {
+                        self.value(format!("fneg double {v}"))
                     } else {
                         v
                     };
-                    if op == 59 { self.single(v) } else { v }
-                };
-                if op == 59 && x & 31 != 18 {
-                    self.write(384 + 8 * d, "double", &v);
-                } else if op == 59 {
-                    v = self.round(&v);
-                    self.write(384 + 8 * d, "double", &v);
+                    self.write(128 + 8 * d, "double", &v);
                 }
-                self.write(128 + 8 * d, "double", &v);
             }
             // fres
             59 if x & 31 == 24 && !i.rc() => {
@@ -539,17 +570,17 @@ impl Builder {
                     "call double @estimate(ptr %c, double {r}, i1 false) strictfp"
                 ));
                 let v = self.round(&v);
-                self.write(384 + 8 * d, "double", &v);
-                self.write(128 + 8 * d, "double", &v);
+                self.write_single(d, v);
             }
             59 | 63 if x & 31 == 22 => {
                 let r = self.arithmetic(128 + 8 * b);
-                let mut v = self.value(format!(r#"call double @llvm.experimental.constrained.sqrt.f64(double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
+                let v = self.value(format!(r#"call double @llvm.experimental.constrained.sqrt.f64(double {r}, metadata !"round.dynamic", metadata !"fpexcept.ignore") strictfp"#));
                 if op == 59 {
-                    v = self.round(&v);
-                    self.write(384 + 8 * d, "double", &v);
+                    let v = self.round(&v);
+                    self.write_single(d, v);
+                } else {
+                    self.write(128 + 8 * d, "double", &v);
                 }
-                self.write(128 + 8 * d, "double", &v);
             }
             // frsqrte
             63 if x & 31 == 26 && !i.rc() => {
@@ -605,17 +636,29 @@ impl Builder {
                 }
             }
             4 if matches!(x, 40 | 136 | 264) && !i.rc() => {
-                let mut v = self.read_pair(b);
-                if x != 40 {
-                    v = self.value(format!(
-                        "call <2 x double> @llvm.fabs.v2f64(<2 x double> {v})"
-                    ));
+                let lanes = self.read_lanes(b);
+                if lanes.iter().all(|v| matches!(v, FpValue::Double(_))) {
+                    let mut v = self.read_pair(b);
+                    let (magnitude, negate) = signs(x);
+                    if magnitude {
+                        v = self.value(format!(
+                            "call <2 x double> @llvm.fabs.v2f64(<2 x double> {v})"
+                        ));
+                    }
+                    if negate {
+                        v = self.value(format!("fneg <2 x double> {v}"));
+                    }
+                    self.write_pair(d, &v);
+                } else {
+                    let lanes = lanes.map(|v| self.signed(v, x));
+                    for (off, v) in both(d).into_iter().zip(lanes) {
+                        self.write_fp(off, v);
+                    }
                 }
-                if x != 264 {
-                    v = self.value(format!("fneg <2 x double> {v}"));
-                }
-                self.write_pair(d, &v);
             }
+            4 if matches!(x & 31, 12..=15 | 18 | 28..=31)
+                && !i.rc()
+                && self.single_pair(i).is_some() => {}
             4 if matches!(x & 31, 12..=15 | 18 | 24 | 26 | 28..=31) && !i.rc() => {
                 let v = match x & 31 {
                     18 => {

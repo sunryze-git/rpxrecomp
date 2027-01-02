@@ -15,7 +15,7 @@ use crate::analysis::{Function, Program};
 use crate::ir::{Binary, Op, Operand};
 use crate::ppc::{self, Flow, Insn};
 use context::{Boundary, Effects, SyncPoint, load, slot, ty};
-use float::{FpValue, replaced_lanes};
+use float::{FpValue, Singles, live_at_labels, replaced_lanes, singles_at_labels};
 use integer::mnemonic;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,6 +31,9 @@ pub fn header(gather: bool) -> String {
             "define internal i32 @gather_status(ptr) alwaysinline { ret i32 0 }\n"
         )
     });
+    for op in ["fadd", "fsub", "fmul", "fdiv"] {
+        ir.push_str(&include_str!("llvm_arithmetic.ll").replace("OP", op));
+    }
     // Stores that miss the fast path. One helper per width and address kind keeps the call
     // sites small. Stack addresses are never remapped, but can target the gather pipe.
     for width in [8, 16, 32, 64] {
@@ -56,10 +59,21 @@ define internal preserve_allcc void @{kind}_store{width}(ptr noalias %c, i32 %ea
 #[derive(Default)]
 struct Builder {
     pending_fp: BTreeMap<u32, FpValue>,
+    /// Doubles of this block as singles, and whether that changed them, by their lanes.
+    narrowed: BTreeMap<[u32; 2], (String, String)>,
     replaced: u64,
+    singles: Singles,
+    /// Lanes whose slot lacks the double of their single.
+    stale: u64,
+    entry_singles: BTreeMap<u32, Singles>,
+    /// The FP lanes whose value matters at each label.
+    entry_live: BTreeMap<u32, u64>,
+    /// Lanes that ever hold a single, each in a local of its own.
+    float_slots: u64,
     guards: BTreeMap<u32, String>,
     cold_stores: bool,
-    rounded: Option<(String, String)>,
+    /// The code here rarely runs.
+    cold: bool,
     code: String,
     next: u32,
     refs: BTreeSet<String>,
@@ -91,13 +105,31 @@ struct Builder {
 impl Builder {
     fn reset_block_facts(&mut self) {
         self.pending_fp.clear();
+        self.narrowed.clear();
         self.guards.clear();
-        self.rounded = None;
+    }
+    /// Starts a block that more than one branch can lead to.
+    fn enter(&mut self, pc: u32) {
+        self.singles = self.entry_singles.get(&pc).copied().unwrap_or_default();
+        self.stale = self.singles.lanes();
+    }
+    /// What is known of the FP lanes where a path splits off, for `resume_fp` on the other one.
+    fn fp_state(&self) -> (Singles, u64) {
+        (self.singles, self.stale)
+    }
+    fn resume_fp(&mut self, (singles, stale): (Singles, u64)) {
+        self.reset_block_facts();
+        (self.singles, self.stale) = (singles, stale);
     }
     fn sync(&mut self, reload: bool) {
         self.boundary(reload, Boundary::Full);
     }
     fn boundary(&mut self, reload: bool, boundary: Boundary) {
+        // The registers that a helper transfers are integers.
+        if !matches!(boundary, Boundary::Helper(_)) {
+            self.flush(!0);
+            self.singles = Singles::default();
+        }
         self.reset_block_facts();
         if let Boundary::Helper(e) = boundary {
             self.effects.inputs |= e.inputs & !self.defined;
@@ -149,8 +181,8 @@ impl Builder {
         promoted
     }
     fn read(&mut self, offset: u32, t: &str) -> String {
-        if let Some(v) = self.pending_fp.get(&offset).cloned() {
-            return self.materialize(v);
+        if t == "double" && (self.pending_fp.contains_key(&offset) || self.singles.holds(offset)) {
+            return self.read_double(offset);
         }
         assert_eq!(ty(offset), t);
         self.effects.inputs |= slot(offset) & !self.defined;
@@ -165,14 +197,7 @@ impl Builder {
     }
     fn write(&mut self, offset: u32, t: &str, v: &str) {
         if t == "double" {
-            let v = match &self.rounded {
-                Some((wide, single)) if wide == v => FpValue::Rounded {
-                    wide: wide.clone(),
-                    single: single.clone(),
-                },
-                _ => FpValue::Double(v.into()),
-            };
-            self.write_fp(offset, v);
+            self.write_fp(offset, FpValue::Double(v.into()));
         } else {
             self.write_slot(offset, t, v);
         }
@@ -182,13 +207,16 @@ impl Builder {
         if offset < 128 {
             self.guards.remove(&(offset / 4));
         }
+        self.written(offset);
+        writeln!(self.code, "  store {t} {v}, ptr %r{offset}").unwrap();
+    }
+    fn written(&mut self, offset: u32) {
         self.regs.insert(offset, true);
         self.dirty |= slot(offset);
         self.effects.clobbers |= slot(offset);
         if !self.past_entry_block {
             self.defined |= slot(offset);
         }
-        writeln!(self.code, "  store {t} {v}, ptr %r{offset}").unwrap();
     }
     fn value(&mut self, expr: String) -> String {
         self.next += 1;
@@ -311,6 +339,8 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
     }
     writeln!(b.code, "  br label %L{entry}").unwrap();
     let replaced = replaced_lanes(program, f);
+    b.entry_singles = singles_at_labels(program, f);
+    b.entry_live = live_at_labels(program, f);
     let mut fall = None;
     // Whether an lwarx led straight here through instructions that only use registers.
     let mut reserved = false;
@@ -329,9 +359,12 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
         }
         if label {
             if fall.is_some() {
+                b.flush_for(pc);
+                b.reset_block_facts();
                 writeln!(b.code, "  br label %L{pc}").unwrap();
             }
             writeln!(b.code, "L{pc}:").unwrap();
+            b.enter(pc);
             // The entry also joins when lower blocks come first: the arguments passed in
             // registers are dirty there, whatever those blocks stored.
             b.joins = f.body.first() != Some(&pc) || f.labels.contains(&pc);
@@ -340,6 +373,8 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             // Only reached if an instruction that never continues did.
             writeln!(b.code, "after{pc}:").unwrap();
             b.joins = true;
+            b.singles = Singles::default();
+            b.stale = 0;
         }
         fall = Some(next);
         if module.trace_pc {
@@ -351,6 +386,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
             .import_branches
             .get(&pc)
             .map(|id| format!("imp_{prefix}{id}"));
+        let before = b.singles;
         match op {
             Op::Alu(..) | Op::Rotate { .. } | Op::Memory { .. } => b.integer(pc, op),
             Op::Float { .. }
@@ -377,6 +413,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     u8::from(set_bit)
                 )
                 .unwrap();
+                b.mode_changes();
             }
             Op::Branch(Flow::IndirectCall) => {
                 // bclrl goes to the LR from before the call sets it.
@@ -384,6 +421,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 b.write(640, "i32", &next.to_string());
                 let pred = b.cond(i);
                 if let Some(ref test) = pred {
+                    b.flush(!0);
                     writeln!(
                         b.code,
                         "  br i1 {test}, label %call{pc}, label %skip{pc}\ncall{pc}:"
@@ -413,6 +451,9 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                         .copied()
                         .filter(|c| f.labels.contains(c) && f.body.contains(c))
                         .collect();
+                    for &case in &unique {
+                        b.flush_for(case);
+                    }
                     writeln!(b.code, "  switch i32 {ctr}, label %def{pc} [").unwrap();
                     let mut backward = Vec::new();
                     for &case in &unique {
@@ -426,7 +467,8 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     b.code.push_str("  ]\n");
                     for case in backward {
                         writeln!(b.code, "swb{pc}_{case}:").unwrap();
-                        b.poll_label(pc, &format!("_{case}"));
+                        let live = b.live_lanes(case);
+                        b.poll_label(pc, &format!("_{case}"), live);
                         writeln!(b.code, "  br label %L{case}").unwrap();
                     }
                     writeln!(b.code, "def{pc}:").unwrap();
@@ -437,7 +479,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                             "  br i1 {back}, label %dpoll{pc}, label %dgo{pc}, !prof !0\ndpoll{pc}:"
                         )
                         .unwrap();
-                        b.poll_label(pc, "_def");
+                        b.poll_label(pc, "_def", !0);
                         writeln!(b.code, "  br label %dgo{pc}\ndgo{pc}:").unwrap();
                     }
                     b.effects = Effects::ALL;
@@ -460,10 +502,12 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     )
                     .unwrap();
                 }
+                let before = b.fp_state();
                 b.tail_indirect(pc, polls);
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
                     b.joins = true;
+                    b.resume_fp(before);
                 } else {
                     fall = None;
                 }
@@ -525,6 +569,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 let pred = b.cond(i);
                 if import.is_some() || t != next {
                     if let Some(ref test) = pred {
+                        b.flush(!0);
                         writeln!(
                             b.code,
                             "  br i1 {test}, label %call{pc}, label %skip{pc}\ncall{pc}:"
@@ -568,6 +613,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                     )
                     .unwrap();
                 }
+                let before = b.fp_state();
                 let target = match ppc::flow(i.0, pc) {
                     Flow::Jump(t) | Flow::CondJump(t) => Some(t),
                     // mtlr of a function's address before a blr goes to that function, not back.
@@ -575,7 +621,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 };
                 if let Some(name) = import {
                     if polls {
-                        b.poll(pc);
+                        b.poll(pc, !0);
                     }
                     b.tail(name);
                 } else if let Some(t) = target {
@@ -591,7 +637,12 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                                 .push_str("  call void asm sideeffect \"\", \"~{memory}\"()\n");
                         }
                         if polls {
-                            b.poll(pc);
+                            let live = if f.labels.contains(&t) && f.body.contains(&t) {
+                                b.live_lanes(t)
+                            } else {
+                                !0
+                            };
+                            b.poll(pc, live);
                             if matches!(pc - t, 8 | 12 | 16)
                                 && f.labels.contains(&t)
                                 && (t..=pc).step_by(4).all(|a| {
@@ -610,6 +661,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                         }
                     }
                     if f.labels.contains(&t) && f.body.contains(&t) {
+                        b.flush_for(t);
                         writeln!(b.code, "  br label %L{t}").unwrap();
                     } else if program.entries.contains(&t) {
                         b.tail(format!("fn_{t:08X}"));
@@ -629,6 +681,7 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 if pred.is_some() {
                     writeln!(b.code, "skip{pc}:").unwrap();
                     b.joins = true;
+                    b.resume_fp(before);
                 } else {
                     fall = None;
                 }
@@ -644,6 +697,9 @@ pub fn lower(module: &Module<'_>, f: &Function) -> Body {
                 }
             }
             Op::Branch(Flow::Next) => unreachable!("not a branch"),
+        }
+        if !transfer {
+            b.singles.learn_doubles(before, i, op);
         }
         reserved = match op {
             Op::Reservation(_, _, store) => !store,

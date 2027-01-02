@@ -1,4 +1,5 @@
-// Runs the paired-single programs that src/emit_llvm/tests.rs generates.
+// Runs the single and paired-single programs that src/emit_llvm/tests.rs generates.
+#include "console_singles.h"
 
 static bool interrupt_check;
 static double interrupt_seen[2];
@@ -18,7 +19,9 @@ static uint32_t any_single() {
     static const uint32_t edges[] = {0,          0x80000000, 1,          0x80000001, 0x7fffff,   0x800000,
                                      0x80800000, 0x3f800000, 0xbf800000, 0x3f800001, 0x7f7fffff, 0x7f800000,
                                      0xff800000, 0x7fc00000, 0x7f800001, 0xffc01234};
-    const uint32_t kind = next() % 4;
+    const uint32_t kind = next() % 5;
+    // Few bits set and exponents far apart, so that sums fall halfway between singles or just beside that.
+    if (kind == 4) return (next() & 0x80600001) | (67 + next() % 120) << 23;
     // Mostly numbers of similar size, so that results are finite and round.
     return kind == 0 ? edges[next() % 16] : kind == 1 ? next() : (next() & 0x81ffffff) | 0x3e000000;
 }
@@ -46,6 +49,7 @@ static bool run_random(const Program &program, unsigned round) {
     start.fpscr = round % 8;
     start.r[3] = bases[round % 7];
     start.r[10] = 4 * (next() % 4);
+    for (uint8_t &field : start.cr) field = next() % 16;
     start.gqr[2] = (next() & 0x3f003f00) | types[next() % 5] << 16;
     start.gqr[2] |= types[next() % 5];
     numbers = start.gqr[2] >> 16 & 4;
@@ -106,6 +110,30 @@ int main() {
     }
     uint8_t *mem = memory[RECOMPILED];
     side = RECOMPILED;
+    for (side = 0; side < SIDES; side++) {
+        for (unsigned op = 0; op < 16; op++) {
+            for (const ConsoleSingles &row : console_singles) {
+                for (uint32_t mode = 0; mode < row.modes(); mode++) {
+                    PPCContext c = {};
+                    c.core = 1;
+                    c.fpscr = mode;
+                    c.r[3] = 0x4000;
+                    const uint32_t operands[] = {row.a, row.c, row.b};
+                    for (unsigned i = 0; i < 6; i++) ref_w32(memory[side], 0x4000 + 4 * i, operands[i / 2]);
+                    run_program(reg_console[op], c);
+                    const uint32_t want = row.results[op % 8][mode];
+                    for (unsigned lane = 0; lane < 1 + op / 8; lane++) {
+                        const double got = lane ? c.p1[4] : c.f[4];
+                        if (same_double(got, ref_single_to_double(want))) continue;
+                        fprintf(stderr, "%s %08x %08x %08x in mode %u gives %a, on the console %08x\n",
+                                (op / 8 ? console_pairs : console_ops)[op % 8], row.a, row.c, row.b, mode, got, want);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    side = RECOMPILED;
     {
         // A pair at the end of the address space continues at its start.
         PPCContext c = {};
@@ -157,6 +185,13 @@ int main() {
         interrupt_check = false;
         CHECK(!c.attention && interrupt_seen[0] == 3.5 && interrupt_seen[1] == 4.5);
         CHECK(c.f[1] == 9.0 && c.p1[1] == -2.75);
+    }
+    {
+        PPCContext c = {};
+        c.core = c.attention = 1;
+        c.f[3] = 4.0;
+        run_program(reg_second_lane, c);
+        CHECK(!c.attention && c.f[4] == 1.0 && c.p1[4] == 16.0);
     }
     {
         // psq_lux and psq_stux with r0 as their base write the address to it.

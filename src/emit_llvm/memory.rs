@@ -1,7 +1,6 @@
 //! Lowers loads and stores.
 use super::Builder;
 use super::context::{Boundary, Effects};
-use super::float::FpValue;
 use crate::ir::{Address, Op};
 use crate::ppc::Insn;
 use std::fmt::Write;
@@ -245,15 +244,8 @@ impl Builder {
             .unwrap();
         } else {
             if float && width == 32 {
-                let mut v = FpValue::Loaded { bits, wide: None };
-                if !self.replaced(off) || !self.replaced(off + 256) {
-                    let double = self.materialize(v.clone());
-                    if let FpValue::Loaded { wide, .. } = &mut v {
-                        *wide = Some(double);
-                    }
-                }
-                self.write_fp(off, v.clone());
-                self.write_fp(off + 256, v);
+                let single = self.value(format!("bitcast i32 {bits} to float"));
+                self.write_both(reg, single, true);
             } else {
                 let v = match (float, width) {
                     (true, 64) => self.value(format!("bitcast i64 {bits} to double")),

@@ -4,10 +4,12 @@ use super::context::{Boundary, Effects};
 use std::fmt::Write;
 
 impl Builder {
-    pub(super) fn poll(&mut self, pc: u32) {
-        self.poll_label(pc, "");
+    pub(super) fn poll(&mut self, pc: u32, live: u64) {
+        self.poll_label(pc, "", live);
     }
-    pub(super) fn poll_label(&mut self, pc: u32, tag: &str) {
+    /// `live` are the FP lanes whose value still matters after it. An interrupt gives the registers back as they were,
+    /// so singles and equal lanes stay so.
+    pub(super) fn poll_label(&mut self, pc: u32, tag: &str, live: u64) {
         self.effects = Effects::ALL;
         self.polls += 1;
         let p = self.ptr(712);
@@ -18,13 +20,20 @@ impl Builder {
             "  br i1 {test}, label %interrupt{pc}{tag}, label %resume{pc}{tag}, !prof !0\ninterrupt{pc}{tag}:"
         )
         .unwrap();
+        let before = self.fp_state();
+        let live = self.held_lanes(live);
+        self.stale &= live;
+        self.cold = true;
         self.sync(false);
+        self.cold = false;
         writeln!(
             self.code,
             "  call void @ppc_interrupt(ptr %c, i32 {pc}) strictfp"
         )
         .unwrap();
         self.sync(true);
+        self.resume_fp(before);
+        self.reload_singles(live);
         writeln!(self.code, "  br label %resume{pc}{tag}\nresume{pc}{tag}:").unwrap();
         self.joins = true;
     }
@@ -159,7 +168,7 @@ impl Builder {
                 "  br i1 {back}, label %ipoll{pc}, label %igo{pc}, !prof !0\nipoll{pc}:"
             )
             .unwrap();
-            self.poll_label(pc, "_i");
+            self.poll_label(pc, "_i", !0);
             writeln!(self.code, "  br label %igo{pc}\nigo{pc}:").unwrap();
         }
         self.effects = Effects::ALL;
@@ -186,7 +195,9 @@ impl Builder {
             "  br i1 {any}, label %trap{pc}, label %pass{pc}, !prof !0\ntrap{pc}:"
         )
         .unwrap();
+        let before = self.fp_state();
         self.stop(pc, format!("@ppc_trap(ptr %c, i32 {pc})"));
+        self.resume_fp(before);
         writeln!(self.code, "  br label %pass{pc}\npass{pc}:").unwrap();
         self.joins = true;
     }

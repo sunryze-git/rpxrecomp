@@ -489,44 +489,45 @@ fn pairs() -> Vec<(
     &'static [&'static str],
     &'static [&'static str],
 )> {
-    const ROUND: [&str; 2] = ["vcvtpd2ps\t", "vcvtps2pd\t"];
+    // The registers hold doubles that are likely singles, which the code checks by converting them back.
+    const NARROW: &str = "vcvtpd2ps\t";
     let blr = 0x4e800020;
     vec![
         (
             0x30000,
             vec![paired(21), blr],
-            &["vaddpd\t", ROUND[0], ROUND[1]],
-            &["fadd\tv", "fcvtn\tv", "fcvtl\tv"],
+            &[NARROW, "vcvtps2pd\t", "vaddps\t"],
+            &["fcvtn\tv", "fcvtl\tv", "fadd\tv"],
         ),
         (
             0x31000,
             vec![paired(20), blr],
-            &["vsubpd\t", ROUND[0]],
-            &["fsub\tv", "fcvtn\tv"],
+            &[NARROW, "vsubps\t"],
+            &["fcvtn\tv", "fsub\tv"],
         ),
         (
             0x32000,
             vec![paired(25), blr],
-            &["vmulpd\t", ROUND[0]],
-            &["fmul\tv", "fcvtn\tv"],
+            &[NARROW, "vmulps\t"],
+            &["fcvtn\tv", "fmul\tv"],
         ),
         (
             0x33000,
             vec![paired(12), blr],
-            &["vmulpd\t", ROUND[0]],
-            &["fmul\tv", "fcvtn\tv"],
+            &[NARROW, "vmulps\t"],
+            &["fcvtn\tv", "fmul\tv"],
         ),
         (
             0x34000,
             vec![paired(13), blr],
-            &["vmulpd\t", ROUND[0]],
-            &["fmul\tv", "fcvtn\tv"],
+            &[NARROW, "vmulps\t"],
+            &["fcvtn\tv", "fmul\tv"],
         ),
         (
             0x35000,
             vec![paired(18), blr],
-            &["vdivpd\t", ROUND[0]],
-            &["fdiv\tv", "fcvtn\tv"],
+            &[NARROW, "vdivps\t"],
+            &["fcvtn\tv", "fdiv\tv"],
         ),
         (
             0x36000,
@@ -537,39 +538,39 @@ fn pairs() -> Vec<(
         (
             0x37000,
             vec![paired(29), blr],
-            &["vfmadd", ROUND[0]],
-            &["fmla\tv", "fcvtn\tv"],
+            &[NARROW, "vfmadd", "ps\t"],
+            &["fcvtn\tv", "fmla\tv"],
         ),
         (
             0x38000,
             vec![paired(14), blr],
-            &["vfmadd", ROUND[0]],
-            &["fmla\tv", "fcvtn\tv"],
+            &[NARROW, "vfmadd", "ps\t"],
+            &["fcvtn\tv", "fmla\tv"],
         ),
         (
             0x39000,
             vec![paired(15), blr],
-            &["vfmadd", ROUND[0]],
-            &["fmla\tv", "fcvtn\tv"],
+            &[NARROW, "vfmadd", "ps\t"],
+            &["fcvtn\tv", "fmla\tv"],
         ),
         (
             0x3a000,
             vec![paired(28), blr],
-            &["vfmsub", ROUND[0]],
+            &[NARROW, "vfmsub", "ps\t"],
             &["fneg\tv", "fmla\tv"],
         ),
-        // The negation of the result comes after the rounding.
+        // The negation of the result comes after the operation, which rounds.
         (
             0x3b000,
             vec![paired(31), blr],
-            &["vfmadd", ROUND[0], "vxorp"],
-            &["fmla\tv", "fcvtn\tv", "fneg\tv"],
+            &[NARROW, "vfmadd", "ps\t", "vxorp"],
+            &["fmla\tv", "fneg\tv"],
         ),
         (
             0x3c000,
             vec![paired(30), blr],
-            &["vfmsub", ROUND[0], "vxorp"],
-            &["fneg\tv", "fmla\tv", "fcvtn\tv", "fneg\tv"],
+            &[NARROW, "vfmsub", "ps\t", "vxorp"],
+            &["fneg\tv", "fmla\tv", "fneg\tv"],
         ),
         (
             0x3d000,
@@ -579,12 +580,19 @@ fn pairs() -> Vec<(
         ),
         (0x3e000, vec![0x10202050, blr], &["vxorp"], &["fneg\tv"]),
         (0x3f000, vec![0x10202210, blr], &["vandp"], &["fabs\tv"]),
-        // psq_l f1; ps_add f1, f1, f1; psq_st f1. The store reuses the rounded singles.
+        // psq_l f1; ps_add f1, f1, f1; psq_st f1. Nothing leaves single precision.
         (
             0x40000,
             vec![PSQ_L, 0x1021082a, PSQ_ST, blr],
-            &["vpshufb\t", ROUND[1], "vaddpd\t", ROUND[0], "vpshufb\t"],
-            &["rev32\tv", "fcvtl\tv", "fadd\tv", "fcvtn\tv", "rev32\tv"],
+            &["vpshufb\t", "vaddps\t", "vpshufb\t"],
+            &["rev32\tv", "fadd\tv", "rev32\tv"],
+        ),
+        // The same with ps_madd f1, f1, f1, f1.
+        (
+            0x41000,
+            vec![PSQ_L, 0x1021087a, PSQ_ST, blr],
+            &["vpshufb\t", "vfmadd", "ps\t", "vpshufb\t"],
+            &["rev32\tv", "fmla\tv", "rev32\tv"],
         ),
     ]
 }
@@ -674,7 +682,7 @@ fn arm64_code_uses_its_own_instructions() {
             body(helper)
         );
     }
-    for helper in ["cold_store32", "gather_append"] {
+    for helper in ["cold_widen", "cold_store32", "gather_append"] {
         assert!(
             !body(helper).contains("stp\tq"),
             "{helper}:\n{}",
@@ -705,7 +713,7 @@ fn arm64_code_uses_its_own_instructions() {
             .unwrap_or_else(|| panic!("no fneg:\n{body}"));
         assert!(fma < neg, "{body}");
     }
-    assert!(body("fn_00022000").contains("cold_denormal"));
+    assert!(body("fn_00022000").contains("cold_widen"));
     for (entry, _, _, instructions) in pairs() {
         let body = body(&format!("fn_{entry:08X}"));
         assert_paired(
@@ -717,7 +725,7 @@ fn arm64_code_uses_its_own_instructions() {
     // A pair with a denormal or a NaN takes the slow path.
     let load = body("fn_00040000");
     assert!(
-        load.contains("cmhi\tv") && load.contains("cold_widen_pair"),
+        load.contains("cmhi\tv") && load.contains("cold_fadd_pair"),
         "{load}"
     );
     for (function, instructions) in [
@@ -802,7 +810,7 @@ fn check_x86_assembly(ir: &str) {
             instructions,
             &[
                 "addsd", "mulsd", "divsd", "sqrtsd", "sd2ss", "ss2sd", "call",
-            ][..if matches!(entry, 0x36000..=0x3c000 | 0x40000) {
+            ][..if matches!(entry, 0x30000..=0x3c000 | 0x40000 | 0x41000) {
                 6
             } else {
                 7
@@ -893,6 +901,69 @@ impl Programs {
     }
 }
 
+/// Random code whose lanes hold singles on some ways to a label and doubles on others. It has branches, a loop that
+/// polls, and often a call.
+fn branching_singles(below: &mut impl FnMut(u32) -> u32) -> Vec<u32> {
+    const BODY: u32 = 3;
+    // mflr r9; li r5, 3; mtctr r5
+    let mut words = vec![0x7d2802a6, 0x38a00003, 0x7ca903a6];
+    let length = 8 + below(20);
+    // The body, bdnz, mtlr r9, blr, then the function that it calls.
+    let callee = BODY + length + 3;
+    for at in BODY..BODY + length {
+        words.push(match below(10) {
+            0 | 1 => {
+                // beq or bne, or the like of another bit, past up to all of the rest
+                let skip = 1 + below(BODY + length - at);
+                (16 << 26) | ((4 + 8 * below(2)) << 21) | (below(32) << 16) | (skip * 4)
+            }
+            2..=5 if at == BODY + length / 2 => (18 << 26) | ((callee - at) * 4) | 1,
+            _ => scalar_single(below),
+        });
+    }
+    // Back to some place in the body.
+    words.push(0x42000000 | (((1 + below(length)) * 4).wrapping_neg() & 0xfffc));
+    words.extend([0x7d2803a6, 0x4e800020]);
+    for _ in 0..1 + below(4) {
+        words.push(scalar_single(below));
+    }
+    words.push(0x4e800020);
+    words
+}
+
+/// One instruction on few registers, so that the operands overlap.
+fn scalar_single(below: &mut impl FnMut(u32) -> u32) -> u32 {
+    let [d, a, b, c] = [(); 4].map(|()| 1 + below(5));
+    let offset = (3 << 16) | (below(16) * 4);
+    let fused = 28 + below(4);
+    match below(24) {
+        0..=2 => 48 << 26 | d << 21 | offset,
+        3 => 52 << 26 | d << 21 | offset,
+        4..=6 => x_form(59, d, a, b, [18, 20, 21][below(3) as usize]),
+        7 => x_form(59, d, a, 0, 25) | c << 6,
+        8 | 9 => x_form(59, d, a, b, fused) | c << 6,
+        // fadd, whose result is no single
+        10 => x_form(63, d, a, b, 21),
+        // frsp, and fctiwz or mffs
+        11 => x_form(63, d, 0, b, 12),
+        12 => x_form(63, d, 0, b, 15),
+        13 => x_form(63, d, 0, 0, 583),
+        // fneg, fmr, fnabs and fabs
+        14 => x_form(63, d, 0, b, [40, 72, 136, 264][below(4) as usize]),
+        15 => x_form(63, d, a, b, 23) | c << 6,
+        16 => x_form(63, 4 * below(8), a, b, 0),
+        // mtfsb0 and mtfsb1 of NI and both rounding bits
+        17 => x_form(63, 29 + below(3), 0, 0, [38, 70][below(2) as usize]),
+        18 => x_form(4, d, a, b, [528, 560, 592, 624][below(4) as usize]),
+        // ps_neg, ps_mr, ps_nabs and ps_abs
+        19 | 20 => x_form(4, d, 0, b, [40, 72, 136, 264][below(4) as usize]),
+        21 => x_form(4, d, a, b, 23) | c << 6,
+        // ps_sum0, ps_sum1, ps_muls0, ps_muls1, ps_madds0, ps_madds1
+        22 => x_form(4, d, a, b, 10 + below(6)) | c << 6,
+        _ => x_form(4, d, a, b, fused) | c << 6,
+    }
+}
+
 /// Runs random paired-single code and the interpreter on the same registers and memory.
 #[test]
 fn random_paired_singles_match_the_interpreter() {
@@ -974,6 +1045,10 @@ fn run_random_paired_singles(march: &str) {
         words.push(0x4e800020);
         programs.add(&words);
     }
+    for _ in 0..400 {
+        let words = branching_singles(&mut below);
+        programs.add(&words);
+    }
     // f4 = f1 op f3 and f2, mtfsb1 of NI or a rounding bit, and the same into f5, which LLVM must not take from f4.
     for (op, xo) in [
         (63, 29),
@@ -995,6 +1070,31 @@ fn run_random_paired_singles(march: &str) {
             programs.add(&[first, x_form(63, bit, 0, 0, 38), second, 0x4e800020]);
         }
     }
+    // f4 = f1 op f2 and f3, which come from memory, for the instructions of console_ops and then console_pairs.
+    let mut rows = Vec::new();
+    for paired in [false, true] {
+        let load = if paired { 56 } else { 48 };
+        for xo in [29, 28, 31, 30, 25, 21, 20, 18] {
+            let (b, c) = match xo {
+                21 | 20 => (3, 0),
+                18 => (2, 0),
+                25 => (0, 2),
+                _ => (3, 2),
+            };
+            let op = x_form(if paired { 4 } else { 59 }, 4, 1, b, xo) | c << 6;
+            let mut words: Vec<u32> = (0..3)
+                .map(|n| (load << 26) | ((n + 1) << 21) | (3 << 16) | (n * 8))
+                .collect();
+            words.extend([op, 0x4e800020]);
+            rows.push(programs.program(0x70000 + 0x40 * rows.len() as u32, &words, ""));
+        }
+    }
+    writeln!(
+        programs.tables,
+        "static const Program reg_console[] = {{{}}};",
+        rows.join(",")
+    )
+    .unwrap();
     // psq_st f1, 0x10c(r1), 0, qr0; blr
     programs.name(
         "reg_wrap",
@@ -1030,6 +1130,20 @@ fn run_random_paired_singles(march: &str) {
             0x7ca903a6,
             4 << 26 | 1 << 21 | 1 << 16 | 2 << 11 | 21 << 1,
             0x4200fffc,
+            0x4e800020,
+        ],
+    );
+    // li r5, 2; mtctr r5; loop: frsqrte f1, f3; ps_add f4, f1, f1; fadds f1, f3, f3; bdnz loop; blr
+    // Both lanes of f1 hold the same single at the poll, and only the second one matters after it.
+    programs.name(
+        "reg_second_lane",
+        &[
+            0x38a00002,
+            0x7ca903a6,
+            x_form(63, 1, 0, 3, 26),
+            x_form(4, 4, 1, 1, 21),
+            x_form(59, 1, 3, 3, 21),
+            0x4200fff4,
             0x4e800020,
         ],
     );

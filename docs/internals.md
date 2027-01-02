@@ -61,7 +61,7 @@ See [how guest addresses reach native functions](memory.md) and the [two build p
 | `src/rpx.rs` | Loads the RPX: inflates sections, reads imports, applies relocations |
 | `src/analysis.rs` | Finds functions and jump tables |
 | `src/ppc.rs` | Decodes instructions |
-| `src/emit_llvm.rs`, `src/emit_llvm/`, `src/llvm_helpers.ll` | Translate PowerPC functions to LLVM IR, with the helpers that the IR calls |
+| `src/emit_llvm.rs`, `src/emit_llvm/`, `src/llvm_helpers.ll`, `src/llvm_arithmetic.ll` | Translate PowerPC functions to LLVM IR, with the helpers that the IR calls |
 | `src/emit.rs`, `src/emit_tables.rs` | Write the LLVM IR files, and the import, function and section tables |
 | `src/title.rs` | Finds a title's program, libraries and ID, and copies its `vol` directory |
 | `src/nand.rs` | Creates, checks and fills the virtual NAND (`rpxrecomp nand`) |
@@ -219,7 +219,16 @@ These follow the IBM PowerPC 750CL user's manual where it defines a result.
 
 ### Floating point
 
-- Floating point runs in host doubles. Fused single-precision instructions [round once](console-behavior.md#single-precision-results).
+- Registers hold host doubles. Single-precision and paired arithmetic runs in host floats where the operands are singles:
+  - One float operation gives the bits of the double operation rounded to single. Fused ones
+    [round once](console-behavior.md#single-precision-results), so the detour through double would be wrong for them.
+  - The recompiler tracks which lanes hold singles through the branches of a function (`Singles` in
+    `src/emit_llvm/float.rs`). Such a lane stays a float, and its double is stored before code that may read it.
+  - A lane of unknown content, such as an argument, is converted where an instruction first needs its single, and a
+    block reuses that. If it changes the value, a cold path computes in double. Results of double-precision
+    instructions stay in double.
+  - An interrupt in a loop saves the registers and gives them back as they were. In what it saves, an FP register that the
+    loop overwrites before reading it can hold an older value.
 - `mtfsf`, `mtfsfi`, `mtfsb0`, `mtfsb1` and `mcrfs` go through `mtfpscr_`:
   - It keeps FEX and VX as summaries of the exception and enable bits.
   - It applies FPSCR[RN] as the host rounding mode.
@@ -344,6 +353,7 @@ On aarch64 Linux:
 
 - The `NI` bit of FPSCR sets `FPCR.FZ` where x86 sets flush-to-zero.
 - `FZ` also flushes denormal inputs, so `f32_load_` in `runtime/ppc.h` widens a denormal single by integer arithmetic.
+- Single-precision arithmetic tests loaded singles for denormals and computes those in double.
 - For `fctiw`, a nonzero denormal is promoted to a tiny normal of the same sign before rounding.
   Otherwise `FZ` would turn it into zero even when rounding toward positive or negative infinity.
 - Guest rounding setup clears default-NaN mode so a single NaN operand keeps its payload.
