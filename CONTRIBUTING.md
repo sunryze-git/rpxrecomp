@@ -87,7 +87,7 @@ make test-core
 make host
 ```
 
-On x86_64 it also runs the other suites, which need the host's build dependencies:
+It also runs the other suites on both, which need the host's build dependencies:
 
 ```sh
 make test-host                      # runtime and UI

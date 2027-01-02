@@ -58,8 +58,16 @@ jobs:
         run: make test-core
 
   host-tests:
-    name: Runtime and UI tests
-    runs-on: ubuntu-26.04
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Runtime and UI tests
+            runner: ubuntu-26.04
+          - name: Runtime and UI tests (arm64)
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -78,8 +86,16 @@ jobs:
         run: make test-host JOBS="$(nproc)"
 
   vulkan:
-    name: Vulkan tests (lavapipe)
-    runs-on: ubuntu-26.04
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Vulkan tests (lavapipe)
+            runner: ubuntu-26.04
+          - name: Vulkan tests (lavapipe, arm64)
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       # Mesa's CPU driver. It cannot show faults of a real GPU or its driver.
