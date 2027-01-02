@@ -170,7 +170,8 @@ $(BUILD)/fault_bundle.so: fault_bundle.c
 	$(CC) -O2 -Wno-attributes -fPIC -shared -I../runtime -MMD -MP -o $@ $<
 
 check-contexts: $(BUILD)/contexts_test ; $<
-$(BUILD)/contexts_test: $(call pic,contexts_test $(PLATFORM))
+$(BUILD)/contexts_test: $(call pic,contexts_test runtime/crash $(PLATFORM)) $(BUILD)/fault_bundle.so
+$(BUILD)/contexts_test: private LIBS += -L$(BUILD) -l:fault_bundle.so -Wl,-rpath,'$$ORIGIN'
 
 check-sched-races: $(BUILD)/sched_race_test ; $<
 $(BUILD)/sched_race_test: $(call o2,sched_race_test $(PLATFORM))

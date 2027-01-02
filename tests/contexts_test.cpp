@@ -4,6 +4,7 @@
 #include "runtime.h"
 #include <atomic>
 #include <cassert>
+#include <csignal>
 #include <dirent.h>
 #ifdef PPC_FIBERS
 #include <execinfo.h>
@@ -26,7 +27,11 @@ void fatal(const char *, ...) {
     if (on_fatal) on_fatal();
     abort();
 }
-void crash_thread_init() {}
+const char *hle_name(uint32_t, bool &) { return nullptr; }
+static char crash_directory[] = "/tmp/cafe-context-crash-XXXXXX";
+std::string default_output_dir() { return crash_directory; }
+extern "C" RecompBundle *fault_test_bundle();
+extern "C" void fault_test_read(const uint8_t *);
 static void (*on_quit)(int);
 namespace display {
 void quit(int status) {
@@ -62,7 +67,7 @@ uint32_t Arena::alloc(uint32_t, int32_t) { abort(); }
 bool kernel::log_enabled() { return false; }
 bool kernel::exit_process() { return false; }
 // What the other system calls use.
-uint64_t title_id() { abort(); }
+uint64_t title_id() { return 0; }
 uint32_t read_register(uint32_t, uint32_t) { abort(); }
 void write_register(uint32_t, uint32_t, uint32_t) { abort(); }
 bool ios::submit(uint32_t, uint32_t) { abort(); }
@@ -668,6 +673,10 @@ static void stress_entry(PPCContext *c) {
         assert(!c->fiber->jumps.count);
         host_function(c) = nullptr;
     }
+    if (current_process().recoverable) {
+        fault_test_read(current_process().mem);
+        abort();
+    }
     sched_enter();
     stress->finished = true;
     while (true) sched_wait(&stress->finished);
@@ -884,15 +893,8 @@ static bool test_popped_frames(bool fibers) {
     return !frames.failed;
 }
 
-static void stress_carriers(Process &process) {
-    process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
-                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    assert(process.mem != MAP_FAILED);
-    ProcessScope scope(&process);
-    RecompBundle bundle{};
-    process.bundle = &bundle;
-    sched_enter();
-    Cores &cores = *g_cores;
+// Two contexts that switch to each other 20,000 times, moving to another carrier every fourth time.
+static void start_stress(Cores &cores) {
     cores.signal_event = 0x2004;
     start_carriers(cores);
     assert(cores.carriers == 3);
@@ -903,6 +905,18 @@ static void stress_carriers(Process &process) {
         v->ctx.fpscr = i ? 2 : 3;
     }
     give(cores.core[0], 0, stress->pair[0]);
+}
+
+static void stress_carriers(Process &process) {
+    process.mem = (uint8_t *)mmap(nullptr, 1ull << 32, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    assert(process.mem != MAP_FAILED);
+    ProcessScope scope(&process);
+    RecompBundle bundle{};
+    process.bundle = &bundle;
+    sched_enter();
+    Cores &cores = *g_cores;
+    start_stress(cores);
     sched_leave();
     for (int i = 0; i < 10000 && !stress->finished; ++i) usleep(1000);
     assert(stress->finished && stress->turns == 20000);
@@ -914,6 +928,55 @@ static void stress_carriers(Process &process) {
     assert(cores.vehicles.empty());
     sched_leave();
     munmap(process.mem, 1ull << 32);
+}
+
+// The stack of this host thread, and neither the signal handler's nor a fiber's.
+static bool on_carrier_stack() {
+    stack_t handler;
+    pthread_attr_t attr;
+    void *stack;
+    size_t size;
+    bool known = !sigaltstack(nullptr, &handler) && !pthread_getattr_np(pthread_self(), &attr);
+    assert(known);
+    pthread_attr_getstack(&attr, &stack, &size);
+    pthread_attr_destroy(&attr);
+    return !(handler.ss_flags & SS_ONSTACK) && uintptr_t(&attr) - uintptr_t(stack) < size;
+}
+
+// A fault in guest code returns from the signal handler to the carrier the context has moved to, and ends only
+// its process.
+static void test_fault_after_switches() {
+    static unsigned reports;
+    bool made = mkdtemp(crash_directory);
+    assert(made);
+    crash_init();
+    kernel::crash_process = [](const char *message, const char *path) {
+        assert(on_carrier_stack());
+        assert(sched_holds_lock() && strstr(message, "guest address 00000000"));
+        unlink(path);
+        ++reports;
+        Process &process = current_process();
+        process.exiting = true;
+        end_contexts(process);
+        wake_threads_for_exit();
+    };
+    Process process;
+    // Where programs have it. Elsewhere it can be next to a stack, and the fault then counts as a stack overflow.
+    process.mem = (uint8_t *)mmap((void *)PPC_DEFAULT_MEM_BASE, 1ull << 32, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    assert(process.mem != MAP_FAILED && !mprotect(process.mem, 4096, PROT_NONE));
+    process.recoverable = true;
+    process.bundle = fault_test_bundle();
+    ProcessScope scope(&process);
+    sched_enter();
+    Cores &cores = *g_cores;
+    start_stress(cores);
+    while (cores.carriers) sched_wait(&cores.vehicles);
+    assert(reports == 1 && stress->turns == 20000 && cores.vehicles.empty());
+    sched_leave();
+    munmap(process.mem, 1ull << 32);
+    kernel::crash_process = nullptr;
+    rmdir(crash_directory);
 }
 #endif
 
@@ -1092,6 +1155,7 @@ int main() {
         guest_set_paused(false);
         a.join();
         b.join();
+        test_fault_after_switches();
     }
 #endif
     puts("contexts_test: ok");
