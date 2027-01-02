@@ -22124,6 +22124,65 @@ void swizzled_mips(latte::Processor &cp) {
     submit(cp, {0x3C000 / 4, 0, 0x3C004 / 4, 0});
 }
 
+// The 2x1 texture of Minecraft: Wii U Edition, drawn with the rectangle test's textured shader.
+void one_dimensional_texture(latte::Processor &cp) {
+    constexpr uint32_t image = 0x7400;
+    constexpr uint8_t texels[8] = {200, 40, 0, 255, 40, 240, 120, 255};
+    memset(ram + image, 0x11, 256);
+    memcpy(ram + image, texels, sizeof texels);
+    // The rows of a 1D texture do not exist, so V must not matter, not even for the border.
+    const float v[] = {0.5f, -3.25f, 7.f};
+    // Every other draw swaps red and green, so that a skipped one shows.
+    bool swapped = false;
+    for (uint32_t filter : {0u, 1u})
+        for (float y : v) {
+            submit(cp, {0x38000 / 4,
+                        0x00080708,
+                        0x38004 / 4,
+                        0x68000000,
+                        0x38008 / 4,
+                        image >> 8,
+                        0x3800C / 4,
+                        image >> 8,
+                        0x38010 / 4,
+                        swapped ? 0x06818000u : 0x06888000u,
+                        0x38014 / 4,
+                        0,
+                        0x38018 / 4,
+                        0x800000F0,
+                        0x31044 / 4,
+                        hw::f(y),
+                        0x31054 / 4,
+                        hw::f(y),
+                        0x31064 / 4,
+                        hw::f(y),
+                        0x3C000 / 4,
+                        2u | (6u << 3) | (filter << 9) | (filter << 12),
+                        0xC0012D00,
+                        4,
+                        2});
+            const auto pixels = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
+            for (unsigned row = 6; row < 22; ++row)
+                for (unsigned x = 4; x < 28; ++x) {
+                    // U runs from 0 to 1 over 24 pixels. Texel centers are at 1/4 and 3/4.
+                    const float u = (x - 4 + 0.5f) / 24;
+                    const float weight = filter ? std::clamp(2 * u - 0.5f, 0.f, 1.f) : u < 0.5f ? 0.f : 1.f;
+                    for (unsigned c = 0; c < 4; ++c) {
+                        const unsigned from = swapped && c < 2 ? 1 - c : c;
+                        const float want = texels[from] + weight * (texels[4 + from] - texels[from]);
+                        const int got = pixels[4 * (row * 32 + x) + c];
+                        if (std::abs(got - want) > 2) {
+                            std::fprintf(stderr, "1D texture filter %u V %g pixel %u,%u channel %u: %d, expected %g\n",
+                                         filter, y, x, row, c, got, want);
+                            assert(false);
+                        }
+                    }
+                }
+            swapped = !swapped;
+        }
+    submit(cp, {0x31044 / 4, 0, 0x31054 / 4, 0, 0x31064 / 4, hw::f(1), 0x3C000 / 4, 0});
+}
+
 void rectangle(latte::Processor &cp) {
     auto background = gx2::renderer().read_image(display::flip(tls_process).images[display::kTv]);
     assert(background.size() == 32 * 32 * 4);
@@ -22202,6 +22261,8 @@ void rectangle(latte::Processor &cp) {
                 assert(!memcmp(pixel, &background[4 * (y * 32 + x)], 4));
             }
         }
+
+    one_dimensional_texture(cp);
 
     // A 16x16 browser icon has 32 RGBA8 texels per row in its linear descriptor.
     constexpr uint32_t icon = 0x9000;

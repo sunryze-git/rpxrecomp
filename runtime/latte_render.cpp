@@ -176,8 +176,7 @@ bool texture(const Processor &cp, uint32_t base, gx2::Texture &t) {
             return false;
     }
     const uint32_t base_level = w4 >> 28;
-    if ((dim != 1 && dim != 2 && dim != 3 && dim != 5 && !multisample) || (multisample && base_level) ||
-        (first_slice && dim != 5 && dim != 7))
+    if (dim == 4 || (!dim && (w1 & 0x1FFF)) || (multisample && base_level) || (first_slice && dim != 5 && dim != 7))
         return false;
     const uint32_t count = ((w1 >> 13) & 0x1FFF) + 1;
     uint32_t depth = dim == 3 ? 6 * count : (dim == 2 || dim == 5 || dim == 7) ? count : 1;
