@@ -13033,6 +13033,30 @@ void layered_depth_reconcile_clear() {
 
     latte::set_current_submission(0);
     recorder.finish(true);
+
+    // A clear is forgotten once nobody watches its bytes, as nobody sees the CPU change them then.
+    auto late = color, late_depth = depth;
+    late.image = late_depth.image = 0x40000;
+    const auto late0 = gx2::vk::Resources::depth_word_span(late_depth, 0);
+    resources.depth(late_depth, 0);
+    resources.written(late_depth, 0, 0, true);
+    resources.depth(late_depth, 1);
+    resources.written(late_depth, 0, 1, true);
+    std::memset(MEM(late.image), 0, late.image_size);
+    resources.depth_words_written(late_depth, 0, 0, true);
+    recorder.finish(true);
+    resources.guest_changed(late.image, late.image_size, 0, 0, true);
+    for (int i = 0; i < 3; ++i) resources.next_frame();
+    std::memset(MEM(late.image), 0x29, late.image_size);
+    for (uint32_t layer : {0u, 1u}) {
+        resources.color(late, 0, layer);
+        resources.written(late, 0, layer);
+    }
+    resources.guest_changed(late0.addr, late0.size, 0, 0, true);
+    const auto reloaded = resources.color(late, 0, 0);
+    const auto late_px = recorder.readback_plane(reloaded.image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4);
+    assert(!late_px.empty() && std::ranges::all_of(late_px, [](uint8_t v) { return v == 0x29; }));
+    recorder.finish(true);
 }
 
 // A full, un-scissored DB_RENDER_CONTROL depth clear discards a pending reload on a multi-layer

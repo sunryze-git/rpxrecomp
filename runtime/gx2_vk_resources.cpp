@@ -2594,7 +2594,7 @@ bool Resources::merge_reconciled(Target &target, bool depth) {
             if (plane.tracked && plane.guest.addr <= slice.addr &&
                 uint64_t(slice.addr) + slice.size <= uint64_t(plane.guest.addr) + plane.guest.size) {
                 for (const auto &entry : uniform_clears) {
-                    if (!entry.epoch || entry.span.addr > slice.addr ||
+                    if (!entry.epoch || entry.watch.expired() || entry.span.addr > slice.addr ||
                         uint64_t(slice.addr) + slice.size > uint64_t(entry.span.addr) + entry.span.size ||
                         ((slice.addr - entry.span.addr) & 3u) != 0)
                         continue;
@@ -5950,12 +5950,12 @@ void Resources::depth_words_written(const Surface &s, uint32_t word, uint32_t la
         bool updated = false;
         for (auto &entry : uniform_clears) {
             if (entry.span.addr == span.addr && entry.span.size == span.size) {
-                entry = {span, epoch, word};
+                entry = {span, epoch, word, target.guest};
                 updated = true;
                 break;
             }
         }
-        if (!updated) uniform_clears[uniform_clear_pos++ % uniform_clears.size()] = {span, epoch, word};
+        if (!updated) uniform_clears[uniform_clear_pos++ % uniform_clears.size()] = {span, epoch, word, target.guest};
     } else if (!complete) {
         for (auto &entry : uniform_clears)
             if (entry.epoch && overlaps(entry.span.addr, entry.span.size, span.addr, span.size)) entry.epoch = 0;

@@ -534,6 +534,7 @@ private:
         TextureSpan span{};
         uint64_t epoch{};
         uint32_t word{};
+        std::weak_ptr<TargetWatch> watch{}; // Once it is gone, CPU writes to the span went unseen.
     };
     std::array<UniformClear, 8> uniform_clears{};
     uint8_t uniform_clear_pos{};
