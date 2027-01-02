@@ -198,7 +198,7 @@ def report_suite(name, suite_dir, console_dir, host_dir, configs, out):
         if any(r[0] for r in per_cfg.values()):
             lines = [
                 f"### {meta['name']}\n",
-                f"Lanes: "
+                "Lanes: "
                 + ", ".join(f"{'xyzw'[k]} = {l}" for k, l in enumerate(meta["lanes"]))
                 + f". Inputs: {', '.join(meta['inputs'])}.\n",
             ]

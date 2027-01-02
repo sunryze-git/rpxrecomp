@@ -2,3 +2,7 @@ line-length = 120
 
 [format]
 skip-magic-trailing-comma = true
+
+[lint]
+# Only mistakes, such as unknown names and unused imports. Style is left to the formatter.
+select = ["F"]

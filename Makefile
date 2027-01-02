@@ -26,7 +26,7 @@ help:
 	  '  run                  Build host if needed and run $(HOST)/cafe (pass ARGS=...)' \
 	  '  package              Build build/appimage/Cafe-x86_64.AppImage with Podman or Docker' \
 	  '  bench-micro          Run the micro-benchmarks (pass BENCH_ARGS="--json OUT" or "--compare BASELINE.json")' \
-	  '  lint                 Check the Rust code with Clippy; any warning fails' \
+	  '  lint                 Check Rust with Clippy and Python with Ruff; any warning fails' \
 	  '  test-core            Run CI checks with local tools (no Nix, GPU or dump needed)' \
 	  '  test-ui              Run focused Qt UI and storage tests in the dev shell' \
 	  '  test                 Run the Rust + C++ + Vulkan unit test suite' \
@@ -83,9 +83,10 @@ core-checks:
 core-rust-checks: core-build
 	$(MAKE) -C tests $(CORE_RUST_CHECKS)
 
-# Cargo.toml chooses the lints.
+# Cargo.toml and ruff.toml choose the lints.
 lint:
 	MAKEFLAGS= MFLAGS= CARGO_BUILD_WARNINGS=deny cargo clippy --locked --all-targets
+	ruff check --quiet
 
 # Enters the Nix dev shell so all suites can build; on non-Nix hosts run python3 tests/bench/run_microbench.py directly.
 bench-micro:

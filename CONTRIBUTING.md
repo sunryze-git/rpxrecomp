@@ -77,7 +77,7 @@ out of the review.
 
 ## First checks
 
-On Linux x86_64 and ARM64, pull request CI runs formatting, the Rust lints, core tests and a host build:
+On Linux x86_64 and ARM64, pull request CI runs formatting, the Rust and Python lints, core tests and a host build:
 
 ```sh
 scripts/format.sh --check
@@ -98,7 +98,7 @@ The small C++ programs that the Rust tests compile never warn.
 
 `make test-core` uses the tools on your PATH and needs no GPU, Qt installation or console dump.
 
-- **Needs:** current stable Rust with Cargo and Clippy (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3, NumPy, Pillow and Ruff.
+- **Needs:** current stable Rust with Cargo and Clippy (edition 2024), Clang, a C++20 compiler, GNU Make, binutils, Python 3, Pillow and Ruff.
 - **Compilers:** the Rust tests compile the generated LLVM IR with `clang` and what runs it with `c++`.
 - **Nix:** run `make shell` first.
 - **Not needed:** console files, a Vulkan driver or a display.
