@@ -608,15 +608,7 @@ void set_pending(Process *process, uint32_t number, uint32_t source);
 #ifdef PPC_FIBERS
         if (c->fiber) dispatch(core);
 #endif
-        v->next = Vehicle::Next::Wait;
-        jmp_buf *point = resume ? v->point : nullptr;
-        if (resume) v->point = nullptr;
-        uint32_t fpscr = v->ctx.fpscr;
-        sched_leave();
-        ppc_apply_rounding(fpscr);
-        if (!resume) _longjmp(v->base, 1);
-        forget_jumps(v, v->frame);
-        ppc_jump(&v->ctx, point);
+        park(v);
     }
     hand_over(cores, core, number, v, target);
 }
@@ -1457,9 +1449,7 @@ extern "C" void host_SwitchStack(PPCContext *c) {
 #ifdef PPC_FIBERS
         if (c->fiber) dispatch(core);
 #endif
-        s->next = Vehicle::Next::Wait;
-        sched_leave();
-        _longjmp(s->base, 1);
+        park(s);
     }
     hand_over(cores, core, number, v, s);
 }
